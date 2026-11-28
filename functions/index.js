@@ -67,8 +67,9 @@ const staffInviteTemplate = readFileSync(path.join(templatesDir, "staff-invite.h
 const childGraduationTemplate = readFileSync(path.join(templatesDir, "child-graduation.html"), "utf-8");
 const staffVerifyEmailTemplate = readFileSync(path.join(templatesDir, "staff-verify-email.html"), "utf-8");
 import { isPartyBooking, renderPartyBookingEmail } from "./bookingPartyEmail.js";
+import { hasVenueWaiver, venueSigId } from "./venueWaiver.js";
 import { FULL_FACE_ACK_VERSION, readYouthRules, childYouthStatus, blockedMessage, encodeYouthFlags, decodeYouthFlags } from "./youthRules.js";
-import { isEventClosed, stateFromCity, dayOfPriceStartMs, isDayOfPricing, eventCloseMs, timeZoneForState } from "./eventClose.js";
+import { isEventClosed, stateFromCity, dayOfPriceStartMs, isDayOfPricing, eventCloseMs, timeZoneForState, salesCutoffMs, isSalesClosed } from "./eventClose.js";
 import { MAX_TEAM_TICKETS, TeamTicketError, normalizeRecipient, normalizeTeamPurchase, teamTicketTotals, acceptDeadlineMs, teamDraftId, joinNames, fmtUsd } from "./teamTickets.js";
 import { RENTAL_HOLD_MS, stockOf, maxPerPersonOf, qtyOf, normalizeRentalPicks, countBookedRentals, countHeldRentals, assertRentalStock, samePicks } from "./rentalInventory.js";
 import { GIFT_MONTHLY_CAP, monthStartUtc, capResetLabel, parseExpiresAtMs, cleanGiftNote, callsignVariants, restoredFreeEntryExpiry } from "./voucherGift.js";
@@ -340,6 +341,29 @@ function assertEventStillOpen(eventData, fieldData) {
   }
 }
 
+// Ticket sales cutoff (2026-11-28): every NEW purchase — paid checkout, free
+// booking, voucher booking, team-ticket purchase — stops at the event's
+// salesCloseDate/salesCloseTime. Claiming an already-bought team ticket,
+// assigning one, check-in and cancelling keep using assertEventStillOpen.
+function assertSalesOpen(eventData, fieldData) {
+  assertEventStillOpen(eventData, fieldData);
+  if (isSalesClosed(eventData, eventData.venueState || stateFromCity(fieldData?.city), Date.now())) {
+    throw new HttpsError("failed-precondition", "Ticket sales for this event have closed.");
+  }
+}
+
+// A checkout opened near the sales cutoff expires at the cutoff, or 31 min
+// out if that's later (Stripe's 30-minute floor), so one started in the last
+// half hour can still finish a little past it (accepted; the webhook never
+// re-checks). Never lengthens an expiry that's already shorter.
+function clampExpiryToSalesCutoff(sessionParams, eventData, fieldData) {
+  const cut = salesCutoffMs(eventData, eventData.venueState || stateFromCity(fieldData?.city));
+  const nowMs = Date.now();
+  if (cut == null || cut >= nowMs + 24 * 3600 * 1000) return;
+  const exp = Math.floor(Math.max(cut, nowMs + 31 * 60 * 1000) / 1000);
+  if (sessionParams.expires_at == null || sessionParams.expires_at > exp) sessionParams.expires_at = exp;
+}
+
 function resolveRentalsTotal(fieldData, picks, attendeeCount = 1) {
   if (!Array.isArray(picks) || picks.length === 0) return { rentalsCents: 0, selectedRentalDetails: [] };
   const catalog = Array.isArray(fieldData.rentals) ? fieldData.rentals : [];
@@ -507,11 +531,17 @@ async function resolveAttendees(db, { uid, eventId, eventData, fieldData, profil
   const sigRefs = ids.map((id) => db.collection("waiverSignatures").doc(`${uid}_${eventId}_${id}`));
   // Child-only: the parent also acknowledged the "you are not playing"
   // section of the guardian notice — one immutable doc per child.
+  // Required on every child-only booking, waiver or not (2026-11-28): it's
+  // its own tick on the booking screen now, not part of the waiver.
   const absentRefs = ids.map((id) => db.collection("waiverSignatures").doc(`${uid}_${eventId}_${id}_absent`));
-  const [depSnaps, sigSnaps, absentSnaps] = await Promise.all([
+  // Venue waiver (Majors): one more immutable doc per child.
+  const needVenue = hasVenueWaiver(eventData);
+  const venueRefs = ids.map((id) => db.collection("waiverSignatures").doc(venueSigId(uid, eventId, id)));
+  const [depSnaps, sigSnaps, absentSnaps, venueSnaps] = await Promise.all([
     Promise.all(depRefs.map((r) => r.get())),
     eventData.waiver ? Promise.all(sigRefs.map((r) => r.get())) : Promise.resolve(null),
-    eventData.waiver && !guardianPlaying ? Promise.all(absentRefs.map((r) => r.get())) : Promise.resolve(null),
+    !guardianPlaying ? Promise.all(absentRefs.map((r) => r.get())) : Promise.resolve(null),
+    needVenue ? Promise.all(venueRefs.map((r) => r.get())) : Promise.resolve(null),
   ]);
   const dependents = depSnaps.map((snap, i) => {
     if (!snap.exists) {
@@ -544,9 +574,16 @@ async function resolveAttendees(db, { uid, eventId, eventData, fieldData, profil
     let absentAckId = null;
     if (absentSnaps) {
       if (!absentSnaps[i].exists || absentSnaps[i].data()?.guardianAbsent !== true) {
-        throw new HttpsError("failed-precondition", "Please re-sign the waiver — it needs your acknowledgement that you're not playing.");
+        throw new HttpsError("failed-precondition", "Tick \"I'm not playing\" to confirm you're booking for your child only.");
       }
       absentAckId = absentSnaps[i].id;
+    }
+    let venueSig = null;
+    if (venueSnaps) {
+      if (!venueSnaps[i].exists || venueSnaps[i].data()?.waiverKind !== "venue") {
+        throw new HttpsError("failed-precondition", "The venue waiver must be signed for every attendee before booking.");
+      }
+      venueSig = venueSnaps[i].data();
     }
     return {
       id: ids[i],
@@ -559,6 +596,8 @@ async function resolveAttendees(db, { uid, eventId, eventData, fieldData, profil
       waiverSignatureId: sig ? sigSnaps[i].id : null,
       waiverVersion: sig?.waiverVersion || null,
       guardianNoticeVersion: sig?.guardianNoticeVersion || null,
+      venueWaiverSignatureId: venueSig ? venueSnaps[i].id : null,
+      venueWaiverVersion: venueSig?.waiverVersion || null,
       needsGuardian: status.needsGuardian,
       fullFace: status.needsFullFace,
     };
@@ -574,6 +613,23 @@ async function resolveAttendees(db, { uid, eventId, eventData, fieldData, profil
     throw new HttpsError("failed-precondition", "Please confirm the full face protection requirement before booking.");
   }
   return { attendeeCount: (guardianPlaying ? 1 : 0) + dependents.length, dependents, guardianPlaying };
+}
+
+// The booker's own waiver docs, re-checked server-side on all three booking
+// callables: the organizer's/field's waiver (uid_eventId) and, on a Major
+// with one, the venue waiver (uid_eventId_venue, waiverKind "venue").
+async function assertBookerWaivers(db, uid, eventId, eventData) {
+  const needVenue = hasVenueWaiver(eventData);
+  const [sigSnap, venueSnap] = await Promise.all([
+    eventData.waiver ? db.collection("waiverSignatures").doc(`${uid}_${eventId}`).get() : Promise.resolve(null),
+    needVenue ? db.collection("waiverSignatures").doc(venueSigId(uid, eventId)).get() : Promise.resolve(null),
+  ]);
+  if (needVenue && !(venueSnap.exists && venueSnap.data()?.waiverKind === "venue")) {
+    throw new HttpsError("failed-precondition", "The venue waiver must be signed before booking.");
+  }
+  if (eventData.waiver && !sigSnap.exists) {
+    throw new HttpsError("failed-precondition", "Waiver must be signed before booking.");
+  }
 }
 
 // The two youth-rule ticks, read the same way on every booking path. Only an
@@ -596,13 +652,15 @@ function readGuardianPlaying(data) {
 // instead of failing a booking someone already paid for.
 async function snapshotDependentsForWebhook(db, uid, eventId, ids, guardianPlaying = true) {
   return Promise.all(ids.map(async (id) => {
-    const [depSnap, sigSnap, absentSnap] = await Promise.all([
+    const [depSnap, sigSnap, absentSnap, venueSnap] = await Promise.all([
       db.collection("users").doc(uid).collection("dependents").doc(id).get(),
       db.collection("waiverSignatures").doc(`${uid}_${eventId}_${id}`).get(),
       guardianPlaying ? Promise.resolve(null) : db.collection("waiverSignatures").doc(`${uid}_${eventId}_${id}_absent`).get(),
+      db.collection("waiverSignatures").doc(venueSigId(uid, eventId, id)).get(),
     ]);
     const d = depSnap.data() || {};
     const sig = sigSnap.data() || {};
+    const venueOk = venueSnap.exists && venueSnap.data()?.waiverKind === "venue";
     return {
       id,
       guardianAbsentAckId: absentSnap?.exists ? absentSnap.id : null,
@@ -613,6 +671,8 @@ async function snapshotDependentsForWebhook(db, uid, eventId, ids, guardianPlayi
       waiverSignatureId: sigSnap.exists ? sigSnap.id : null,
       waiverVersion: sig.waiverVersion || null,
       guardianNoticeVersion: sig.guardianNoticeVersion || null,
+      venueWaiverSignatureId: venueOk ? venueSnap.id : null,
+      venueWaiverVersion: venueOk ? venueSnap.data().waiverVersion || null : null,
     };
   }));
 }
@@ -665,6 +725,8 @@ function writeAttendeeDetails(t, bookingRef, uid, profileData, dependents, guard
       waiverSignatureId: d.waiverSignatureId,
       waiverVersion: d.waiverVersion,
       guardianNoticeVersion: d.guardianNoticeVersion,
+      venueWaiverSignatureId: d.venueWaiverSignatureId || null,
+      venueWaiverVersion: d.venueWaiverVersion || null,
       guardianPlaying,
       guardianAbsentAckId: d.guardianAbsentAckId || null,
       needsGuardianOnSite: d.needsGuardian === true,
@@ -772,12 +834,7 @@ export const createBookingCheckout = onCall(
     // Waiver requirement, re-checked server-side — the client already
     // gates this in the UI, but a real payment endpoint can't trust the
     // client alone for something this consequential.
-    if (eventData.waiver) {
-      const sigSnap = await db.collection("waiverSignatures").doc(`${uid}_${eventId}`).get();
-      if (!sigSnap.exists) {
-        throw new HttpsError("failed-precondition", "Waiver must be signed before booking.");
-      }
-    }
+    await assertBookerWaivers(db, uid, eventId, eventData);
 
     // No capacity check here on purpose: the cap is soft. Payment is always
     // accepted; the event page shows a "capacity reached" banner and the
@@ -789,7 +846,7 @@ export const createBookingCheckout = onCall(
     }
 
     const { fieldData, ownerId, isMajor } = await hostPromise; // had a head start since eventData became known
-    assertEventStillOpen(eventData, fieldData);
+    assertSalesOpen(eventData, fieldData);
     if (!ownerId) {
       throw new HttpsError("failed-precondition", isMajor ? "This event isn't set up to accept payments yet." : "This field isn't set up to accept payments yet.");
     }
@@ -1090,6 +1147,10 @@ export const createBookingCheckout = onCall(
         sessionParams.expires_at = Math.floor(Math.max(cutoffMs, nowMs + 31 * 60 * 1000) / 1000);
       }
     }
+    // Ticket sales cutoff. Rental-hold sessions are left alone: they already
+    // expire with their short hold, and their Stripe idempotency key is tied
+    // to that expiry.
+    if (sessionParams.metadata?.rentalHold !== "true") clampExpiryToSalesCutoff(sessionParams, eventData, fieldData);
 
     let session;
     try {
@@ -1220,12 +1281,7 @@ export const bookFreeEvent = onCall(
     // Waiver requirement, re-checked server-side — the same rule the old
     // client-side create rule used to enforce, now enforced here since
     // that rule is gone.
-    if (eventData.waiver) {
-      const sigSnap = await db.collection("waiverSignatures").doc(`${uid}_${eventId}`).get();
-      if (!sigSnap.exists) {
-        throw new HttpsError("failed-precondition", "Waiver must be signed before booking.");
-      }
-    }
+    await assertBookerWaivers(db, uid, eventId, eventData);
 
     // Field resolved first — its state decides whether the day-of price applies.
     const { fieldData, ownerId } = await resolveEventHost(db, eventData);
@@ -1242,7 +1298,7 @@ export const bookFreeEvent = onCall(
     // unclaimed field has no owner on Atlas to see or honor this booking,
     // so it doesn't matter that this particular event happens to be free —
     // block it here too rather than only when money's involved.
-    assertEventStillOpen(eventData, fieldData);
+    assertSalesOpen(eventData, fieldData);
     if (!ownerId) {
       throw new HttpsError("failed-precondition", "This field hasn't been claimed by an owner yet, so bookings aren't available.");
     }
@@ -2041,12 +2097,7 @@ export const bookEventWithVoucher = onCall(
       throw new HttpsError("failed-precondition", "This event has been canceled.");
     }
 
-    if (eventData.waiver) {
-      const sigSnap = await db.collection("waiverSignatures").doc(`${uid}_${eventId}`).get();
-      if (!sigSnap.exists) {
-        throw new HttpsError("failed-precondition", "Waiver must be signed before booking.");
-      }
-    }
+    await assertBookerWaivers(db, uid, eventId, eventData);
 
     const existingBooking = await bookingRef.get();
     if (existingBooking.exists) {
@@ -2076,7 +2127,7 @@ export const bookEventWithVoucher = onCall(
       ...(selectedChoice ? { selectedChoiceLabel: selectedChoice.label, selectedChoicePriceCents: selectedChoice.priceCents } : {}),
       ...(selections.length > 0 ? { selections } : {}),
     };
-    assertEventStillOpen(eventData, fieldData);
+    assertSalesOpen(eventData, fieldData);
     const attendees = await resolveAttendees(db, { uid, eventId, eventData, fieldData, profileData, dependentIds: request.data?.attendeeDependentIds, guardianPlaying: readGuardianPlaying(request.data), ...readYouthAcks(request.data) });
     const attendeeCount = attendees.attendeeCount;
     // Full-cover only, now for the whole party: the voucher has to cover
@@ -3844,9 +3895,11 @@ export const checkInByCode = onCall(async (request) => {
   if (!codeSnap.exists || codeSnap.data().code !== code || !bookingSnap.exists) return { ok: false, reason: "no-match" };
   const b = bookingSnap.data();
   const hasChildren = (b.attendeeCount || 1) > 1 || b.guardianPlaying === false;
-  const [detailsSnap, sigSnap] = await Promise.all([
+  const needVenue = hasVenueWaiver(eventData);
+  const [detailsSnap, sigSnap, venueSnap] = await Promise.all([
     hasChildren ? bookingSnap.ref.collection("attendeeDetails").get() : Promise.resolve(null),
     db.collection("waiverSignatures").doc(`${uid}_${eventId}`).get(),
+    needVenue ? db.collection("waiverSignatures").doc(venueSigId(uid, eventId)).get() : Promise.resolve(null),
   ]);
   const attendees = detailsSnap ? detailsSnap.docs.map((d) => {
     const a = d.data();
@@ -3854,6 +3907,7 @@ export const checkInByCode = onCall(async (request) => {
       id: d.id, fullName: a.fullName || "", callsign: a.callsign || "", avatarUrl: a.avatarUrl || null, waiverSignatureId: a.waiverSignatureId || null,
       guardianName: a.guardianName || "", guardianPhone: a.guardianPhone || "", guardianPlaying: a.guardianPlaying !== false,
       needsGuardianOnSite: a.needsGuardianOnSite === true, fullFaceRequired: a.fullFaceRequired === true,
+      venueWaiverSigned: needVenue ? !!a.venueWaiverSignatureId : null,
     };
   }) : [];
   const result = {
@@ -3861,6 +3915,7 @@ export const checkInByCode = onCall(async (request) => {
     callsign: b.callsign || "Player",
     signedName: sigSnap.exists ? sigSnap.data().signedName || "" : "",
     waiverSigned: eventData.waiver ? sigSnap.exists : null,
+    venueWaiverSigned: needVenue ? (venueSnap.exists && venueSnap.data()?.waiverKind === "venue") : null,
     paid: b.paid === true,
     attendees,
     guardianPlaying: b.guardianPlaying !== false,
@@ -5123,7 +5178,7 @@ export const createTeamTicketCheckout = onCall(
     if (eventData.canceled) throw new HttpsError("failed-precondition", "This event has been canceled.");
     if (isMajorEvent(eventData)) throw new HttpsError("failed-precondition", "Buying tickets for others isn't available for Major events yet.");
     const { fieldData, ownerId } = await resolveEventHost(db, eventData);
-    assertEventStillOpen(eventData, fieldData);
+    assertSalesOpen(eventData, fieldData);
     if (!ownerId) throw new HttpsError("failed-precondition", "This field isn't set up to accept payments yet.");
     const ownerData = (await db.collection("owners").doc(ownerId).get()).data();
     if (!ownerData?.payoutsEnabled || !ownerData?.stripeConnectAccountId) {
@@ -5206,6 +5261,7 @@ export const createTeamTicketCheckout = onCall(
         sessionParams.expires_at = Math.floor(Math.max(cutoffMs, nowMs + 31 * 60 * 1000) / 1000);
       }
     }
+    clampExpiryToSalesCutoff(sessionParams, eventData, fieldData);
     const idempotencyKey = `team-checkout:${draftId}`;
     let session;
     try {
@@ -5375,10 +5431,11 @@ async function acceptTeamTicketCore(db, ticketId, callerUid, acks = {}) {
       t.get(db.collection("users").doc(callerUid)),
       eventData.waiver ? t.get(db.collection("waiverSignatures").doc(isChild ? `${callerUid}_${eventId}_${depId}` : `${callerUid}_${eventId}`)) : Promise.resolve(null),
       isChild ? t.get(db.collection("users").doc(callerUid).collection("dependents").doc(depId)) : Promise.resolve(null),
-      isChild && eventData.waiver ? t.get(db.collection("waiverSignatures").doc(`${callerUid}_${eventId}_${depId}_absent`)) : Promise.resolve(null),
+      isChild ? t.get(db.collection("waiverSignatures").doc(`${callerUid}_${eventId}_${depId}_absent`)) : Promise.resolve(null),
       isChild ? t.get(bookingRef.collection("attendeeDetails").doc(depId)) : Promise.resolve(null),
+      hasVenueWaiver(eventData) ? t.get(db.collection("waiverSignatures").doc(venueSigId(callerUid, eventId, isChild ? depId : null))) : Promise.resolve(null),
     ];
-    const [ticketSnap, holderSnap, bookingSnap, profileSnap, sigSnap, depSnap, absentSnap, attSnap] = await Promise.all(reads);
+    const [ticketSnap, holderSnap, bookingSnap, profileSnap, sigSnap, depSnap, absentSnap, attSnap, venueSnap] = await Promise.all(reads);
     if (!ticketSnap.exists || !holderSnap.exists) throw new HttpsError("not-found", "This ticket isn't waiting for you.");
     const ticket = ticketSnap.data();
     const holder = holderSnap.data();
@@ -5387,6 +5444,9 @@ async function acceptTeamTicketCore(db, ticketId, callerUid, acks = {}) {
     }
     const deadlineMs = ticket.deadlineAt?.toMillis?.() ?? 0;
     if (deadlineMs && deadlineMs < Date.now()) throw new HttpsError("failed-precondition", "The time to claim this ticket has run out — it went back to the buyer.");
+    if (hasVenueWaiver(eventData) && !(venueSnap?.exists && venueSnap.data()?.waiverKind === "venue")) {
+      throw new HttpsError("failed-precondition", "Sign the venue waiver first to claim this ticket.");
+    }
     if (eventData.waiver && !sigSnap?.exists) throw new HttpsError("failed-precondition", "Sign the waiver first to claim this ticket.");
     const profileData = profileSnap.data() || {};
     const now = new Date();
@@ -5445,8 +5505,8 @@ async function acceptTeamTicketCore(db, ticketId, callerUid, acks = {}) {
       if (attSnap?.exists) throw new HttpsError("already-exists", `${d.callsign || "This child"} is already booked for this event.`);
       const existing = bookingSnap.exists ? bookingSnap.data() : null;
       const guardianPlaying = existing ? existing.guardianPlaying !== false : false;
-      if (eventData.waiver && !guardianPlaying && absentSnap?.data()?.guardianAbsent !== true) {
-        throw new HttpsError("failed-precondition", "Sign the waiver's not-playing section first to claim this ticket.");
+      if (!guardianPlaying && absentSnap?.data()?.guardianAbsent !== true) {
+        throw new HttpsError("failed-precondition", "Tick \"I'm not playing\" to confirm you're claiming this ticket for your child only.");
       }
       // Youth rules (2026-11-28): same ticks as a booking, at claim time.
       const onSite = guardianPlaying || acks.guardianOnSite === true || existing?.guardianOnSite === true;
@@ -5471,6 +5531,8 @@ async function acceptTeamTicketCore(db, ticketId, callerUid, acks = {}) {
         waiverSignatureId: sigSnap?.exists ? sigSnap.id : null,
         waiverVersion: sigSnap?.data()?.waiverVersion || null,
         guardianNoticeVersion: sigSnap?.data()?.guardianNoticeVersion || null,
+        venueWaiverSignatureId: venueSnap?.exists ? venueSnap.id : null,
+        venueWaiverVersion: venueSnap?.data()?.waiverVersion || null,
         needsGuardian: youthStatus.needsGuardian,
         fullFace: youthStatus.needsFullFace,
       };

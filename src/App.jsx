@@ -37,8 +37,9 @@ import { EventTeamTickets, TicketOffersCard, GiveVoucherSheet, canGiveVoucher } 
 import PhotoCropper from "./PhotoCropper";
 import { CardPhotoChooser, ReportPhotoButton } from "./CardPhotoFlow";
 import { isCardBeta, useCardBeta, parseCardToken, collectCardCode, useCardOwner, useDeckCount, MyCardScreen, DeckScreen, CardCollectedOverlay, CardViewer, CardPhotoPrompt, useCardsTotal, RankUpWatcher, CardConsentGate, TIER_STYLE } from "./TradingCards";
-import { eventCloseMs, stateFromCity, parseFirstTime, timeZoneForState, wallClockToUtcMs, isDayOfPricing, currentPriceText } from "./lib/eventClose";
+import { eventCloseMs, stateFromCity, parseFirstTime, timeZoneForState, wallClockToUtcMs, isDayOfPricing, currentPriceText, salesCutoffMs } from "./lib/eventClose";
 import { readYouthRules, childYouthStatus, youthRulesSummary } from "./lib/youthRules";
+import { hasVenueWaiver } from "./lib/venueWaiver";
 import { FONTS } from "./theme";
 import { httpsCallable } from "firebase/functions";
 import { functions as firebaseFunctions } from "./lib/firebase";
@@ -704,9 +705,17 @@ function LoginScreen({ signIn, signUp, signInWithGoogle, sendPasswordReset, refe
   );
 }
 
+// Ticket sales cutoff (2026-11-28): past it, the event stays listed but
+// tagged, so players can still find the event their friends are going to.
+function salesCutoffPassed(ev, state) {
+  const cut = salesCutoffMs(ev, state);
+  return cut != null && Date.now() >= cut;
+}
+
 function EventCard({ ev, fallbackImageUrl, distanceMi, claimed, onClick, priceState }) {
   const { T, display, body, mono } = useTheme();
   const isToday = ev.date === localDateStr();
+  const salesClosedTag = !ev.canceled && salesCutoffPassed(ev, priceState ?? eventStateFor(ev));
   return (
     <button
       onClick={onClick}
@@ -718,6 +727,7 @@ function EventCard({ ev, fallbackImageUrl, distanceMi, claimed, onClick, priceSt
           {eventTypeTag(ev.type) && <Tag>{eventTypeTag(ev.type)}</Tag>}
           {(ev.isMajor || ev.showMajorTag) && <Tag>MAJOR</Tag>}
           {isToday && <Tag tone="live">TODAY</Tag>}
+          {salesClosedTag && <Tag tone="alert">SALES CLOSED</Tag>}
         </div>
         <div
           className="absolute bottom-2.5 left-3 text-[13px] font-semibold px-2.5 py-1.5"
@@ -874,6 +884,7 @@ function CommunitySpotlight({ events, fields, onOpenEvent }) {
                   <Tag tone="live">#{i + 1}</Tag>
                   {eventTypeTag(ev.type) && <Tag>{eventTypeTag(ev.type)}</Tag>}
                   {(ev.isMajor || ev.showMajorTag) && <Tag>MAJOR</Tag>}
+                  {!ev.canceled && salesCutoffPassed(ev, eventStateFor(ev, field)) && <Tag tone="alert">SALES CLOSED</Tag>}
                 </div>
                 <div className="absolute left-3 right-3 bottom-3">
                   <div className="text-[11px] font-medium" style={{ ...body, color: "rgba(255,255,255,0.8)" }}>{ev.fieldName}<ClaimedBadge claimed={!!field?.ownerId} size={12} /></div>
@@ -2168,12 +2179,15 @@ function HomeScreen({
 // Michael's sign-off (and attorney review) — bump GUARDIAN_NOTICE_VERSION in
 // hooks/useWaiverSignature.js whenever this changes.
 const GUARDIAN_NOTICE_TEXT = "By signing, I am signing this waiver on behalf of each child selected above, as their parent or legal guardian. I understand that Atlas is a booking platform and is not responsible for any liability arising from their participation.";
-// DRAFT wording (Michael, 2026-10-21; needs attorney review), shown on top of
-// the notice above when the parent books only their child profile(s) and
-// isn't playing. Bump GUARDIAN_ABSENT_NOTICE_VERSION in
-// hooks/useWaiverSignature.js whenever this changes.
+// DRAFT wording (Michael, 2026-10-21; needs attorney review), shown when the
+// parent books only their child profile(s) and isn't playing. Since
+// 2026-11-28 it's its own "I'm not playing" tick on the booking screen
+// (RealSim decision 13), separate from any waiver and shown on events with
+// no waiver too — so it no longer says "this waiver". Bump
+// GUARDIAN_ABSENT_NOTICE_VERSION in hooks/useWaiverSignature.js whenever
+// this changes.
 const guardianAbsentNoticeText = (fieldName) =>
-  `You are not playing in this event. By booking, you confirm that you are the parent or legal guardian of each child listed, and you authorize them to take part whether or not you remain on site. You accept all risks and responsibilities described in this waiver on their behalf as if you were playing alongside them. You confirm the phone number on your account is correct and that you can be reached during the event, and you authorize ${fieldName || "the field"} to seek emergency medical treatment for your child if you cannot be reached.`;
+  `You are not playing in this event. By booking, you confirm that you are the parent or legal guardian of each child listed, and you authorize them to take part whether or not you remain on site. You accept all risks and responsibilities of their participation on their behalf, as if you were playing alongside them. You confirm the phone number on your account is correct and that you can be reached during the event, and you authorize ${fieldName || "the field"} to seek emergency medical treatment for your child if you cannot be reached.`;
 
 // Full-screen viewer for field/event banner images (2026-11-09). Banners
 // often carry event details or a field map, so players need to read them
@@ -2337,6 +2351,7 @@ function ImageViewer({ src, alt = "", onClose }) {
 }
 
 function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favorited, onToggleFavorite, user, profile, signature, signWaiver, dependents = [], signedDependentIds = [], signedAbsentDependentIds = [],
+  venueSignature = null, signedVenueDependentIds = [], signAbsentAck,
   myBooking, myBookingLoading, whosGoing, whosGoingLoading, whosInterested, whosInterestedLoading, bookEvent, cancelBooking, createBookingCheckout,
   fieldVouchers, redeemVoucher, teamTicketsSlot = null }) {
   const { T, display, body, mono, theme } = useTheme();
@@ -2349,15 +2364,27 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   // time (2026-10-24 — see lib/eventClose.js; the server enforces the same).
   const isPast = (ev.endDate || ev.date) < localDateStr();
   const closeAtMs = eventCloseMs(ev, ev.isMajor ? ev.venueState : stateFromCity(field?.city));
+  // Ticket sales cutoff (2026-11-28): new purchases stop here; booked
+  // players keep their ticket, check-in code and cancel options.
+  const salesCutAtMs = salesCutoffMs(ev, ev.isMajor ? ev.venueState : stateFromCity(field?.city));
   const [closeTick, setCloseTick] = useState(() => Date.now());
   useEffect(() => {
-    if (closeAtMs == null) return undefined;
-    const wait = closeAtMs - Date.now();
-    if (wait <= 0 || wait > 86400000) return undefined;
+    // Wake at whichever of the two moments comes next.
+    const now = Date.now();
+    const next = [salesCutAtMs, closeAtMs].filter((t) => t != null && t > now).sort((a, b) => a - b)[0];
+    if (next == null) return undefined;
+    const wait = next - now;
+    if (wait > 86400000) return undefined;
     const timer = setTimeout(() => setCloseTick(Date.now()), wait + 500);
     return () => clearTimeout(timer);
-  }, [closeAtMs]);
+  }, [closeAtMs, salesCutAtMs, closeTick]);
   const bookingClosed = isPast || (closeAtMs != null && closeTick >= closeAtMs);
+  const salesCutPassed = salesCutAtMs != null && closeTick >= salesCutAtMs;
+  // Every "can I buy a ticket now?" check below reads this one.
+  const salesClosed = bookingClosed || salesCutPassed;
+  const salesCutLabel = salesCutAtMs != null
+    ? new Date(salesCutAtMs).toLocaleString("en-US", { timeZone: timeZoneForState(ev.isMajor ? ev.venueState : stateFromCity(field?.city)), weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" })
+    : null;
   // Still needed to determine whether this is a paid event at all (for
   // routing to the right booking flow) — the fee/total display itself
   // was removed from the button, so only this piece survives.
@@ -2538,6 +2565,14 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   const needsFullFaceTick = fullFaceKids.length > 0;
   const youthAcks = { guardianOnSite: needsOnSiteTick && guardianOnSiteTick, fullFaceAck: needsFullFaceTick && fullFaceTick };
   const youthMissing = (needsOnSiteTick && !guardianOnSiteTick) || (needsFullFaceTick && !fullFaceTick);
+  // "I'm not playing" (child-only bookings): one standalone tick, separate
+  // from the waivers (RealSim decision 13, 2026-11-28). Each child gets an
+  // acknowledgement doc the first time; the server requires it on every
+  // child-only booking, waiver or not.
+  const [absentTick, setAbsentTick] = useState(false);
+  const absentKidsTodo = guardianPlaying ? [] : selectedDependents.filter((d) => !signedAbsentDependentIds.includes(d.id));
+  const needsAbsentTick = absentKidsTodo.length > 0;
+  const absentMissing = needsAbsentTick && !absentTick;
   const nobodySelected = !guardianPlaying && selectedDependents.length === 0;
   const attendeeCount = (guardianPlaying ? 1 : 0) + selectedDependents.length;
   const attendeeDependentIds = selectedDependents.map((d) => d.id);
@@ -2649,7 +2684,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   // Skins only ride along on a booking that goes through Stripe: hidden on
   // voucher-paid and $0 bookings (no payment to attach them to — the
   // Appearance screen sells them there instead).
-  const skinAddonOn = isPaidEvent && !usingVoucher && !myBooking && !bookingClosed && !ev.canceled;
+  const skinAddonOn = isPaidEvent && !usingVoucher && !myBooking && !salesClosed && !ev.canceled;
   const [checkoutOpenedInfo, setCheckoutOpenedInfo] = useState(false);
   // The Stripe Checkout URL, once the waiver is saved and the session is
   // created. The player opens it with a second tap on "Continue to
@@ -2673,13 +2708,44 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
 
   // Soft cap: reservations never lock. Past the cap we just tell the player
   // up top that the field may still say yes — payment is always accepted.
-  const capacityReached = !!ev.maxCapacity && (ev.bookedCount || 0) >= ev.maxCapacity && !myBooking && !bookingClosed && !ev.canceled;
-  const waiverBlocking = ev.waiver && (
-    !signature
-    || selectedDependents.some((d) => !signedDependentIds.includes(d.id))
-    // Child-only: each child also needs the "parent not playing" acknowledgement.
-    || (!guardianPlaying && selectedDependents.some((d) => !signedAbsentDependentIds.includes(d.id)))
-  );
+  const capacityReached = !!ev.maxCapacity && (ev.bookedCount || 0) >= ev.maxCapacity && !myBooking && !salesClosed && !ev.canceled;
+  // Waivers still to sign for this booking, in the order they're shown:
+  // a Major's venue waiver first, then the event's own (2026-11-28). Each is
+  // its own step in the waiver sheet.
+  const venueWaiverOn = hasVenueWaiver(ev);
+  const pendingWaiverKinds = [
+    venueWaiverOn && (!venueSignature || selectedDependents.some((d) => !signedVenueDependentIds.includes(d.id))) ? "venue" : null,
+    ev.waiver && (!signature || selectedDependents.some((d) => !signedDependentIds.includes(d.id))) ? "event" : null,
+  ].filter(Boolean);
+  const waiverBlocking = pendingWaiverKinds.length > 0;
+  // Snapshot of the steps when the sheet opened, so a step's own signature
+  // landing mid-flow can't renumber "Step 1 of 2".
+  const [waiverQueue, setWaiverQueue] = useState([]);
+  const [waiverStepTotal, setWaiverStepTotal] = useState(0);
+  const currentWaiverKind = waiverQueue[0] || null;
+  const venueDisplayName = ev.venueWaiver?.venueName || ev.venueName || "Venue";
+  const currentWaiver = currentWaiverKind === "venue" ? ev.venueWaiver : currentWaiverKind === "event" ? ev.waiver : null;
+  const openWaiverSheet = () => {
+    setWaiverQueue(pendingWaiverKinds);
+    setWaiverStepTotal(pendingWaiverKinds.length);
+    setScrolledToEnd(false);
+    setAgreed(false);
+    setSignError("");
+    setShowWaiver(true);
+  };
+  // Writes the "I'm not playing" acknowledgement docs, if any are missing,
+  // right before the booking call (both proceed paths below).
+  const ensureAbsentAcks = async () => {
+    if (!needsAbsentTick) return;
+    await signAbsentAck({
+      uid: user.uid,
+      eventId: ev.id,
+      fieldId: ev.fieldId ?? null,
+      hostOwnerId: ev.hostOwnerId ?? null,
+      signedName: legalName.trim() || profile?.callsign || "Guardian",
+      dependents: absentKidsTodo.map((d) => ({ id: d.id, fullName: d.fullName })),
+    });
+  };
   // An unclaimed field has no owner on Atlas to see or honor a booking —
   // block new ones here regardless of price, the same way the backend
   // now does (bookFreeEvent/createBookingCheckout). Gated on fieldsLoading
@@ -2702,7 +2768,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     || (priceOptions?.choices || []).some((ch) => (ch.priceCents || 0) > 0)
     || rentalsCents > 0;
   const awaitingPayoutSetup = fieldHostedEvent && !fieldsLoading && !!field?.ownerId && !field.bookingsLive
-    && eventMayCost && !myBooking && !ev.canceled && !bookingClosed
+    && eventMayCost && !myBooking && !ev.canceled && !salesClosed
     // bookEventWithVoucher never touches Stripe, so a player holding credit
     // for this field keeps the normal Reserve/Redeem button.
     && !bestFieldVoucher;
@@ -2722,6 +2788,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     // walk-on paying at the gate in cash just as much as one booking free.
     const location = await (locationPromiseRef.current || getQuickLocation());
     try {
+      await ensureAbsentAcks();
       if (isPaidEvent) {
         const url = await createBookingCheckout(ev.id, selectedChoiceId, location, selectedRentalPicks, attendeeDependentIds, sentGroupPicks, guardianPlaying, skinAddonOn ? skinPickRequest(skinPick) : null, youthAcks);
         // Two-tap checkout (2026-10-14). This used to pre-open a blank tab
@@ -2783,6 +2850,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     setBookingError("");
     const location = await (locationPromiseRef.current || getQuickLocation());
     try {
+      await ensureAbsentAcks();
       await redeemVoucher(ev.id, bestFieldVoucher.id, selectedChoiceId, location, attendeeDependentIds, sentGroupPicks, guardianPlaying, youthAcks);
       setBookingBusy(false);
     } catch (err) {
@@ -2816,10 +2884,14 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
         : "Tick the full face protection box above to continue.");
       return;
     }
+    if (absentMissing) {
+      setBookingError("Tick \"I'm not playing\" above to book for your child only.");
+      return;
+    }
     if (usingVoucher) {
       if (waiverBlocking) {
         setPendingVoucherRedeem(true);
-        setShowWaiver(true);
+        openWaiverSheet();
         return;
       }
       proceedToRedeemVoucher();
@@ -2827,7 +2899,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     }
     setPendingVoucherRedeem(false); // defensive — a stale voucher-toggle-on-waiver-open shouldn't hijack a normal Reserve
     if (waiverBlocking) {
-      setShowWaiver(true);
+      openWaiverSheet();
       return;
     }
     proceedToBook();
@@ -2868,7 +2940,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   };
 
   const handleSign = async () => {
-    if (!legalName.trim() || !agreed || !user) return;
+    if (!legalName.trim() || !agreed || !user || !currentWaiver) return;
     setSigning(true);
     setSignError("");
     try {
@@ -2878,10 +2950,19 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
         fieldId: ev.fieldId ?? null,
         hostOwnerId: ev.hostOwnerId ?? null,
         signedName: legalName.trim(),
-        waiverVersion: ev.waiver.version,
+        waiverVersion: currentWaiver.version,
         dependents: selectedDependents.map((d) => ({ id: d.id, fullName: d.fullName })),
-        guardianAbsent: !guardianPlaying,
+        kind: currentWaiverKind,
+        venueName: currentWaiverKind === "venue" ? venueDisplayName : null,
       });
+      // More than one waiver: move on to the next step instead of booking.
+      if (waiverQueue.length > 1) {
+        setWaiverQueue((q) => q.slice(1));
+        setScrolledToEnd(false);
+        setAgreed(false);
+        setSigning(false);
+        return;
+      }
       setShowWaiver(false);
       // Signing is step one of booking now, not a standalone action —
       // proceed straight into the real booking (or voucher redemption,
@@ -2958,6 +3039,21 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
         </div>
 
         <div className="px-5 mt-4 flex flex-col gap-3">
+          {salesCutLabel && !bookingClosed && !ev.canceled && (
+            salesCutPassed ? (
+              <div className="p-4" style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: 6 }}>
+                <p className="text-[13px] font-medium" style={{ ...body, color: T.ash }}>Ticket sales closed {salesCutLabel}.</p>
+                <p className="text-[12px] mt-1" style={{ ...body, color: T.ashDim }}>
+                  {myBooking ? "You're booked — your ticket and check-in code work as normal." : "The organizer isn't taking new bookings for this event, including at the gate."}
+                </p>
+              </div>
+            ) : (
+              <div className="p-3 flex items-center gap-2" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+                <CalendarDays size={15} color={T.ashDim} />
+                <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>Ticket sales close {salesCutLabel}.</p>
+              </div>
+            )
+          )}
           {capacityReached && (
             <div className="p-4" style={{ background: "rgba(21,84,184,0.08)", border: `1px solid ${T.accent}`, borderRadius: 6 }}>
               <div className="text-[13px] font-semibold mb-1" style={{ ...display, color: T.accent }}>Event capacity reached</div>
@@ -2972,7 +3068,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                 Bookings aren't open yet — this field is finishing its payment setup on Atlas.
               </p>
             </div>
-          ) : !ev.canceled && (ev.bookingOpensAt || (fieldBookingsLive && !bookingClosed)) && (
+          ) : !ev.canceled && (ev.bookingOpensAt || (fieldBookingsLive && !salesClosed)) && (
             ev.bookingOpensAt && localDateStr() < ev.bookingOpensAt ? (
               <div className="p-4" style={{ background: "rgba(21,84,184,0.08)", border: `1px solid ${T.accent}`, borderRadius: 6 }}>
                 <p className="text-[13px] font-medium" style={{ ...body, color: T.accent }}>
@@ -3090,7 +3186,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             </button>
           )}
 
-          {activeGroups.length > 0 && !myBooking && !bookingClosed && !ev.canceled && activeGroups.map((g) => (
+          {activeGroups.length > 0 && !myBooking && !salesClosed && !ev.canceled && activeGroups.map((g) => (
             <div key={g.id} className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, outline: missingGroup?.id === g.id ? `1.5px solid ${T.accent}` : "none", outlineOffset: -1 }}>
               <Eyebrow>{groupTitle(g)}{g.required ? "" : " (optional)"}</Eyebrow>
               <div className="flex flex-wrap gap-2">
@@ -3122,7 +3218,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             </div>
           ))}
 
-          {priceOptions?.choices?.length > 0 && !myBooking && !bookingClosed && !ev.canceled && (
+          {priceOptions?.choices?.length > 0 && !myBooking && !salesClosed && !ev.canceled && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, outline: choiceMissing ? `1.5px solid ${T.accent}` : "none", outlineOffset: -1 }}>
               <Eyebrow>{priceOptions.label}{priceOptions.required ? "" : " (optional)"}</Eyebrow>
               <div className="flex flex-wrap gap-2">
@@ -3147,7 +3243,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             </div>
           )}
 
-          {dependents.length > 0 && !myBooking && !bookingClosed && !ev.canceled && !fieldUnclaimed && (
+          {dependents.length > 0 && !myBooking && !salesClosed && !ev.canceled && !fieldUnclaimed && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Who's attending?</Eyebrow>
               <div className="flex flex-col gap-2 mt-1">
@@ -3244,6 +3340,22 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                   </div>
                 </button>
               )}
+              {needsAbsentTick && (
+                <button
+                  onClick={() => setAbsentTick((v) => !v)}
+                  disabled={bookingBusy}
+                  className="w-full flex items-start gap-3 p-2 mt-2 text-left"
+                  style={{ background: absentTick ? T.tintGood : T.panelAlt, borderRadius: 6 }}
+                >
+                  <div className="w-5 h-5 mt-0.5 flex items-center justify-center flex-shrink-0" style={{ borderRadius: 5, border: `1.5px solid ${absentTick ? T.good : T.line}`, background: absentTick ? T.good : "transparent" }}>
+                    {absentTick && <Check size={13} color={T.inverse} strokeWidth={3} />}
+                  </div>
+                  <div className="text-[12px]" style={{ ...body, color: T.ash }}>
+                    <div className="font-semibold mb-1">I'm not playing</div>
+                    <div style={{ color: T.ashDim }}>{guardianAbsentNoticeText(ev.venueName || ev.fieldName || field?.name)}</div>
+                  </div>
+                </button>
+              )}
             </div>
           )}
 
@@ -3279,7 +3391,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             </div>
           )}
 
-          {bestFieldVoucher && !myBooking && !bookingClosed && !ev.canceled && (entryPriceCents > 0 || choiceMissing) && (
+          {bestFieldVoucher && !myBooking && !salesClosed && !ev.canceled && (entryPriceCents > 0 || choiceMissing) && (
             voucherCoversCost ? (
               // A toggle, not a second action button — applying the
               // voucher is now a single step inside the one Reserve/
@@ -3322,16 +3434,22 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             )
           )}
 
-          {ev.waiver && (
-            signature ? (
+          {(ev.waiver || venueWaiverOn) && (
+            (!venueWaiverOn || venueSignature) && (!ev.waiver || signature) ? (
               <div className="p-3 flex items-center gap-2" style={{ background: "rgba(52,211,153,0.08)", border: `1px solid ${T.good}`, borderRadius: 6 }}>
                 <Check size={15} color={T.good} />
-                <div className="text-[12px] font-medium" style={{ ...body, color: T.ash }}>Waiver signed as {signature.signedName}</div>
+                <div className="text-[12px] font-medium" style={{ ...body, color: T.ash }}>
+                  {venueWaiverOn && ev.waiver ? "Venue and event waivers" : "Waiver"} signed as {(signature || venueSignature).signedName}
+                </div>
               </div>
-            ) : !bookingClosed && (
+            ) : !salesClosed && (
               <div className="p-3 flex items-center gap-2" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
                 <FileSignature size={15} color={T.ashDim} />
-                <div className="text-[12px]" style={{ ...body, color: T.ashDim }}>This event requires a signed waiver — you'll sign it when you reserve.</div>
+                <div className="text-[12px]" style={{ ...body, color: T.ashDim }}>
+                  {venueWaiverOn && ev.waiver
+                    ? `This event requires two signed waivers — the ${venueDisplayName} venue waiver and the event waiver. You'll sign both when you reserve.`
+                    : "This event requires a signed waiver — you'll sign it when you reserve."}
+                </div>
               </div>
             )
           )}
@@ -3372,7 +3490,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             field={ev.isMajor ? { rentals: ev.rentals } : field}
             rentalsOnly={!!ev.isMajor}
             rentalPick={{
-              options: rentalOptions.length > 0 && !myBooking && !bookingClosed && !ev.canceled && !usingVoucher ? rentalOptions : [],
+              options: rentalOptions.length > 0 && !myBooking && !salesClosed && !ev.canceled && !usingVoucher ? rentalOptions : [],
               quantities: rentalQty,
               caps: rentalCaps,
               onSetQty: setRentalCount,
@@ -3435,6 +3553,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
         ) : bookingClosed ? (
           <span className="px-6 py-3 font-semibold text-[13px]" style={{ ...display, color: T.ashFaint, border: `1px solid ${T.line}`, borderRadius: T.rPill }}>
             Event Ended
+          </span>
+        ) : salesCutPassed && !myBooking ? (
+          <span className="px-6 py-3 font-semibold text-[13px]" style={{ ...display, color: T.ashFaint, border: `1px solid ${T.line}`, borderRadius: T.rPill }}>
+            Ticket Sales Closed
           </span>
         ) : myBooking ? (
           confirmCancel ? (
@@ -3511,7 +3633,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             className="px-6 py-3 font-semibold text-[13px] transition-transform duration-100 active:scale-95"
             style={{ ...display, background: usingVoucher ? T.good : T.cta, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowMd, opacity: bookingBusy || choiceMissing || nobodySelected ? 0.6 : 1 }}
           >
-            {bookingBusy ? "…" : choiceMissing ? `Choose ${missingGroup ? missingGroup.label : priceOptions.label}` : nobodySelected ? "Pick Who's Attending" : waiverBlocking ? "Sign Waiver to Reserve" : usingVoucher ? "Redeem Voucher" : "Reserve This Event"}
+            {bookingBusy ? "…" : choiceMissing ? `Choose ${missingGroup ? missingGroup.label : priceOptions.label}` : nobodySelected ? "Pick Who's Attending" : waiverBlocking ? (pendingWaiverKinds.length > 1 ? "Sign Waivers to Reserve" : "Sign Waiver to Reserve") : usingVoucher ? "Redeem Voucher" : "Reserve This Event"}
           </button>
         )}
       </div>
@@ -3537,7 +3659,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
         </div>
       )}
 
-      {showWaiver && ev.waiver && (
+      {showWaiver && currentWaiver && (
         <div
           onClick={() => !signing && setShowWaiver(false)}
           className="fixed inset-0 flex items-end"
@@ -3550,23 +3672,31 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           >
             <div className="sticky top-0 px-5 pt-4 pb-3 flex items-center justify-between" style={{ background: T.void, borderBottom: `1px solid ${T.line}` }}>
               <div>
-                <h2 className="text-[16px] font-semibold" style={{ ...display, color: T.ash }}>Sign to Reserve</h2>
-                <p className="text-[11px]" style={{ ...body, color: T.ashFaint }}>{field?.name || ev.venueName || ev.fieldName} Waiver</p>
+                <h2 className="text-[16px] font-semibold" style={{ ...display, color: T.ash }}>
+                  {venueWaiverOn ? (currentWaiverKind === "venue" ? "Venue Waiver" : "Event Waiver") : "Sign to Reserve"}
+                </h2>
+                <p className="text-[11px]" style={{ ...body, color: T.ashFaint }}>
+                  {waiverStepTotal > 1 ? `Step ${waiverStepTotal - waiverQueue.length + 1} of ${waiverStepTotal} · ` : ""}
+                  {currentWaiverKind === "venue" ? `${venueDisplayName} Waiver` : venueWaiverOn ? `${ev.title} Waiver` : `${field?.name || ev.venueName || ev.fieldName} Waiver`}
+                </p>
               </div>
               <button onClick={() => !signing && setShowWaiver(false)} className="w-8 h-8 flex items-center justify-center">
                 <X size={18} color={T.ashDim} />
               </button>
             </div>
             <div className="px-5 py-4">
-              {ev.waiver.isDemo !== false && (
+              {currentWaiver.isDemo !== false && (
                 <span className="inline-block text-[9px] font-semibold px-1.5 py-0.5 mb-3" style={{ ...mono, color: T.ashFaint, border: `1px solid ${T.line}`, borderRadius: T.rPill }}>DEMO DATA</span>
               )}
               <div
+                key={currentWaiverKind}
+                // A waiver short enough not to scroll counts as read.
+                ref={(el) => { if (el && !scrolledToEnd && el.scrollHeight - el.clientHeight < 20) setScrolledToEnd(true); }}
                 onScroll={handleWaiverScroll}
                 className="text-[12px] leading-relaxed p-3 mb-3"
                 style={{ ...body, color: T.ashDim, background: T.panelAlt, borderRadius: 4, maxHeight: 220, overflowY: "auto", whiteSpace: "pre-wrap" }}
               >
-                {ev.waiver.text}
+                {currentWaiver.text}
               </div>
               {!scrolledToEnd && (
                 <p className="text-[11px] mb-3" style={{ ...body, color: T.ashFaint }}>Scroll to the bottom to continue.</p>
@@ -3579,17 +3709,11 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                         Signing for {selectedDependents.map((d) => d.callsign || d.fullName).join(", ")}
                       </div>
                       {GUARDIAN_NOTICE_TEXT}
-                      {!guardianPlaying && (
-                        <div className="mt-2 pt-2" style={{ borderTop: `1px solid ${T.line}` }}>
-                          <div className="text-[10px] font-semibold uppercase mb-1" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.04em" }}>You are not playing</div>
-                          {guardianAbsentNoticeText(ev.fieldName || field?.name)}
-                        </div>
-                      )}
                     </div>
                   )}
                   <label className="flex items-start gap-2 mb-3 text-[12px]" style={{ ...body, color: T.ashDim }}>
                     <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} className="mt-0.5" />
-                    {selectedDependents.length > 0 ? (guardianPlaying ? "I have read and agree to the terms above, and to the guardian notice." : "I have read and agree to the terms above, the guardian notice, and the not-playing section.") : "I have read and agree to the terms above."}
+                    {selectedDependents.length > 0 ? "I have read and agree to the terms above, and to the guardian notice." : "I have read and agree to the terms above."}
                   </label>
                   <div className="mb-3">
                     <div className="text-[10px] font-semibold uppercase mb-1" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.04em" }}>Signing As</div>
@@ -3610,7 +3734,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                     className="w-full py-3 text-[13px] font-semibold"
                     style={{ ...display, background: T.cta, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowMd, opacity: !agreed || !legalName.trim() || signing ? 0.5 : 1 }}
                   >
-                    {signing ? "Signing & Reserving…" : "Sign & Reserve"}
+                    {waiverQueue.length > 1 ? (signing ? "Signing…" : "Sign & Continue") : (signing ? "Signing & Reserving…" : "Sign & Reserve")}
                   </button>
                 </>
               )}
@@ -10862,7 +10986,7 @@ function AppShell() {
   }, []);
 
   const activeEvent = events.find((e) => e.id === activeEventId) || null;
-  const { signature, signedDependentIds, signedAbsentDependentIds, signWaiver } = useWaiverSignature(user?.uid, activeEvent?.id);
+  const { signature, signedDependentIds, signedAbsentDependentIds, venueSignature, signedVenueDependentIds, signWaiver, signAbsentAck } = useWaiverSignature(user?.uid, activeEvent?.id);
   const { booking: myBooking, bookingLoading: myBookingLoading } = useMyBooking(user?.uid, activeEvent?.id);
   // Team Bookings (2026-11-05): tickets waiting for / held by this player,
   // and the ones they bought for the open event.
@@ -11345,6 +11469,9 @@ function AppShell() {
         dependents={dependents}
         signedDependentIds={signedDependentIds}
         signedAbsentDependentIds={signedAbsentDependentIds}
+        venueSignature={venueSignature}
+        signedVenueDependentIds={signedVenueDependentIds}
+        signAbsentAck={signAbsentAck}
         myBooking={myBooking}
         myBookingLoading={myBookingLoading}
         whosGoing={whosGoing}
@@ -11378,6 +11505,9 @@ function AppShell() {
             signature={signature}
             signedDependentIds={signedDependentIds}
             signedAbsentDependentIds={signedAbsentDependentIds}
+            venueSignature={venueSignature}
+            signedVenueDependentIds={signedVenueDependentIds}
+            signAbsentAck={signAbsentAck}
             signWaiver={signWaiver}
             guardianNoticeText={GUARDIAN_NOTICE_TEXT}
             guardianAbsentNoticeText={guardianAbsentNoticeText}

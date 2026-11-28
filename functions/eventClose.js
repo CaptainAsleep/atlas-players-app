@@ -116,6 +116,35 @@ export function isEventClosed(ev, state, nowMs = Date.now()) {
   return close != null && nowMs >= close;
 }
 
+// Ticket sales cutoff (2026-11-28, per Michael after the RealSim call).
+// Optional salesCloseDate ("YYYY-MM-DD") + salesCloseTime ("HH:MM", default
+// 23:59), wall clock in the event's time zone, same as date/startTime. New
+// purchases stop then (paid, free, voucher, team-ticket purchase, walk-ups);
+// claiming an already-bought team ticket, check-in and cancelling still run
+// to eventCloseMs. A cutoff at or after the event's own close does nothing.
+export const DEFAULT_SALES_CLOSE_TIME = "23:59";
+
+// The cutoff itself (UTC ms) when it's set and lands before the event's own
+// close; otherwise null.
+export function salesCutoffMs(ev, state) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(ev?.salesCloseDate || ""))) return null;
+  const minutes = parseFirstTime(ev.salesCloseTime || DEFAULT_SALES_CLOSE_TIME) ?? parseFirstTime(DEFAULT_SALES_CLOSE_TIME);
+  const cut = wallClockToUtcMs(ev.salesCloseDate, minutes, timeZoneForState(state));
+  if (cut == null) return null;
+  const close = eventCloseMs(ev, state);
+  return close != null && cut >= close ? null : cut;
+}
+
+// When new ticket sales stop: the cutoff, or the event's own close.
+export function salesCloseMs(ev, state) {
+  return salesCutoffMs(ev, state) ?? eventCloseMs(ev, state);
+}
+
+export function isSalesClosed(ev, state, nowMs = Date.now()) {
+  const close = salesCloseMs(ev, state);
+  return close != null && nowMs >= close;
+}
+
 // Prepay vs. day-of pricing (2026-10-30, per Michael — first used by The
 // Compound: $20 prepay, $25 on game day). `price` stays the prepay price;
 // an optional `dayOfPrice` (same free-text format) takes over at midnight

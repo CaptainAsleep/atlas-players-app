@@ -5,8 +5,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Ticket, X, Search, Users, ChevronRight, Check } from "lucide-react";
 import { useTheme } from "./hooks/useTheme";
-import { currentPriceText, eventCloseMs, stateFromCity } from "./lib/eventClose";
+import { currentPriceText, eventCloseMs, stateFromCity, isSalesClosed } from "./lib/eventClose";
 import { readYouthRules, childYouthStatus } from "./lib/youthRules";
+import { hasVenueWaiver } from "./lib/venueWaiver";
 import { ageOnDate } from "./hooks/useDependents";
 import {
   MAX_TEAM_TICKETS, msOf, countdownLabel, callableMessage,
@@ -179,8 +180,10 @@ export function canBuyForOthers(ev, field) {
   if (!ev || ev.canceled || ev.isMajor) return false;
   if (Array.isArray(ev.selectionGroups) && ev.selectionGroups.length > 0) return false;
   if (!field?.ownerId) return false;
-  const close = eventCloseMs(ev, priceState(ev, field));
-  if (close != null && Date.now() >= close) return false;
+  // Ticket sales cutoff (2026-11-28) stops buying new team tickets too;
+  // claiming ones already bought stays open until the event (see `closed`
+  // in EventTeamTickets).
+  if (isSalesClosed(ev, priceState(ev, field))) return false;
   return basePriceCents(ev, field) > 0;
 }
 
@@ -327,16 +330,28 @@ function BuyTeamTicketsSheet({ ev, field, profile, myBooking, onClose }) {
 }
 
 // --- Claim -----------------------------------------------------------------------
-function ClaimTicketSheet({ ev, field, holding, profile, user, myBooking, dependents, signature, signedDependentIds, signedAbsentDependentIds, signWaiver, guardianNoticeText, guardianAbsentNoticeText, onClose }) {
+function ClaimTicketSheet({ ev, field, holding, profile, user, myBooking, dependents, signature, signedDependentIds, signedAbsentDependentIds, venueSignature, signedVenueDependentIds, signAbsentAck, signWaiver, guardianNoticeText, guardianAbsentNoticeText, onClose }) {
   const { T, display, body, mono } = useTheme();
   const isChild = holding.kind === "child";
   const dep = isChild ? (dependents || []).find((d) => d.id === holding.dependentId) : null;
   const guardianPlaying = !!myBooking && myBooking.guardianPlaying !== false;
-  const needsSignature = !!ev.waiver && (
-    isChild
-      ? !signedDependentIds.includes(holding.dependentId) || (!guardianPlaying && !signedAbsentDependentIds.includes(holding.dependentId))
-      : !signature
-  );
+  // Waivers to sign, as separate steps: a Major's venue waiver first, then
+  // the event's own (2026-11-28). Snapshotted at open so the queue doesn't
+  // shift while a step's signature lands.
+  const venueWaiverOn = hasVenueWaiver(ev);
+  const [waiverQueue, setWaiverQueue] = useState(() => [
+    venueWaiverOn && (isChild ? !signedVenueDependentIds.includes(holding.dependentId) : !venueSignature) ? "venue" : null,
+    ev.waiver && (isChild ? !signedDependentIds.includes(holding.dependentId) : !signature) ? "event" : null,
+  ].filter(Boolean));
+  const [stepTotal] = useState(waiverQueue.length);
+  const currentKind = waiverQueue[0] || null;
+  const currentWaiver = currentKind === "venue" ? ev.venueWaiver : currentKind === "event" ? ev.waiver : null;
+  const venueDisplayName = ev.venueWaiver?.venueName || ev.venueName || "Venue";
+  const needsSignature = !!currentWaiver;
+  // "I'm not playing" — its own tick, separate from the waivers, required
+  // for a child's ticket when the parent isn't booked themselves.
+  const needsAbsent = isChild && !guardianPlaying && !signedAbsentDependentIds.includes(holding.dependentId);
+  const [absentTick, setAbsentTick] = useState(false);
   const [scrolledToEnd, setScrolledToEnd] = useState(false);
   const [agreed, setAgreed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -349,9 +364,15 @@ function ClaimTicketSheet({ ev, field, holding, profile, user, myBooking, depend
   const needsFullFace = !!depStatus?.needsFullFace;
   const [onSiteTick, setOnSiteTick] = useState(false);
   const [fullFaceTick, setFullFaceTick] = useState(false);
-  const youthMissing = (needsOnSite && !onSiteTick) || (needsFullFace && !fullFaceTick);
-  const youthTicks = (needsOnSite || needsFullFace) && (
+  const youthMissing = (needsOnSite && !onSiteTick) || (needsFullFace && !fullFaceTick) || (needsAbsent && !absentTick);
+  const youthTicks = (needsOnSite || needsFullFace || needsAbsent) && (
     <>
+      {needsAbsent && (
+        <label className="flex items-start gap-2 mb-3 text-[12px]" style={{ ...body, color: T.ashDim }}>
+          <input type="checkbox" checked={absentTick} onChange={(e) => setAbsentTick(e.target.checked)} className="mt-0.5" />
+          <span><span style={{ fontWeight: 600, color: T.ash }}>I'm not playing.</span> {guardianAbsentNoticeText(ev.venueName || ev.fieldName || field?.name)}</span>
+        </label>
+      )}
       {needsOnSite && (
         <label className="flex items-start gap-2 mb-3 text-[12px]" style={{ ...body, color: T.ashDim }}>
           <input type="checkbox" checked={onSiteTick} onChange={(e) => setOnSiteTick(e.target.checked)} className="mt-0.5" />
@@ -367,6 +388,7 @@ function ClaimTicketSheet({ ev, field, holding, profile, user, myBooking, depend
     </>
   );
 
+  const lastStep = waiverQueue.length <= 1;
   const claim = async () => {
     setBusy(true);
     setError("");
@@ -378,9 +400,27 @@ function ClaimTicketSheet({ ev, field, holding, profile, user, myBooking, depend
           fieldId: ev.fieldId ?? null,
           hostOwnerId: ev.hostOwnerId ?? null,
           signedName: legalName.trim(),
-          waiverVersion: ev.waiver.version,
+          waiverVersion: currentWaiver.version,
           dependents: isChild && dep ? [{ id: dep.id, fullName: dep.fullName }] : [],
-          guardianAbsent: isChild && !guardianPlaying,
+          kind: currentKind,
+          venueName: currentKind === "venue" ? venueDisplayName : null,
+        });
+        if (!lastStep) {
+          setWaiverQueue((q) => q.slice(1));
+          setScrolledToEnd(false);
+          setAgreed(false);
+          setBusy(false);
+          return;
+        }
+      }
+      if (needsAbsent && dep) {
+        await signAbsentAck({
+          uid: user.uid,
+          eventId: ev.id,
+          fieldId: ev.fieldId ?? null,
+          hostOwnerId: ev.hostOwnerId ?? null,
+          signedName: legalName.trim() || profile?.callsign || "Guardian",
+          dependents: [{ id: dep.id, fullName: dep.fullName }],
         });
       }
       await acceptTeamTicket({ ticketId: holding.ticketId, guardianOnSite: needsOnSite && onSiteTick, fullFaceAck: needsFullFace && fullFaceTick });
@@ -400,8 +440,22 @@ function ClaimTicketSheet({ ev, field, holding, profile, user, myBooking, depend
       )}
       {needsSignature ? (
         <>
-          <div onScroll={(e) => { const el = e.target; if (el.scrollHeight - el.scrollTop - el.clientHeight < 20) setScrolledToEnd(true); }} className="text-[12px] leading-relaxed p-3 mb-3" style={{ ...body, color: T.ashDim, background: T.panelAlt, borderRadius: 4, maxHeight: 220, overflowY: "auto", whiteSpace: "pre-wrap" }}>
-            {ev.waiver.text}
+          {venueWaiverOn && (
+            <div className="mb-2">
+              <div className="text-[14px] font-semibold" style={{ ...display, color: T.ash }}>{currentKind === "venue" ? "Venue Waiver" : "Event Waiver"}</div>
+              <div className="text-[11px]" style={{ ...body, color: T.ashFaint }}>
+                {stepTotal > 1 ? `Step ${stepTotal - waiverQueue.length + 1} of ${stepTotal} · ` : ""}{currentKind === "venue" ? `${venueDisplayName} Waiver` : `${ev.title} Waiver`}
+              </div>
+            </div>
+          )}
+          <div
+            key={currentKind}
+            ref={(el) => { if (el && !scrolledToEnd && el.scrollHeight - el.clientHeight < 20) setScrolledToEnd(true); }}
+            onScroll={(e) => { const el = e.target; if (el.scrollHeight - el.scrollTop - el.clientHeight < 20) setScrolledToEnd(true); }}
+            className="text-[12px] leading-relaxed p-3 mb-3"
+            style={{ ...body, color: T.ashDim, background: T.panelAlt, borderRadius: 4, maxHeight: 220, overflowY: "auto", whiteSpace: "pre-wrap" }}
+          >
+            {currentWaiver.text}
           </div>
           {!scrolledToEnd && <p className="text-[11px] mb-3" style={{ ...body, color: T.ashFaint }}>Scroll to the bottom to continue.</p>}
           {scrolledToEnd && (
@@ -410,26 +464,20 @@ function ClaimTicketSheet({ ev, field, holding, profile, user, myBooking, depend
                 <div className="p-3 mb-3 text-[12px] leading-relaxed" style={{ ...body, color: T.ashDim, background: T.panelAlt, borderRadius: 4, border: `1px solid ${T.line}` }}>
                   <div className="text-[10px] font-semibold uppercase mb-1" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.04em" }}>Signing for {holding.assigneeCallsign}</div>
                   {guardianNoticeText}
-                  {!guardianPlaying && (
-                    <div className="mt-2 pt-2" style={{ borderTop: `1px solid ${T.line}` }}>
-                      <div className="text-[10px] font-semibold uppercase mb-1" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.04em" }}>You are not playing</div>
-                      {guardianAbsentNoticeText(ev.fieldName || field?.name)}
-                    </div>
-                  )}
                 </div>
               )}
               <label className="flex items-start gap-2 mb-3 text-[12px]" style={{ ...body, color: T.ashDim }}>
                 <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} className="mt-0.5" />
-                {isChild ? (guardianPlaying ? "I have read and agree to the terms above, and to the guardian notice." : "I have read and agree to the terms above, the guardian notice, and the not-playing section.") : "I have read and agree to the terms above."}
+                {isChild ? "I have read and agree to the terms above, and to the guardian notice." : "I have read and agree to the terms above."}
               </label>
               <Label>Signing as</Label>
               <div className="px-3 py-2.5 mb-3 text-[14px] font-medium" style={{ ...display, background: T.panelAlt, border: `1px solid ${T.line}`, borderRadius: 4, color: legalName ? T.ash : T.alert }}>
                 {legalName || "Add your name in My Account to sign"}
               </div>
-              {youthTicks}
+              {lastStep && youthTicks}
               {error && <p className="text-[12px] mb-2" style={{ ...body, color: T.alert }}>{error}</p>}
-              <PrimaryButton onClick={claim} disabled={!agreed || !legalName.trim() || busy || (isChild && !dep) || youthMissing}>
-                {busy ? "Signing & claiming…" : "Sign & Claim Ticket"}
+              <PrimaryButton onClick={claim} disabled={!agreed || !legalName.trim() || busy || (isChild && !dep) || (lastStep && youthMissing)}>
+                {lastStep ? (busy ? "Signing & claiming…" : "Sign & Claim Ticket") : (busy ? "Signing…" : "Sign & Continue")}
               </PrimaryButton>
             </>
           )}
@@ -437,7 +485,7 @@ function ClaimTicketSheet({ ev, field, holding, profile, user, myBooking, depend
       ) : (
         <>
           <p className="text-[13px] mb-4" style={{ ...body, color: T.ashDim }}>
-            {ev.waiver ? "Your waiver's already signed." : "This event has no waiver to sign."} Claim the ticket to lock in {isChild ? `${holding.assigneeCallsign}'s` : "your"} spot.
+            {ev.waiver || venueWaiverOn ? `Your waiver${ev.waiver && venueWaiverOn ? "s are" : "'s"} already signed.` : "This event has no waiver to sign."} Claim the ticket to lock in {isChild ? `${holding.assigneeCallsign}'s` : "your"} spot.
           </p>
           {youthTicks}
           {error && <p className="text-[12px] mb-2" style={{ ...body, color: T.alert }}>{error}</p>}
@@ -482,7 +530,7 @@ const STATUS_LABEL = { unassigned: "Not assigned", pending: "Waiting", accepted:
 // Rendered inside EventDetailScreen. Shows (a) any ticket waiting for / held
 // by this player for this event, and (b) the buyer's own tickets plus the
 // "Buy tickets for others" entry point.
-export function EventTeamTickets({ ev, field, user, profile, myBooking, holdings = [], myTickets = [], dependents = [], signature, signedDependentIds = [], signedAbsentDependentIds = [], signWaiver, guardianNoticeText, guardianAbsentNoticeText }) {
+export function EventTeamTickets({ ev, field, user, profile, myBooking, holdings = [], myTickets = [], dependents = [], signature, signedDependentIds = [], signedAbsentDependentIds = [], venueSignature = null, signedVenueDependentIds = [], signAbsentAck, signWaiver, guardianNoticeText, guardianAbsentNoticeText }) {
   const { T, display, body, mono } = useTheme();
   const [buyOpen, setBuyOpen] = useState(false);
   const [claimFor, setClaimFor] = useState(null);
@@ -599,6 +647,7 @@ export function EventTeamTickets({ ev, field, user, profile, myBooking, holdings
         <ClaimTicketSheet
           ev={ev} field={field} holding={claimFor} profile={profile} user={user} myBooking={myBooking}
           dependents={dependents} signature={signature} signedDependentIds={signedDependentIds} signedAbsentDependentIds={signedAbsentDependentIds}
+          venueSignature={venueSignature} signedVenueDependentIds={signedVenueDependentIds} signAbsentAck={signAbsentAck}
           signWaiver={signWaiver} guardianNoticeText={guardianNoticeText} guardianAbsentNoticeText={guardianAbsentNoticeText}
           onClose={() => setClaimFor(null)}
         />

@@ -1211,6 +1211,13 @@ service cloud.firestore {
       // guardianAbsent: true, records that they agreed to the "you are not
       // playing" section of the guardian notice. Same ownership check.
       //
+      // Venue waiver (Majors, 2026-11-28): a second, optional waiver from
+      // the venue a Major runs at. Its docs carry waiverKind: 'venue' and sit
+      // at uid_eventId_venue (adult) and uid_eventId_dependentId_venue
+      // (child, same ownership check). The other shapes may not carry
+      // waiverKind, so a venue doc can never stand in for an event waiver
+      // doc or the other way round.
+      //
       // The guardian's own doc (no dependentId) must sit at exactly
       // uid_eventId — before 2026-10-21 any id was accepted, which would have
       // let someone create victimUid_eventId (with their own uid inside) and
@@ -1220,16 +1227,31 @@ service cloud.firestore {
           (
             !('dependentId' in request.resource.data)
             && !('guardianAbsent' in request.resource.data)
+            && !('waiverKind' in request.resource.data)
             && sigId == request.resource.data.uid + '_' + request.resource.data.eventId
           )
           || (
             !('guardianAbsent' in request.resource.data)
+            && !('waiverKind' in request.resource.data)
             && sigId == request.resource.data.uid + '_' + request.resource.data.eventId + '_' + request.resource.data.dependentId
             && exists(/databases/$(database)/documents/users/$(request.auth.uid)/dependents/$(request.resource.data.dependentId))
           )
           || (
             request.resource.data.guardianAbsent == true
+            && !('waiverKind' in request.resource.data)
             && sigId == request.resource.data.uid + '_' + request.resource.data.eventId + '_' + request.resource.data.dependentId + '_absent'
+            && exists(/databases/$(database)/documents/users/$(request.auth.uid)/dependents/$(request.resource.data.dependentId))
+          )
+          || (
+            request.resource.data.waiverKind == 'venue'
+            && !('dependentId' in request.resource.data)
+            && !('guardianAbsent' in request.resource.data)
+            && sigId == request.resource.data.uid + '_' + request.resource.data.eventId + '_venue'
+          )
+          || (
+            request.resource.data.waiverKind == 'venue'
+            && !('guardianAbsent' in request.resource.data)
+            && sigId == request.resource.data.uid + '_' + request.resource.data.eventId + '_' + request.resource.data.dependentId + '_venue'
             && exists(/databases/$(database)/documents/users/$(request.auth.uid)/dependents/$(request.resource.data.dependentId))
           )
         );

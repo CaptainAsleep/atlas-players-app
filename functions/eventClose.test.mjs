@@ -68,3 +68,29 @@ test("prepay vs day-of pricing", () => {
   }
   assert.equal(dayOfPriceStartMs({ price: "$20", dayOfPrice: "$25" }, "MI"), null);
 });
+
+test("ticket sales cutoff", async () => {
+  const { salesCutoffMs, salesCloseMs, isSalesClosed } = await import("./eventClose.js");
+  const ev = { date: "2026-12-19", startTime: "9:00 AM", endTime: "5:00 PM" };
+  // No cutoff: sales run to the event's own close.
+  assert.equal(salesCutoffMs(ev, "MI"), null);
+  assert.equal(salesCloseMs(ev, "MI"), eventCloseMs(ev, "MI"));
+  // Date only: 11:59 PM that day, Detroit (EST, UTC-5).
+  const cut = { ...ev, salesCloseDate: "2026-12-15" };
+  assert.equal(iso(salesCutoffMs(cut, "MI")), "2026-12-16T04:59:00.000Z");
+  assert.equal(iso(salesCutoffMs({ ...cut, salesCloseTime: "18:00" }, "MI")), "2026-12-15T23:00:00.000Z");
+  // Bad time text falls back to 11:59 PM.
+  assert.equal(iso(salesCutoffMs({ ...cut, salesCloseTime: "whenever" }, "MI")), "2026-12-16T04:59:00.000Z");
+  // Time zone follows the state.
+  assert.equal(iso(salesCutoffMs(cut, "CA")), "2026-12-16T07:59:00.000Z");
+  // At or after the event's own close it does nothing.
+  assert.equal(salesCutoffMs({ ...ev, salesCloseDate: "2026-12-20" }, "MI"), null);
+  assert.equal(salesCutoffMs({ ...ev, salesCloseDate: "2026-12-19", salesCloseTime: "17:00" }, "MI"), null);
+  assert.notEqual(salesCutoffMs({ ...ev, salesCloseDate: "2026-12-19", salesCloseTime: "08:00" }, "MI"), null);
+  // Malformed date = no cutoff.
+  assert.equal(salesCutoffMs({ ...ev, salesCloseDate: "12/15/2026" }, "MI"), null);
+  const c = salesCutoffMs(cut, "MI");
+  assert.equal(isSalesClosed(cut, "MI", c - 1), false);
+  assert.equal(isSalesClosed(cut, "MI", c), true);
+  assert.equal(isSalesClosed(ev, "MI", c), false);
+});
