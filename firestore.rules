@@ -588,6 +588,29 @@ service cloud.firestore {
         allow delete: if request.auth != null && request.auth.uid == uid;
         allow update: if false;
       }
+
+      // Packing List ticks (Majors, 2026-11-28). One doc per booking, keyed
+      // by the booker's uid: { uid, attendees: { self|dependentId: { itemId:
+      // true } }, listVersion, updatedAt }. Kept off the booking doc because
+      // bookings are public and webhook-written. The player reads and writes
+      // only their own ticks, and only while they hold a booking; the Major's
+      // organizer can read every list for the roster. staffCheck (game-day
+      // check) is reserved for the staff build — nobody can write it yet.
+      match /packing/{uid} {
+        allow read: if request.auth != null && (
+          request.auth.uid == uid
+          || get(/databases/$(database)/documents/events/$(eventId)).data.get('hostOwnerId', null) == request.auth.uid
+        );
+        allow create, update: if request.auth != null && request.auth.uid == uid
+          && exists(/databases/$(database)/documents/events/$(eventId)/bookings/$(uid))
+          && request.resource.data.uid == uid
+          && request.resource.data.attendees is map
+          && request.resource.data.attendees.size() <= 12
+          && (resource == null
+            ? request.resource.data.keys().hasOnly(["uid", "attendees", "listVersion", "updatedAt"])
+            : request.resource.data.diff(resource.data).affectedKeys().hasOnly(["attendees", "listVersion", "updatedAt"]));
+        allow delete: if request.auth != null && request.auth.uid == uid;
+      }
     }
     // A field owner's own account — separate from the player users/{uid}
     // collection entirely, even if the same person signs into both apps

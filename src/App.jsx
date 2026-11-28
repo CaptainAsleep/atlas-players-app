@@ -40,6 +40,8 @@ import { isCardBeta, useCardBeta, parseCardToken, collectCardCode, useCardOwner,
 import { eventCloseMs, stateFromCity, parseFirstTime, timeZoneForState, wallClockToUtcMs, isDayOfPricing, currentPriceText, salesCutoffMs } from "./lib/eventClose";
 import { readYouthRules, childYouthStatus, youthRulesSummary } from "./lib/youthRules";
 import { hasVenueWaiver } from "./lib/venueWaiver";
+import { hasPackingList } from "./lib/packingList";
+import { PackingListPreview, PackingListCard } from "./PackingList";
 import { FONTS } from "./theme";
 import { httpsCallable } from "firebase/functions";
 import { functions as firebaseFunctions } from "./lib/firebase";
@@ -3455,6 +3457,13 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           )}
 
           {teamTicketsSlot}
+
+          {/* Packing List (Majors, 2026-11-28): public preview before booking, the player's own checklist after. */}
+          {ev.isMajor && hasPackingList(ev) && !ev.canceled && (
+            myBooking && user
+              ? <PackingListCard ev={ev} list={ev.packingList} user={user} myBooking={myBooking} />
+              : <PackingListPreview list={ev.packingList} />
+          )}
 
           {ev.description && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>

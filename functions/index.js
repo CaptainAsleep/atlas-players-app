@@ -54,6 +54,7 @@ const verifyEmailSectionTemplate = readFileSync(path.join(templatesDir, "verify-
 const bookingConfirmationFirstTemplate = readFileSync(path.join(templatesDir, "booking-confirmation-first.html"), "utf-8");
 const bookingConfirmationRepeatTemplate = readFileSync(path.join(templatesDir, "booking-confirmation-repeat.html"), "utf-8");
 const teamOfficerWelcomeTemplate = readFileSync(path.join(templatesDir, "team-officer-welcome.html"), "utf-8");
+const packingListTemplate = readFileSync(path.join(templatesDir, "packing-list.html"), "utf-8");
 const organizerWelcomeTemplate = readFileSync(path.join(templatesDir, "organizer-welcome.html"), "utf-8");
 // Field-claim emails (2026-10-13): branded on the same shell as the other
 // Atlas emails, replacing Firebase's default verification email and the
@@ -68,6 +69,8 @@ const childGraduationTemplate = readFileSync(path.join(templatesDir, "child-grad
 const staffVerifyEmailTemplate = readFileSync(path.join(templatesDir, "staff-verify-email.html"), "utf-8");
 import { isPartyBooking, renderPartyBookingEmail } from "./bookingPartyEmail.js";
 import { hasVenueWaiver, venueSigId } from "./venueWaiver.js";
+import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems } from "./packingList.js";
+import { renderPackingBlock, insertPackingBlock, addDaysStr, localDateIn } from "./packingEmail.js";
 import { FULL_FACE_ACK_VERSION, readYouthRules, childYouthStatus, blockedMessage, encodeYouthFlags, decodeYouthFlags } from "./youthRules.js";
 import { isEventClosed, stateFromCity, dayOfPriceStartMs, isDayOfPricing, eventCloseMs, timeZoneForState, salesCutoffMs, isSalesClosed } from "./eventClose.js";
 import { MAX_TEAM_TICKETS, TeamTicketError, normalizeRecipient, normalizeTeamPurchase, teamTicketTotals, acceptDeadlineMs, teamDraftId, joinNames, fmtUsd } from "./teamTickets.js";
@@ -3323,6 +3326,15 @@ export const sendBookingConfirmationEmail = onDocumentCreated(
         "[STRIPE_NOTE]": stripeNote,
       });
       subject = `You're booked at ${fieldName}`;
+    }
+
+    // Packing List (Majors, 2026-11-28): the full list rides along, above
+    // the sign-off. Ticking happens only in the app.
+    if (eventData.isMajor === true && hasPackingList(eventData)) {
+      html = insertPackingBlock(html, renderPackingBlock(eventData.packingList, eventId, {
+        title: "Your packing list",
+        note: "Every player in your booking needs everything marked required. Tick it off in Atlas as you pack.",
+      }));
     }
 
     // Written back onto the event-scoped booking doc (events/{eventId}/bookings/{userId}),
@@ -7114,3 +7126,151 @@ export const setCardRank = onCall(async (request) => {
   const shown = await recomputeRank(db, ownerKind, ownerId);
   return { ok: true, rank: shown, given: rank };
 });
+
+// ===========================================================================
+// Packing List emails (Majors, 2026-11-28) — scope: claude/atlas-packing-list-scope.md
+// ===========================================================================
+
+// A published, live Major whose list should be emailed about at all.
+function packingEmailable(ev) {
+  return ev?.isMajor === true && hasPackingList(ev) && ev.draft !== true && ev.deleted !== true && ev.canceled !== true && ev.testEvent !== true;
+}
+
+// One booking's people and their progress. Children come from the private
+// attendeeDetails (keyed by dependentId); "self" when the booker plays.
+async function packingStatusForBooking(db, eventId, bookingSnap, list) {
+  const b = bookingSnap.data() || {};
+  const hasKids = (b.attendeeCount || 1) > 1 || b.guardianPlaying === false;
+  const [detailsSnap, packSnap] = await Promise.all([
+    hasKids ? bookingSnap.ref.collection("attendeeDetails").get() : Promise.resolve(null),
+    db.collection("events").doc(eventId).collection("packing").doc(bookingSnap.id).get(),
+  ]);
+  const kids = detailsSnap ? detailsSnap.docs.map((d) => ({ id: d.data().dependentId || d.id, name: d.data().callsign || "Your child" })) : [];
+  const ticks = packSnap.exists ? packSnap.data().attendees || {} : {};
+  return packingAttendeeKeys(b, kids.map((k) => k.id)).map((key) => ({
+    key,
+    name: key === "self" ? "You" : kids.find((k) => k.id === key)?.name || "Your child",
+    progress: packingProgress(list, ticks[key]),
+  }));
+}
+
+async function sendPackingEmail(resend, to, { eyebrow, headline, intro, block, subject }) {
+  const html = fillTemplate(packingListTemplate, {
+    "[EYEBROW]": eyebrow,
+    "[HEADLINE]": headline,
+    "[INTRO_LINE]": intro,
+    "[PACKING_BLOCK]": block,
+  });
+  const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to, subject, html });
+  if (error) throw new Error(String(error.message || error));
+}
+
+// Reminder, 3 days out (decision 20): only bookings with an unticked
+// required item, for anyone on the booking. Daily at 10 AM Detroit; "3 days
+// out" is counted in the event's own time zone. packingReminderSentFor on
+// the event (= the date it was sent for) keeps it to once, and lets a
+// rescheduled event get a fresh reminder.
+export const sendPackingListReminders = onSchedule(
+  { schedule: "0 10 * * *", timeZone: "America/Detroit", secrets: [resendApiKey], timeoutSeconds: 540 },
+  async () => {
+    const db = getFirestore();
+    const today = localDateIn("America/Detroit");
+    const snap = await db.collection("events").where("date", ">=", addDaysStr(today, 2)).where("date", "<=", addDaysStr(today, 4)).get();
+    const resend = new Resend(resendApiKey.value());
+    for (const evDoc of snap.docs) {
+      const ev = evDoc.data();
+      if (!packingEmailable(ev) || ev.packingReminderSentFor === ev.date) continue;
+      const tz = timeZoneForState(ev.venueState);
+      if (ev.date !== addDaysStr(localDateIn(tz), 3)) continue;
+      // Marked first: a crash mid-run skips the rest rather than double-sending.
+      await evDoc.ref.update({ packingReminderSentFor: ev.date });
+      const list = ev.packingList;
+      const byId = new Map(packingItems(list).map((i) => [i.id, i]));
+      const bookings = await evDoc.ref.collection("bookings").get();
+      let sent = 0;
+      for (const bSnap of bookings.docs) {
+        try {
+          const people = await packingStatusForBooking(db, evDoc.id, bSnap, list);
+          const short = people.filter((p) => p.progress.missingRequired.length > 0);
+          if (!short.length) continue;
+          const email = (await db.collection("users").doc(bSnap.id).get()).data()?.email;
+          if (!email) continue;
+          const missing = new Set(short.flatMap((p) => p.progress.missingRequired));
+          const who = short.map((p) => `${escapeHtml(p.name)}: ${p.progress.missingRequired.length} still to pack (${p.progress.missingRequired.map((id) => escapeHtml(byId.get(id)?.label || "")).filter(Boolean).slice(0, 6).join(", ")}${p.progress.missingRequired.length > 6 ? ", …" : ""})`).join("<br>");
+          await sendPackingEmail(resend, email, {
+            subject: `3 days out: packing list for ${ev.title || "your event"}`,
+            eyebrow: "Packing reminder",
+            headline: `${escapeHtml(ev.title || "Your event")} is in 3 days.`,
+            intro: `Some required items aren't ticked off yet.<br><br>${who}<br><br>Already packed them? Tick them off in Atlas so you're ready at the gate.`,
+            block: renderPackingBlock(list, evDoc.id, { title: "The full list", missing }),
+          });
+          sent += 1;
+        } catch (err) {
+          console.error(`sendPackingListReminders: ${evDoc.id}/${bSnap.id} failed:`, err?.message || err);
+        }
+      }
+      console.log(`sendPackingListReminders: ${evDoc.id} — ${sent} reminder(s).`);
+    }
+  }
+);
+
+// "Packing List updated" (scope §4): a real list change on a published Major
+// starts a 10-minute window (packingUpdatePendingAt); the sweep below sends
+// one email per booking once the window closes, so a burst of saves sends
+// once. The editor only bumps packingList.version on a real content change.
+export const queuePackingListUpdate = onDocumentUpdated("events/{eventId}", async (event) => {
+  const before = event.data.before.data() || {};
+  const after = event.data.after.data() || {};
+  if ((before.packingList?.version || null) === (after.packingList?.version || null)) return;
+  if (!packingEmailable(after) || after.packingUpdatePendingAt) return;
+  // Nothing to tell anyone about once the event's day has passed.
+  if ((after.endDate || after.date || "") < localDateIn(timeZoneForState(after.venueState))) return;
+  await event.data.after.ref.update({ packingUpdatePendingAt: FieldValue.serverTimestamp() });
+});
+
+export const sendPackingListUpdates = onSchedule(
+  { schedule: "every 10 minutes", timeZone: "America/Detroit", secrets: [resendApiKey], timeoutSeconds: 300 },
+  async () => {
+    const db = getFirestore();
+    const cutoff = new Date(Date.now() - 10 * 60 * 1000);
+    const snap = await db.collection("events").where("packingUpdatePendingAt", "<=", cutoff).get();
+    if (snap.empty) return;
+    const resend = new Resend(resendApiKey.value());
+    for (const evDoc of snap.docs) {
+      const ev = evDoc.data();
+      const pendingAt = ev.packingUpdatePendingAt?.toDate?.() || cutoff;
+      // Clear first (only if no newer edit re-armed it), so a slow send
+      // can't be picked up twice by the next sweep.
+      const claimed = await db.runTransaction(async (t) => {
+        const cur = (await t.get(evDoc.ref)).data() || {};
+        if (cur.packingUpdatePendingAt?.toMillis?.() !== ev.packingUpdatePendingAt?.toMillis?.()) return false;
+        t.update(evDoc.ref, { packingUpdatePendingAt: FieldValue.delete() });
+        return true;
+      });
+      if (!claimed || !packingEmailable(ev)) continue;
+      const bookings = await evDoc.ref.collection("bookings").get();
+      let sent = 0;
+      for (const bSnap of bookings.docs) {
+        // Booked after the first edit: their confirmation already had a
+        // current list.
+        const bookedAt = bSnap.data().bookedAt?.toDate?.();
+        if (bookedAt && bookedAt > pendingAt) continue;
+        try {
+          const email = (await db.collection("users").doc(bSnap.id).get()).data()?.email;
+          if (!email) continue;
+          await sendPackingEmail(resend, email, {
+            subject: `Packing list updated: ${ev.title || "your event"}`,
+            eyebrow: "Packing list updated",
+            headline: `${escapeHtml(ev.title || "Your event")} has a new packing list.`,
+            intro: `The organizer changed the packing list. New items start unticked in Atlas; anything removed is gone from your list.`,
+            block: renderPackingBlock(ev.packingList, evDoc.id, { title: "The current list" }),
+          });
+          sent += 1;
+        } catch (err) {
+          console.error(`sendPackingListUpdates: ${evDoc.id}/${bSnap.id} failed:`, err?.message || err);
+        }
+      }
+      console.log(`sendPackingListUpdates: ${evDoc.id} — ${sent} email(s).`);
+    }
+  }
+);
