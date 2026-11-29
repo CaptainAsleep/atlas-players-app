@@ -62,8 +62,59 @@ service cloud.firestore {
         && request.time < staffDayStart(end) + duration.value(2, 'd');
     }
 
+    // ── Staff controls (2026-11-29) ──────────────────────────────────────
+    // Being on a crew list (fields/{id}/staff or owners/{id}/staff) no longer
+    // gives access by itself. A crew member works an event only through
+    // events/{eventId}/staffAssignments/{uid}: not removed, not "can't make
+    // it", with that job, from the crew the event allows, agreement signed,
+    // inside the event's own day (staffWindow, server-written by the
+    // staffOnEventWritten trigger; older events fall back to the UTC window
+    // above). functions/staff.js staffAccess() is the same rule for the
+    // callables. Project doc claude/atlas-major-staff-scope.md.
+    function staffCrewSigned(kind, crewId) {
+      return (kind == 'field'
+          && exists(/databases/$(database)/documents/fields/$(crewId)/staff/$(request.auth.uid))
+          && get(/databases/$(database)/documents/fields/$(crewId)/staff/$(request.auth.uid)).data.get('agreementVersion', null) != null)
+        || (kind == 'organizer'
+          && exists(/databases/$(database)/documents/owners/$(crewId)/staff/$(request.auth.uid))
+          && get(/databases/$(database)/documents/owners/$(crewId)/staff/$(request.auth.uid)).data.get('agreementVersion', null) != null);
+    }
+
+    function staffDayOpen(eventId) {
+      let w = get(/databases/$(database)/documents/events/$(eventId)).data.get('staffWindow', null);
+      return w != null
+        ? (request.time >= w.startAt && request.time < w.endAt)
+        : staffWindowOpen(eventId);
+    }
+
+    function canStaffAs(eventId, job, kind, crewId) {
+      return request.auth != null
+        && eventId is string && crewId is string && crewId.size() > 0
+        && exists(/databases/$(database)/documents/events/$(eventId)/staffAssignments/$(request.auth.uid))
+        && get(/databases/$(database)/documents/events/$(eventId)/staffAssignments/$(request.auth.uid)).data.get('removed', false) != true
+        && get(/databases/$(database)/documents/events/$(eventId)/staffAssignments/$(request.auth.uid)).data.get('declined', null) == null
+        && get(/databases/$(database)/documents/events/$(eventId)/staffAssignments/$(request.auth.uid)).data.get('permissions', {}).get(job, false) == true
+        && get(/databases/$(database)/documents/events/$(eventId)/staffAssignments/$(request.auth.uid)).data.get('crewScope', {}).get('kind', '') == kind
+        && get(/databases/$(database)/documents/events/$(eventId)/staffAssignments/$(request.auth.uid)).data.get('crewScope', {}).get('id', '') == crewId
+        && staffCrewSigned(kind, crewId)
+        && staffDayOpen(eventId);
+    }
+
+    // Field events: an assigned member of that field's crew with Check-in.
     function canStaffCheckIn(fieldId, eventId) {
-      return isFieldStaffOf(fieldId) && staffWindowOpen(eventId);
+      return canStaffAs(eventId, 'checkIn', 'field', fieldId);
+    }
+
+    // Majors: an assigned member of the organizer's crew with Check-in,
+    // when the organizer checks players in.
+    function organizerStaffCanCheckIn(eventId, hostOwnerId) {
+      return hostOwnerId is string && organizerCanCheckIn(eventId)
+        && canStaffAs(eventId, 'checkIn', 'organizer', hostOwnerId);
+    }
+
+    function validStaffPerms(p) {
+      return p is map && p.keys().hasOnly(['checkIn', 'packCheck', 'chrono'])
+        && p.get('checkIn', false) is bool && p.get('packCheck', false) is bool && p.get('chrono', false) is bool;
     }
 
     // Check-in responsibility on an Atlas Major at a venue on Atlas
@@ -83,7 +134,7 @@ service cloud.firestore {
         && ev.get('checkInBy', 'organizer') in ['venue', 'both']
         && fid is string
         && (get(/databases/$(database)/documents/fields/$(fid)).data.get('ownerId', null) == request.auth.uid
-            || (isFieldStaffOf(fid) && staffWindowOpen(eventId)));
+            || canStaffAs(eventId, 'checkIn', 'field', fid));
     }
 
     function organizerCanCheckIn(eventId) {
@@ -330,6 +381,13 @@ service cloud.firestore {
           && request.resource.data.agreementVersion.size() > 0
           && request.resource.data.agreementVersion.size() <= 40
           && request.resource.data.agreementAcceptedAt == request.time;
+        // Staff controls (2026-11-29): the owner sets Permanent and the
+        // default jobs. Nothing else on the crew doc is client-writable.
+        allow update: if request.auth != null
+          && get(/databases/$(database)/documents/fields/$(fieldId)).data.get('ownerId', null) == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['permanent', 'defaultPermissions'])
+          && request.resource.data.get('permanent', false) is bool
+          && validStaffPerms(request.resource.data.get('defaultPermissions', {}));
         allow delete: if request.auth != null
           && get(/databases/$(database)/documents/fields/$(fieldId)).data.get('ownerId', null) == request.auth.uid;
       }
@@ -495,6 +553,8 @@ service cloud.firestore {
           && request.resource.data.get('isMajor', false) != true
           && get(/databases/$(database)/documents/fields/$(resource.data.fieldId)).data.ownerId == request.auth.uid
           && request.resource.data.fieldId == resource.data.fieldId
+          // Staff controls (2026-11-29): server-kept.
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['staffWindow', 'staffSummary'])
           // Unpublish (2026-11-28): live → draft only before anyone books.
           && (!(request.resource.data.get('draft', false) == true && resource.data.get('draft', false) != true)
               || resource.data.get('bookedCount', 0) == 0))
@@ -519,7 +579,7 @@ service cloud.firestore {
           // a Major goes live only through publishMajorEvent (never a client
           // draft → live flip), and a live, venue-approved Major keeps the
           // dates, times, capacity and venue its venue approved.
-          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['venueRequest', 'venueLinked'])
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['venueRequest', 'venueLinked', 'staffWindow', 'staffSummary'])
           && !(request.resource.data.get('draft', false) != true && resource.data.get('draft', false) == true)
           && !(resource.data.get('draft', false) != true
               && resource.data.get('venueRequest', null) != null
@@ -602,6 +662,12 @@ service cloud.firestore {
               && venueCanCheckIn(eventId)
               && request.resource.data.get('checkedInBy', null) == request.auth.uid
               && "checkedInBy" in request.resource.data.diff(resource.data).affectedKeys())
+            ||
+            // The organizer's assigned crew (2026-11-29).
+            (resource.data.get('hostOwnerId', null) != null
+              && organizerStaffCanCheckIn(eventId, resource.data.hostOwnerId)
+              && request.resource.data.get('checkedInBy', null) == request.auth.uid
+              && "checkedInBy" in request.resource.data.diff(resource.data).affectedKeys())
           )
           // checkInMethod ("qr" | "name") added 2026-10-22; "code" check-ins
           // are written server-side by checkInByCode.
@@ -626,6 +692,8 @@ service cloud.firestore {
               && canStaffCheckIn(get(/databases/$(database)/documents/events/$(eventId)/bookings/$(uid)).data.get('fieldId', null), eventId))
             // The venue of an Atlas Major, when it checks players in (2026-11-28).
             || venueCanCheckIn(eventId)
+            // The organizer's assigned crew (2026-11-29).
+            || organizerStaffCanCheckIn(eventId, get(/databases/$(database)/documents/events/$(eventId)/bookings/$(uid)).data.get('hostOwnerId', null))
           );
           allow create, update: if false;
           allow delete: if request.auth != null && request.auth.uid == uid
@@ -643,6 +711,90 @@ service cloud.firestore {
         allow create: if request.auth != null && request.auth.uid == uid && request.resource.data.uid == uid;
         allow delete: if request.auth != null && request.auth.uid == uid;
         allow update: if false;
+      }
+
+      // Staff controls (2026-11-29): who works this event, and which jobs.
+      // One doc per crew member: { uid, name, crewScope: { kind, id },
+      // permissions: { checkIn, packCheck, chrono }, source, removed?,
+      // declined?: { at, note }, assignedBy, updatedBy, updatedAt }.
+      // The event's owner assigns from the event's own crew; the linked
+      // venue's owner (hosted Major) assigns from their field's crew. The
+      // person must be on that crew list. Only the staff member can say
+      // "Can't make it" (declined), and only before the event's day; the
+      // owner can clear it. Server triggers add permanent crew and email.
+      match /staffAssignments/{staffUid} {
+        function ownsThisEvent() {
+          let ev = get(/databases/$(database)/documents/events/$(eventId)).data;
+          return ev.get('hostOwnerId', null) == request.auth.uid
+            || (ev.get('hostOwnerId', null) == null && ev.get('fieldId', null) is string
+              && get(/databases/$(database)/documents/fields/$(ev.fieldId)).data.get('ownerId', null) == request.auth.uid);
+        }
+        function ownsThisVenue() {
+          let ev = get(/databases/$(database)/documents/events/$(eventId)).data;
+          return ev.get('isMajor', false) == true && ev.get('venueLinked', false) == true
+            && ev.get('venueFieldId', null) is string
+            && get(/databases/$(database)/documents/fields/$(ev.venueFieldId)).data.get('ownerId', null) == request.auth.uid;
+        }
+        function crewFitsWriter(d) {
+          let ev = get(/databases/$(database)/documents/events/$(eventId)).data;
+          return (ownsThisEvent() && (
+              (ev.get('hostOwnerId', null) != null && d.crewScope.kind == 'organizer' && d.crewScope.id == ev.hostOwnerId)
+              || (ev.get('hostOwnerId', null) == null && d.crewScope.kind == 'field' && d.crewScope.id == ev.get('fieldId', null))))
+            || (ownsThisVenue() && d.crewScope.kind == 'field' && d.crewScope.id == ev.venueFieldId);
+        }
+        function onThatCrew(d) {
+          return (d.crewScope.kind == 'field' && exists(/databases/$(database)/documents/fields/$(d.crewScope.id)/staff/$(staffUid)))
+            || (d.crewScope.kind == 'organizer' && exists(/databases/$(database)/documents/owners/$(d.crewScope.id)/staff/$(staffUid)));
+        }
+        function validAssignment(d) {
+          return d.keys().hasOnly(['uid', 'name', 'crewScope', 'permissions', 'source', 'removed', 'declined', 'assignedBy', 'updatedBy', 'updatedAt'])
+            && d.uid == staffUid
+            && d.name is string && d.name.size() <= 60
+            && d.crewScope is map && d.crewScope.keys().hasOnly(['kind', 'id'])
+            && d.crewScope.kind in ['field', 'organizer'] && d.crewScope.id is string
+            && validStaffPerms(d.permissions)
+            && d.get('source', 'manual') in ['manual', 'permanent']
+            && d.get('removed', false) is bool
+            && d.updatedBy == request.auth.uid
+            && d.updatedAt == request.time;
+        }
+        function beforeEventDay() {
+          let w = get(/databases/$(database)/documents/events/$(eventId)).data.get('staffWindow', null);
+          return w == null || request.time < w.startAt;
+        }
+        allow read: if request.auth != null && (request.auth.uid == staffUid || ownsThisEvent() || ownsThisVenue());
+        allow create: if request.auth != null
+          && validAssignment(request.resource.data)
+          && !('declined' in request.resource.data)
+          && crewFitsWriter(request.resource.data)
+          && onThatCrew(request.resource.data);
+        allow update: if request.auth != null && (
+          // Owner / venue owner: jobs, on/off; may clear a decline, never set one.
+          (validAssignment(request.resource.data)
+            && request.resource.data.crewScope == resource.data.crewScope
+            && crewFitsWriter(request.resource.data)
+            && (!('declined' in request.resource.data)
+              || request.resource.data.declined == resource.data.get('declined', null)))
+          ||
+          // The crew member: Can't make it, or undo, before the event's day.
+          (request.auth.uid == staffUid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['declined', 'updatedBy', 'updatedAt'])
+            && request.resource.data.updatedBy == request.auth.uid
+            && request.resource.data.updatedAt == request.time
+            && resource.data.get('removed', false) != true
+            && (!('declined' in request.resource.data)
+              || (request.resource.data.declined is map
+                && request.resource.data.declined.keys().hasOnly(['at', 'note'])
+                && request.resource.data.declined.at == request.time
+                && request.resource.data.declined.note is string
+                && request.resource.data.declined.note.size() <= 200))
+            && beforeEventDay())
+        );
+        allow delete: if request.auth != null && (
+          ownsThisEvent()
+          || (ownsThisVenue() && resource.data.get('crewScope', {}).get('kind', '') == 'field'
+            && resource.data.get('crewScope', {}).get('id', '') == get(/databases/$(database)/documents/events/$(eventId)).data.venueFieldId)
+        );
       }
 
       // Packing List ticks (Majors, 2026-11-28). One doc per booking, keyed
@@ -668,6 +820,34 @@ service cloud.firestore {
         allow delete: if request.auth != null && request.auth.uid == uid;
       }
     }
+    // Organizer crew (staff controls, 2026-11-29). Same shape and rules as a
+    // field's crew: docs created only by acceptStaffInvites; the crew member
+    // reads their own doc and signs the agreement; the organizer reads the
+    // list, sets Permanent / default jobs, and removes people.
+    match /owners/{ownerId}/staff/{staffUid} {
+      allow read: if request.auth != null && (request.auth.uid == staffUid || request.auth.uid == ownerId || isAdmin());
+      allow create: if false;
+      allow update: if request.auth != null && (
+        (request.auth.uid == staffUid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['agreementVersion', 'agreementAcceptedAt'])
+          && request.resource.data.agreementVersion is string
+          && request.resource.data.agreementVersion.size() > 0
+          && request.resource.data.agreementVersion.size() <= 40
+          && request.resource.data.agreementAcceptedAt == request.time)
+        ||
+        (request.auth.uid == ownerId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['permanent', 'defaultPermissions'])
+          && request.resource.data.get('permanent', false) is bool
+          && validStaffPerms(request.resource.data.get('defaultPermissions', {})))
+      );
+      allow delete: if request.auth != null && request.auth.uid == ownerId;
+    }
+    match /owners/{ownerId}/staffInvites/{inviteId} {
+      allow read: if request.auth != null && (request.auth.uid == ownerId || isAdmin());
+      allow create, update: if false;
+      allow delete: if request.auth != null && request.auth.uid == ownerId;
+    }
+
     // A field owner's own account — separate from the player users/{uid}
     // collection entirely, even if the same person signs into both apps
     // with the same email. Self-owned, same pattern as everything else.
@@ -843,6 +1023,12 @@ service cloud.firestore {
             // The venue of an Atlas Major, when it checks players in.
             (resource.data.get('hostOwnerId', null) != null
               && venueCanCheckIn(eventId)
+              && request.resource.data.get('checkedInBy', null) == request.auth.uid
+              && "checkedInBy" in request.resource.data.diff(resource.data).affectedKeys())
+            ||
+            // The organizer's assigned crew (2026-11-29).
+            (resource.data.get('hostOwnerId', null) != null
+              && organizerStaffCanCheckIn(eventId, resource.data.hostOwnerId)
               && request.resource.data.get('checkedInBy', null) == request.auth.uid
               && "checkedInBy" in request.resource.data.diff(resource.data).affectedKeys())
           )
@@ -1056,6 +1242,11 @@ service cloud.firestore {
     // ever exists under fields/. Needs the collection-group uid index in
     // firestore.indexes.json.
     match /{path=**}/staff/{staffUid} {
+      allow read: if request.auth != null && resource.data.uid == request.auth.uid;
+    }
+    // Staff controls (2026-11-29): a crew member lists their own assignments
+    // (collectionGroup("staffAssignments") where uid == me).
+    match /{path=**}/staffAssignments/{staffUid} {
       allow read: if request.auth != null && resource.data.uid == request.auth.uid;
     }
 
@@ -1285,6 +1476,10 @@ service cloud.firestore {
         || (resource.data.get('hostOwnerId', null) != null
           && resource.data.get('eventId', null) is string
           && venueCanCheckIn(resource.data.eventId))
+        // The organizer's assigned crew (2026-11-29).
+        || (resource.data.get('hostOwnerId', null) != null
+          && resource.data.get('eventId', null) is string
+          && organizerStaffCanCheckIn(resource.data.eventId, resource.data.hostOwnerId))
       );
       // Child waiver docs (guardian signing on behalf of a minor) reuse this
       // exact pattern: one immutable doc per child per event, id

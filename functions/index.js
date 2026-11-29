@@ -2,7 +2,7 @@ import { onCall, onRequest, HttpsError } from "firebase-functions/v2/https";
 import { defineSecret } from "firebase-functions/params";
 import { initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
-import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import { getFirestore, FieldValue, Timestamp } from "firebase-admin/firestore";
 import Stripe from "stripe";
 import { onDocumentCreated, onDocumentDeleted, onDocumentUpdated, onDocumentWritten } from "firebase-functions/v2/firestore";
 import { onSchedule } from "firebase-functions/v2/scheduler";
@@ -68,6 +68,8 @@ const passwordResetTemplate = readFileSync(path.join(templatesDir, "password-res
 const staffInviteTemplate = readFileSync(path.join(templatesDir, "staff-invite.html"), "utf-8");
 const childGraduationTemplate = readFileSync(path.join(templatesDir, "child-graduation.html"), "utf-8");
 const staffVerifyEmailTemplate = readFileSync(path.join(templatesDir, "staff-verify-email.html"), "utf-8");
+// Staff controls (2026-11-29): assignment / permanent / can't-make-it notices.
+const staffNoticeTemplate = readFileSync(path.join(templatesDir, "staff-notice.html"), "utf-8");
 import { isPartyBooking, renderPartyBookingEmail } from "./bookingPartyEmail.js";
 import { hasVenueWaiver, venueSigId } from "./venueWaiver.js";
 import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems } from "./packingList.js";
@@ -80,7 +82,7 @@ import { RENTAL_HOLD_MS, stockOf, maxPerPersonOf, qtyOf, normalizeRentalPicks, c
 import { GIFT_MONTHLY_CAP, monthStartUtc, capResetLabel, parseExpiresAtMs, cleanGiftNote, callsignVariants, restoredFreeEntryExpiry } from "./voucherGift.js";
 import { reserveBookingCode, writeBookingCode, normalizeBookingCode, bookingCodeDocId, bookingCodeIndexId, renderCheckInCodeBlock } from "./bookingCode.js";
 import { profileChanged, todayInDetroit, collectProfileCopyUpdates, applyProfileCopyUpdates } from "./profileSync.js";
-import { STAFF_CAP, STAFF_INVITE_COOLDOWN_MS, STAFF_VERIFY_COOLDOWN_MS, normalizeStaffEmail, isValidEmail, cleanStaffName, staffWindowOpen } from "./staff.js";
+import { STAFF_CAP, STAFF_INVITE_COOLDOWN_MS, STAFF_VERIFY_COOLDOWN_MS, normalizeStaffEmail, isValidEmail, cleanStaffName, cleanPermissions, jobsLabel, crewCollectionPath, eventOwnCrewScope, staffWindowFor, staffAccess, computeStaffSummary, sameSummary, assignmentChange } from "./staff.js";
 import { GRADUATION_TTL_MS, GRADUATION_RESEND_COOLDOWN_MS, GRADUATION_MAX_WRITES, newGraduationToken, hashGraduationToken, isWellFormedToken, isValidDependentId, maskEmail, formatGraduationExpiry, mirrorHasChildren, planChildClaim } from "./childGraduation.js";
 
 // Plain [token] -> value substitution, same style already proven in
@@ -3881,39 +3883,23 @@ export const checkInByCode = onCall(async (request) => {
   if (!eventSnap.exists) throw new HttpsError("not-found", "Event not found.");
   const eventData = eventSnap.data();
   const { ownerId } = await resolveEventHost(db, eventData);
-  // Check-in responsibility on a Major at an Atlas venue (2026-11-28): with
-  // checkInBy "venue" the organizer has a read-only roster; with "venue" or
-  // "both" the venue's owner and its field staff (agreement accepted,
-  // event-day window) can check in. Same rules as firestore.rules.
-  let venueAllowed = false;
+  // Who may check in (staff controls, 2026-11-29): the event's own owner
+  // (unless the venue checks in), the linked venue's owner (when it checks
+  // in), or a crew member assigned to this event with the Check-in job, on
+  // the event's day. Same rules as firestore.rules canStaffAs/venueCanCheckIn.
   if (ownerId === callerUid && !organizerChecksIn(eventData)) {
     throw new HttpsError("permission-denied", "The venue checks players in at this event.");
   }
-  if (ownerId !== callerUid && venueChecksIn(eventData)) {
-    const venueRef = db.collection("fields").doc(eventData.venueFieldId);
-    const [venueSnap, venueStaffSnap] = await Promise.all([venueRef.get(), venueRef.collection("staff").doc(callerUid).get()]);
-    if (venueSnap.data()?.ownerId === callerUid) {
-      venueAllowed = true;
-    } else if (venueStaffSnap.exists && venueStaffSnap.data().agreementVersion) {
-      if (!staffWindowOpen(eventData.date, eventData.endDate)) {
-        throw new HttpsError("failed-precondition", "Staff check-in only works around the event day.");
-      }
-      venueAllowed = true;
-    }
+  let allowed = !!ownerId && ownerId === callerUid;
+  if (!allowed && venueChecksIn(eventData)) {
+    const venueSnap = await db.collection("fields").doc(eventData.venueFieldId).get();
+    allowed = venueSnap.data()?.ownerId === callerUid;
   }
-  if (!venueAllowed && (!ownerId || ownerId !== callerUid)) {
-    // Field Staff Logins (2026-10-27): the field's staff may check in too —
-    // field events only (not organizer-hosted), agreement accepted, and only
-    // inside the event-day window. Same three checks as canStaffCheckIn() in
-    // firestore.rules; staffWindowOpen is the same date math.
-    const staffSnap = !eventData.hostOwnerId && eventData.fieldId
-      ? await db.collection("fields").doc(eventData.fieldId).collection("staff").doc(callerUid).get()
-      : null;
-    if (!staffSnap?.exists || !staffSnap.data().agreementVersion) {
+  if (!allowed) {
+    const access = await staffAccessFor(db, eventId, eventData, callerUid, "checkIn");
+    if (!access.ok) {
+      if (access.reason === "closed") throw new HttpsError("failed-precondition", "Staff check-in only works on the event day.");
       throw new HttpsError("permission-denied", "You don't run this event.");
-    }
-    if (!staffWindowOpen(eventData.date, eventData.endDate)) {
-      throw new HttpsError("failed-precondition", "Staff check-in only works around the event day.");
     }
   }
 
@@ -3985,26 +3971,62 @@ function staffHttpsMessage(code, message) {
   return new HttpsError(code, message);
 }
 
-async function sendStaffInviteEmail({ toEmail, staffName, inviterName, fieldName }) {
+function crewAppFor(kind) {
+  return kind === "organizer"
+    ? { url: MAJOR_APP_URL, name: "Atlas Major" }
+    : { url: OWNER_APP_URL, name: "Atlas Owners" };
+}
+
+async function sendStaffInviteEmail({ toEmail, staffName, inviterName, crewName, kind }) {
+  const app = crewAppFor(kind);
   const html = fillTemplate(staffInviteTemplate, {
     "[STAFF NAME]": escapeHtml(staffName || "there"),
-    "[INVITER NAME]": escapeHtml(inviterName || "The field owner"),
-    "[FIELD NAME]": escapeHtml(fieldName || "their field"),
+    "[INVITER NAME]": escapeHtml(inviterName || "The owner"),
+    "[FIELD NAME]": escapeHtml(crewName || "their crew"),
     "[STAFF EMAIL]": escapeHtml(toEmail),
-    "[APP_LINK]": escapeHtml(OWNER_APP_URL),
+    "[APP NAME]": escapeHtml(app.name),
+    "[APP_LINK]": escapeHtml(app.url),
   });
   const resend = new Resend(resendApiKey.value());
   const { error } = await resend.emails.send({
     from: ATLAS_EMAIL_FROM,
     to: toEmail,
-    subject: `You've been added as staff at ${fieldName || "a field"} on Atlas`,
+    subject: `You've been added to the crew at ${crewName || "an Atlas event"}`,
     html,
   });
   if (error) throw new Error(JSON.stringify(error));
 }
 
-// { fieldId, name, email }            → new invite
-// { fieldId, resendInviteId }         → resend a pending invite's email
+// Staff controls (2026-11-29): a crew list belongs to a field
+// (fields/{id}/staff, owners app) or to an organizer (owners/{uid}/staff,
+// Major app). { scope: { kind, id } }, or the older { fieldId }.
+function crewScopeFromRequest(data) {
+  const s = data?.scope;
+  if (s && (s.kind === "field" || s.kind === "organizer") && typeof s.id === "string" && s.id) return { kind: s.kind, id: s.id };
+  if (typeof data?.fieldId === "string" && data.fieldId) return { kind: "field", id: data.fieldId };
+  return null;
+}
+
+// The crew list's parent doc, checked against the caller. Throws if the
+// caller doesn't own that crew.
+async function loadOwnCrew(db, scope, uid) {
+  if (scope.kind === "field") {
+    const ref = db.collection("fields").doc(scope.id);
+    const snap = await ref.get();
+    if (!snap.exists || snap.data().ownerId !== uid) throw staffHttpsMessage("permission-denied", "Only this field's owner can manage its crew.");
+    return { ref, name: snap.data().name || "your field" };
+  }
+  const ref = db.collection("owners").doc(scope.id);
+  const snap = await ref.get();
+  if (scope.id !== uid || !snap.exists || snap.data().accountRoles?.organizer !== true) {
+    throw staffHttpsMessage("permission-denied", "Only this organizer can manage their crew.");
+  }
+  const d = snap.data();
+  return { ref, name: d.organizerName || d.name || "your events" };
+}
+
+// { scope | fieldId, name, email }            → new invite
+// { scope | fieldId, resendInviteId }         → resend a pending invite's email
 // Returns { ok, inviteId, emailSent, throttled? }. An invite is saved even if
 // the email fails (emailSent:false) so the owner can tap Resend.
 export const inviteStaff = onCall(
@@ -4012,26 +4034,22 @@ export const inviteStaff = onCall(
   async (request) => {
     if (!request.auth) throw staffHttpsMessage("unauthenticated", "Must be signed in.");
     const uid = request.auth.uid;
-    const fieldId = request.data?.fieldId;
-    if (typeof fieldId !== "string" || !fieldId) throw staffHttpsMessage("invalid-argument", "Missing fieldId.");
+    const scope = crewScopeFromRequest(request.data);
+    if (!scope) throw staffHttpsMessage("invalid-argument", "Missing crew.");
 
     const db = getFirestore();
-    const fieldRef = db.collection("fields").doc(fieldId);
-    const fieldSnap = await fieldRef.get();
-    if (!fieldSnap.exists || fieldSnap.data().ownerId !== uid) {
-      throw staffHttpsMessage("permission-denied", "Only this field's owner can add staff.");
-    }
-    const field = fieldSnap.data();
-    const fieldName = field.name || "your field";
+    const crew = await loadOwnCrew(db, scope, uid);
+    const crewRef = crew.ref;
+    const crewName = crew.name;
     const [ownerAuth, ownerSnap] = await Promise.all([getAuth().getUser(uid), db.collection("owners").doc(uid).get()]);
-    const inviterName = ownerSnap.data()?.name || ownerAuth.displayName || "The field owner";
+    const inviterName = ownerSnap.data()?.name || ownerAuth.displayName || "The owner";
     const nowMs = Date.now();
 
     let inviteRef;
     let invite;
 
     if (typeof request.data?.resendInviteId === "string" && request.data.resendInviteId) {
-      inviteRef = fieldRef.collection("staffInvites").doc(request.data.resendInviteId);
+      inviteRef = crewRef.collection("staffInvites").doc(request.data.resendInviteId);
       const outcome = await db.runTransaction(async (t) => {
         const s = await t.get(inviteRef);
         if (!s.exists || s.data().status !== "pending") return { missing: true };
@@ -4046,17 +4064,19 @@ export const inviteStaff = onCall(
     } else {
       const name = cleanStaffName(request.data?.name);
       const emailLower = normalizeStaffEmail(request.data?.email);
-      if (!name) throw staffHttpsMessage("invalid-argument", "Add the staff member's name.");
+      if (!name) throw staffHttpsMessage("invalid-argument", "Add the crew member's name.");
       if (!isValidEmail(emailLower)) throw staffHttpsMessage("invalid-argument", "That email address doesn't look right.");
       if (emailLower === normalizeStaffEmail(ownerAuth.email)) {
         throw staffHttpsMessage("invalid-argument", "That's your own email — you already have full access.");
       }
-      inviteRef = fieldRef.collection("staffInvites").doc();
+      inviteRef = crewRef.collection("staffInvites").doc();
       invite = {
         name,
         emailLower,
-        fieldId,
-        fieldName,
+        crewKind: scope.kind,
+        crewId: scope.id,
+        crewName,
+        ...(scope.kind === "field" ? { fieldId: scope.id, fieldName: crewName } : {}),
         invitedBy: uid,
         invitedByName: inviterName,
         createdAt: FieldValue.serverTimestamp(),
@@ -4065,27 +4085,27 @@ export const inviteStaff = onCall(
       };
       await db.runTransaction(async (t) => {
         const [staffSnap, pendingSnap] = await Promise.all([
-          t.get(fieldRef.collection("staff")),
-          t.get(fieldRef.collection("staffInvites").where("status", "==", "pending")),
+          t.get(crewRef.collection("staff")),
+          t.get(crewRef.collection("staffInvites").where("status", "==", "pending")),
         ]);
         if (staffSnap.docs.some((d) => normalizeStaffEmail(d.data().email) === emailLower)) {
-          throw staffHttpsMessage("already-exists", "That person is already on your staff.");
+          throw staffHttpsMessage("already-exists", "That person is already on your crew.");
         }
         if (pendingSnap.docs.some((d) => d.data().emailLower === emailLower)) {
           throw staffHttpsMessage("already-exists", "That email already has a pending invite. Tap Resend on it instead.");
         }
         if (staffSnap.size + pendingSnap.size >= STAFF_CAP) {
-          throw staffHttpsMessage("resource-exhausted", `${STAFF_CAP} of ${STAFF_CAP} staff. Remove someone to add another.`);
+          throw staffHttpsMessage("resource-exhausted", `${STAFF_CAP} of ${STAFF_CAP} on your crew. Remove someone to add another.`);
         }
         t.set(inviteRef, invite);
       });
     }
 
     try {
-      await sendStaffInviteEmail({ toEmail: invite.emailLower, staffName: invite.name, inviterName, fieldName });
+      await sendStaffInviteEmail({ toEmail: invite.emailLower, staffName: invite.name, inviterName, crewName, kind: scope.kind });
       return { ok: true, inviteId: inviteRef.id, emailSent: true };
     } catch (err) {
-      console.error(`inviteStaff: email failed for ${fieldId}/${inviteRef.id}:`, err);
+      console.error(`inviteStaff: email failed for ${scope.kind}/${scope.id}/${inviteRef.id}:`, err);
       // Let the owner retry right away instead of waiting out the cooldown.
       await inviteRef.update({ lastSentAtMs: FieldValue.delete() }).catch(() => {});
       return { ok: true, inviteId: inviteRef.id, emailSent: false };
@@ -4093,13 +4113,12 @@ export const inviteStaff = onCall(
   }
 );
 
-// Called by the owners app on every sign-in. Finds pending invites for the
-// caller's email; if there are any and the email isn't verified yet, sends a
-// branded verification link (60s cooldown) and returns { status: "verify" }.
-// Once verified, turns each invite into a staff grant. { status: "none" }
-// means this account has no pending invites (the normal owner case).
-// data.sendVerification === false → check only, never send (used by the
-// app's "I've confirmed it" button so a not-yet-clicked link isn't re-sent).
+// Called by the owners app and the Major app on every sign-in. Finds pending
+// invites for the caller's email (field and organizer crews alike); if there
+// are any and the email isn't verified yet, sends a branded verification link
+// (60s cooldown) and returns { status: "verify" }. Once verified, turns each
+// invite into a crew doc. { status: "none" } means no pending invites.
+// data.sendVerification === false → check only, never send.
 export const acceptStaffInvites = onCall(
   { invoker: "public", secrets: [resendApiKey] },
   async (request) => {
@@ -4127,24 +4146,25 @@ export const acceptStaffInvites = onCall(
       });
       if (!allowed) return { status: "verify", email: authUser.email, sent: false, throttled: true };
       try {
+        const first = pending[0].data();
+        const appUrl = crewAppFor(first.crewKind || "field").url;
         let verifyLink;
         try {
-          verifyLink = await getAuth().generateEmailVerificationLink(authUser.email, { url: OWNER_APP_URL });
+          verifyLink = await getAuth().generateEmailVerificationLink(authUser.email, { url: appUrl });
         } catch (err) {
           if (err?.code !== "auth/unauthorized-continue-uri" && err?.code !== "auth/invalid-continue-uri") throw err;
           verifyLink = await getAuth().generateEmailVerificationLink(authUser.email);
         }
-        const first = pending[0].data();
         const html = fillTemplate(staffVerifyEmailTemplate, {
           "[VERIFY_LINK]": escapeHtml(verifyLink),
           "[STAFF NAME]": escapeHtml(first.name || authUser.displayName || "there"),
-          "[FIELD NAME]": escapeHtml(first.fieldName || "your field"),
+          "[FIELD NAME]": escapeHtml(first.crewName || first.fieldName || "your crew"),
         });
         const resend = new Resend(resendApiKey.value());
         const { error } = await resend.emails.send({
           from: ATLAS_EMAIL_FROM,
           to: authUser.email,
-          subject: "Confirm your email to start as staff on Atlas",
+          subject: "Confirm your email to join the crew on Atlas",
           html,
         });
         if (error) throw new Error(JSON.stringify(error));
@@ -4158,46 +4178,444 @@ export const acceptStaffInvites = onCall(
 
     const accepted = [];
     for (const inviteDoc of pending) {
-      const fieldRef = inviteDoc.ref.parent.parent;
+      const crewRef = inviteDoc.ref.parent.parent;
+      const kind = crewRef.parent.id === "owners" ? "organizer" : "field";
       try {
         const result = await db.runTransaction(async (t) => {
-          const [fresh, fieldSnap, staffSnap] = await Promise.all([
+          const [fresh, crewSnap, staffSnap] = await Promise.all([
             t.get(inviteDoc.ref),
-            t.get(fieldRef),
-            t.get(fieldRef.collection("staff")),
+            t.get(crewRef),
+            t.get(crewRef.collection("staff")),
           ]);
           if (!fresh.exists || fresh.data().status !== "pending") return null;
-          if (!fieldSnap.exists || fieldSnap.data().ownerId === uid) return null;
+          if (!crewSnap.exists) return null;
+          if (kind === "field" ? crewSnap.data().ownerId === uid : crewRef.id === uid) return null;
           const inv = fresh.data();
-          const staffRef = fieldRef.collection("staff").doc(uid);
+          const crewName = kind === "field"
+            ? crewSnap.data().name || inv.crewName || inv.fieldName || ""
+            : crewSnap.data().organizerName || crewSnap.data().name || inv.crewName || "";
+          const staffRef = crewRef.collection("staff").doc(uid);
           const already = staffSnap.docs.some((d) => d.id === uid);
           // Defensive only: inviteStaff already counted this invite toward
-          // the cap, so accepting it never pushes a field past 20.
+          // the cap, so accepting it never pushes a crew past 20.
           if (!already && staffSnap.size >= STAFF_CAP) return null;
           if (!already) {
             t.set(staffRef, {
               uid,
               name: inv.name || authUser.displayName || emailLower.split("@")[0],
               email: authUser.email,
-              fieldId: fieldRef.id,
-              fieldName: fieldSnap.data().name || inv.fieldName || "",
-              permissions: { checkIn: true },
+              crewKind: kind,
+              crewId: crewRef.id,
+              crewName,
+              ...(kind === "field" ? { fieldId: crewRef.id, fieldName: crewName } : {}),
+              // Part-timers are the default (decision 25); all jobs on (15).
+              permanent: false,
+              defaultPermissions: cleanPermissions(null, true),
               addedAt: FieldValue.serverTimestamp(),
               invitedBy: inv.invitedBy || null,
               agreementVersion: null,
             });
           }
           t.update(inviteDoc.ref, { status: "accepted", acceptedUid: uid, acceptedAt: FieldValue.serverTimestamp() });
-          return { fieldId: fieldRef.id, fieldName: fieldSnap.data().name || "" };
+          return { kind, id: crewRef.id, name: crewName };
         });
         if (result) accepted.push(result);
       } catch (err) {
         console.error(`acceptStaffInvites: couldn't accept ${inviteDoc.ref.path} for ${uid}:`, err);
       }
     }
-    return { status: "accepted", fields: accepted };
+    return { status: "accepted", crews: accepted, fields: accepted.filter((c) => c.kind === "field").map((c) => ({ fieldId: c.id, fieldName: c.name })) };
   }
 );
+
+// ===========================================================================
+// Staff controls: crew assignments (2026-11-29)
+// ===========================================================================
+// events/{eventId}/staffAssignments/{uid} says who works an event and which
+// jobs they have. Owners write them (rules); the triggers below keep the
+// rest in step: the event's day-of window, permanent crew on new events,
+// cleanup on cancel or crew removal, the event's staffSummary for Needs
+// Attention, and the emails. Pure logic lives in functions/staff.js.
+// Scope: project doc claude/atlas-major-staff-scope.md.
+
+async function staffAccessFor(db, eventId, eventData, uid, job) {
+  const aSnap = await db.collection("events").doc(eventId).collection("staffAssignments").doc(uid).get();
+  if (!aSnap.exists) return { ok: false, reason: "not-assigned" };
+  const a = aSnap.data();
+  const segs = crewCollectionPath(a.crewScope);
+  const crewSnap = segs ? await db.collection(segs[0]).doc(segs[1]).collection("staff").doc(uid).get() : null;
+  return staffAccess({
+    ev: eventData,
+    assignment: a,
+    crew: crewSnap?.exists ? crewSnap.data() : null,
+    job,
+    venueChecksIn: venueChecksIn(eventData),
+    organizerChecksIn: organizerChecksIn(eventData),
+  });
+}
+
+async function crewDocsFor(db, assignments) {
+  const refs = [];
+  const uids = [];
+  for (const a of assignments) {
+    const segs = crewCollectionPath(a.crewScope);
+    if (!segs || a.removed === true || a.declined) continue;
+    refs.push(db.collection(segs[0]).doc(segs[1]).collection("staff").doc(a.uid));
+    uids.push(a.uid);
+  }
+  const out = {};
+  if (refs.length === 0) return out;
+  const snaps = await db.getAll(...refs);
+  snaps.forEach((s, i) => { out[uids[i]] = s.exists ? s.data() : null; });
+  return out;
+}
+
+async function refreshStaffSummary(db, eventRef) {
+  const [evSnap, aSnap] = await Promise.all([eventRef.get(), eventRef.collection("staffAssignments").get()]);
+  if (!evSnap.exists) return;
+  const ev = evSnap.data();
+  if (ev.canceled === true || ev.deleted === true) return;
+  const assignments = aSnap.docs.map((d) => ({ uid: d.id, ...d.data() }));
+  const summary = computeStaffSummary(assignments, await crewDocsFor(db, assignments));
+  const updates = {};
+  if (!sameSummary(summary, ev.staffSummary)) updates.staffSummary = summary;
+  if (summary.assigned > 0 && ev.staffNotNeeded === true) updates.staffNotNeeded = FieldValue.delete();
+  if (Object.keys(updates).length) await eventRef.update(updates);
+}
+
+function permanentAssignment(uid, crew, scope) {
+  return {
+    uid,
+    name: crew.name || "Staff",
+    crewScope: scope,
+    permissions: cleanPermissions(crew.defaultPermissions, true),
+    source: "permanent",
+    assignedBy: "system",
+    updatedBy: "system",
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+}
+
+async function staffWindowStamp(db, ev) {
+  let fieldData = null;
+  if (!ev.venueState && ev.fieldId) {
+    const f = await db.collection("fields").doc(ev.fieldId).get();
+    fieldData = f.exists ? f.data() : null;
+  }
+  const w = staffWindowFor(ev.date, ev.endDate, timeZoneForState(eventStateOf(ev, fieldData)));
+  return w ? { startAt: Timestamp.fromMillis(w.startMs), endAt: Timestamp.fromMillis(w.endMs) } : null;
+}
+
+function sameWindow(a, b) {
+  const ms = (t) => (t?.toMillis ? t.toMillis() : null);
+  return !!a && !!b && ms(a.startAt) === ms(b.startAt) && ms(a.endAt) === ms(b.endAt);
+}
+
+function eventWindowStartMs(ev) {
+  return ev?.staffWindow?.startAt?.toMillis ? ev.staffWindow.startAt.toMillis() : null;
+}
+
+// Upcoming events of a crew that haven't started (decision 22).
+async function upcomingEventsForCrew(db, scope, nowMs = Date.now()) {
+  const q = scope.kind === "field"
+    ? db.collection("events").where("fieldId", "==", scope.id)
+    : db.collection("events").where("hostOwnerId", "==", scope.id);
+  const snap = await q.get();
+  return snap.docs.filter((d) => {
+    const ev = d.data();
+    if (ev.canceled === true || ev.deleted === true) return false;
+    if (scope.kind === "field" && ev.hostOwnerId) return false;
+    const start = eventWindowStartMs(ev);
+    if (start !== null) return start > nowMs;
+    return typeof ev.date === "string" && ev.date > new Date(nowMs).toISOString().slice(0, 10);
+  });
+}
+
+async function sendStaffNotice({ to, staffName, subject, headline, preview, bodyHtml, buttonText, appUrl, footnote = "" }) {
+  const html = fillTemplate(staffNoticeTemplate, {
+    "[STAFF NAME]": escapeHtml(staffName || "there"),
+    "[HEADLINE]": escapeHtml(headline),
+    "[PREVIEW]": escapeHtml(preview || headline),
+    "[BODY_HTML]": bodyHtml,
+    "[BUTTON_TEXT]": escapeHtml(buttonText),
+    "[APP_LINK]": escapeHtml(appUrl),
+    "[FOOTNOTE]": escapeHtml(footnote),
+  });
+  const resend = new Resend(resendApiKey.value());
+  const { error } = await resend.emails.send({ from: ATLAS_EMAIL_FROM, to, subject, html });
+  if (error) throw new Error(JSON.stringify(error));
+}
+
+const P = (s) => `<p style="margin:0 0 16px; font-size:15px; line-height:1.65; color:#2A2E33;">${s}</p>`;
+
+async function crewOwnerContact(db, scope) {
+  if (scope.kind === "organizer") {
+    const [u, o] = await Promise.all([getAuth().getUser(scope.id).catch(() => null), db.collection("owners").doc(scope.id).get()]);
+    return { email: u?.email || null, name: o.data()?.name || u?.displayName || "" };
+  }
+  const f = await db.collection("fields").doc(scope.id).get();
+  const ownerUid = f.data()?.ownerId;
+  if (!ownerUid) return { email: null, name: "" };
+  const [u, o] = await Promise.all([getAuth().getUser(ownerUid).catch(() => null), db.collection("owners").doc(ownerUid).get()]);
+  return { email: u?.email || null, name: o.data()?.name || u?.displayName || "" };
+}
+
+// Event writes: day-of window, permanent crew on new events, cleanup on
+// cancel/delete. Writes back to the event only when something changed, so
+// its own update doesn't loop.
+export const staffOnEventWritten = onDocumentWritten("events/{eventId}", async (event) => {
+  const db = getFirestore();
+  const eventId = event.params.eventId;
+  const eventRef = db.collection("events").doc(eventId);
+  const before = event.data?.before?.exists ? event.data.before.data() : null;
+  const after = event.data?.after?.exists ? event.data.after.data() : null;
+
+  const gone = (ev) => !ev || ev.canceled === true || ev.deleted === true;
+  if (gone(after)) {
+    if (!before || gone(before)) return;
+    const snap = await eventRef.collection("staffAssignments").get();
+    if (snap.empty) return;
+    const batch = db.batch();
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+    return;
+  }
+
+  const updates = {};
+  const windowInputsChanged = !before
+    || before.date !== after.date || before.endDate !== after.endDate
+    || before.venueState !== after.venueState || before.fieldId !== after.fieldId;
+  if (windowInputsChanged || !after.staffWindow) {
+    const w = await staffWindowStamp(db, after);
+    if (w && !sameWindow(w, after.staffWindow)) updates.staffWindow = w;
+  }
+
+  if (!before) {
+    // A duplicated event can carry the original's summary; start fresh.
+    if (after.staffSummary) updates.staffSummary = FieldValue.delete();
+    const scope = eventOwnCrewScope(after);
+    const segs = crewCollectionPath(scope);
+    if (segs) {
+      const crewSnap = await db.collection(segs[0]).doc(segs[1]).collection("staff").where("permanent", "==", true).get();
+      if (!crewSnap.empty) {
+        const batch = db.batch();
+        crewSnap.docs.forEach((d) => batch.set(eventRef.collection("staffAssignments").doc(d.id), permanentAssignment(d.id, d.data(), scope)));
+        await batch.commit();
+      }
+    }
+  }
+
+  if (Object.keys(updates).length) await eventRef.update(updates);
+});
+
+// Assignment writes: refresh the event's staffSummary, then email the
+// person who needs to know (decision 23, 27).
+export const staffOnAssignmentWritten = onDocumentWritten(
+  { document: "events/{eventId}/staffAssignments/{uid}", secrets: [resendApiKey] },
+  async (event) => {
+    const db = getFirestore();
+    const { eventId, uid } = event.params;
+    const eventRef = db.collection("events").doc(eventId);
+    const before = event.data?.before?.exists ? event.data.before.data() : null;
+    const after = event.data?.after?.exists ? event.data.after.data() : null;
+    await refreshStaffSummary(db, eventRef);
+
+    const change = assignmentChange(before, after ? { uid, ...after } : null);
+    if (!change) return;
+    const evSnap = await eventRef.get();
+    if (!evSnap.exists) return;
+    const ev = evSnap.data();
+    if (ev.draft === true || ev.canceled === true || ev.deleted === true) return;
+    const endMs = ev.staffWindow?.endAt?.toMillis ? ev.staffWindow.endAt.toMillis() : null;
+    if (endMs !== null && endMs <= Date.now()) return;
+    const scope = after.crewScope || {};
+    const app = crewAppFor(scope.kind);
+    const when = formatEventDateForEmail(ev.date, ev.endDate);
+    const title = ev.title || "an event";
+    try {
+      if (change === "declined") {
+        const owner = await crewOwnerContact(db, scope);
+        if (!owner.email) return;
+        const note = String(after.declined?.note || "").trim();
+        await sendStaffNotice({
+          to: owner.email,
+          staffName: owner.name,
+          subject: `${after.name || "A crew member"} can't make it to ${title}`,
+          headline: `${after.name || "A crew member"} can't make it`,
+          bodyHtml: P(`<b>${escapeHtml(after.name || "A crew member")}</b> can't work <b>${escapeHtml(title)}</b> on ${escapeHtml(when)}.`)
+            + (note ? P(`Their note: &ldquo;${escapeHtml(note)}&rdquo;`) : "")
+            + P("Their access to this event is off. You can put someone else on, or put them back, from the event's Staff tab."),
+          buttonText: `Open ${app.name}`,
+          appUrl: app.url,
+        });
+        return;
+      }
+      const segs = crewCollectionPath(scope);
+      const crewSnap = segs ? await db.collection(segs[0]).doc(segs[1]).collection("staff").doc(uid).get() : null;
+      const to = crewSnap?.data()?.email;
+      if (!to) return;
+      const jobs = jobsLabel(after.permissions);
+      await sendStaffNotice({
+        to,
+        staffName: after.name,
+        subject: change === "added" ? `You're on crew for ${title}` : `Your jobs changed for ${title}`,
+        headline: change === "added" ? `You're on crew for ${title}` : `New jobs for ${title}`,
+        bodyHtml: P(change === "added"
+          ? `You're working <b>${escapeHtml(title)}</b> on ${escapeHtml(when)}.`
+          : `Your jobs for <b>${escapeHtml(title)}</b> on ${escapeHtml(when)} changed.`)
+          + P(`Your jobs: <b>${escapeHtml(jobs)}</b>.`)
+          + P(`Sign in to ${escapeHtml(app.name)} on the day and the event will be waiting for you. Can't make it? Tap Can't Make It on the event so they know.`),
+        buttonText: `Open ${app.name}`,
+        appUrl: app.url,
+      });
+    } catch (err) {
+      console.error(`staffOnAssignmentWritten: email failed for ${eventId}/${uid}:`, err);
+    }
+  }
+);
+
+// Crew-list writes (fields/{id}/staff/{uid} and owners/{id}/staff/{uid}).
+export const staffOnCrewWritten = onDocumentWritten(
+  { document: "{crewColl}/{crewId}/staff/{uid}", secrets: [resendApiKey] },
+  async (event) => {
+    const { crewColl, crewId, uid } = event.params;
+    if (crewColl !== "fields" && crewColl !== "owners") return;
+    const db = getFirestore();
+    const scope = { kind: crewColl === "fields" ? "field" : "organizer", id: crewId };
+    const before = event.data?.before?.exists ? event.data.before.data() : null;
+    const after = event.data?.after?.exists ? event.data.after.data() : null;
+    const mine = async () => {
+      const snap = await db.collectionGroup("staffAssignments").where("uid", "==", uid).get();
+      return snap.docs.filter((d) => d.data().crewScope?.kind === scope.kind && d.data().crewScope?.id === scope.id);
+    };
+
+    // Removed from the crew: their access already ended (rules check the
+    // crew doc); clear their assignments.
+    if (!after) {
+      const docs = await mine();
+      for (let i = 0; i < docs.length; i += 400) {
+        const batch = db.batch();
+        docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+      }
+      return;
+    }
+
+    // Agreement signed (or re-signed): "not ready" flags change.
+    if (before && before.agreementVersion !== after.agreementVersion) {
+      for (const d of await mine()) await refreshStaffSummary(db, d.ref.parent.parent);
+    }
+
+    // Made permanent (decision 22, 23).
+    if (after.permanent === true && before?.permanent !== true) {
+      const events = await upcomingEventsForCrew(db, scope);
+      for (const evDoc of events) {
+        const aRef = evDoc.ref.collection("staffAssignments").doc(uid);
+        await db.runTransaction(async (t) => {
+          const s = await t.get(aRef);
+          if (s.exists) return; // already on, taken off, or can't make it
+          t.set(aRef, permanentAssignment(uid, after, scope));
+        });
+      }
+      const sendRef = db.collection("emailSends").doc(`staffPermanent_${crewColl}_${crewId}_${uid}`);
+      const nowMs = Date.now();
+      const allowed = await db.runTransaction(async (t) => {
+        const s = await t.get(sendRef);
+        const last = s.data()?.sentAtMs;
+        if (typeof last === "number" && nowMs - last < 60 * 60 * 1000) return false;
+        t.set(sendRef, { uid, sentAtMs: nowMs }, { merge: true });
+        return true;
+      });
+      if (allowed && after.email) {
+        const app = crewAppFor(scope.kind);
+        const crewName = after.crewName || after.fieldName || "your crew";
+        try {
+          await sendStaffNotice({
+            to: after.email,
+            staffName: after.name,
+            subject: `You're on crew for every ${crewName} event`,
+            headline: `You're on every ${crewName} event`,
+            bodyHtml: P(`You're now a regular on the <b>${escapeHtml(crewName)}</b> crew, so you'll be put on every new event automatically.`)
+              + P(`Your usual jobs: <b>${escapeHtml(jobsLabel(after.defaultPermissions))}</b>. They can change your jobs for any one event.`)
+              + P(`Can't work one? Open it in ${escapeHtml(app.name)} and tap Can't Make It.`),
+            buttonText: `Open ${app.name}`,
+            appUrl: app.url,
+          });
+        } catch (err) {
+          console.error(`staffOnCrewWritten: permanent email failed for ${crewColl}/${crewId}/${uid}:`, err);
+        }
+      }
+    }
+  }
+);
+
+// Pack List check (decision 30). Staff with the Pack List job on the event's
+// day (or the event's own organizer) read a party's lists and record
+// Passed / Missing items per person. Server-side only, so the check record
+// can't be forged; player ticks stay player-written.
+async function packCheckContext(db, request) {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const callerUid = request.auth.uid;
+  const eventId = request.data?.eventId;
+  const bookingUid = request.data?.uid;
+  if (typeof eventId !== "string" || !eventId || typeof bookingUid !== "string" || !bookingUid) {
+    throw new HttpsError("invalid-argument", "Missing event or player.");
+  }
+  const eventRef = db.collection("events").doc(eventId);
+  const evSnap = await eventRef.get();
+  if (!evSnap.exists) throw new HttpsError("not-found", "Event not found.");
+  const ev = evSnap.data();
+  if (!hasPackingList(ev)) throw new HttpsError("failed-precondition", "This event has no packing list.");
+  const isHost = ev.hostOwnerId && ev.hostOwnerId === callerUid;
+  if (!isHost) {
+    const access = await staffAccessFor(db, eventId, ev, callerUid, "packCheck");
+    if (!access.ok) {
+      throw new HttpsError(access.reason === "closed" ? "failed-precondition" : "permission-denied",
+        access.reason === "closed" ? "Pack List checks only work on the event day." : "You don't have the Pack List job at this event.");
+    }
+  }
+  const bookingSnap = await eventRef.collection("bookings").doc(bookingUid).get();
+  if (!bookingSnap.exists) throw new HttpsError("not-found", "That player isn't booked.");
+  const b = bookingSnap.data();
+  const hasKids = (b.attendeeCount || 1) > 1 || b.guardianPlaying === false;
+  const [detailsSnap, packSnap] = await Promise.all([
+    hasKids ? bookingSnap.ref.collection("attendeeDetails").get() : Promise.resolve(null),
+    eventRef.collection("packing").doc(bookingUid).get(),
+  ]);
+  const kids = detailsSnap ? detailsSnap.docs.map((d) => ({ id: d.data().dependentId || d.id, name: d.data().callsign || d.data().fullName || "Child" })) : [];
+  const keys = packingAttendeeKeys(b, kids.map((k) => k.id));
+  const attendees = keys.map((key) => ({ key, name: key === "self" ? (b.callsign || "Player") : (kids.find((k) => k.id === key)?.name || "Child") }));
+  return { eventRef, ev, bookingUid, attendees, pack: packSnap.exists ? packSnap.data() : {}, callerUid };
+}
+
+export const getPackCheck = onCall(async (request) => {
+  const db = getFirestore();
+  const ctx = await packCheckContext(db, request);
+  return {
+    list: ctx.ev.packingList,
+    attendees: ctx.attendees,
+    ticks: ctx.pack.attendees || {},
+    staffCheck: ctx.pack.staffCheck || {},
+  };
+});
+
+export const recordPackCheck = onCall(async (request) => {
+  const db = getFirestore();
+  const ctx = await packCheckContext(db, request);
+  const key = request.data?.attendeeKey;
+  if (!ctx.attendees.some((a) => a.key === key)) throw new HttpsError("invalid-argument", "That person isn't in this party.");
+  const status = request.data?.status;
+  if (status !== "passed" && status !== "missing") throw new HttpsError("invalid-argument", "Pick Passed or Missing items.");
+  const itemIds = new Set(packingItems(ctx.ev.packingList).map((i) => i.id));
+  const missing = status === "missing"
+    ? [...new Set((Array.isArray(request.data?.missing) ? request.data.missing : []).filter((id) => typeof id === "string" && itemIds.has(id)))].slice(0, 200)
+    : [];
+  if (status === "missing" && missing.length === 0) throw new HttpsError("invalid-argument", "Pick which items are missing.");
+  const caller = await getAuth().getUser(ctx.callerUid).catch(() => null);
+  const record = { status, missing, by: ctx.callerUid, byName: caller?.displayName || "", at: FieldValue.serverTimestamp() };
+  await ctx.eventRef.collection("packing").doc(ctx.bookingUid).set({ uid: ctx.bookingUid, staffCheck: { [key]: record } }, { merge: true });
+  return { ok: true };
+});
 
 // ===========================================================================
 // In-app "Send Feedback" from the player Profile page (2026-10-25)
