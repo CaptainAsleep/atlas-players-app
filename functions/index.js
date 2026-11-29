@@ -3694,7 +3694,7 @@ function categorizeEmailSubject(subject) {
 const EMAIL_INSIGHTS_SERIES = ["Player welcome", "Booking confirmation", "Team officer", "Field & outreach", "Internal tests"];
 
 export const getEmailInsights = onCall(
-  { secrets: [resendApiKey] },
+  { invoker: "public", secrets: [resendApiKey] },
   async (request) => {
     if (request.auth?.uid !== ADMIN_UID) {
       throw new HttpsError("permission-denied", "Admin only.");
@@ -3858,7 +3858,7 @@ export const getOwnerFeedback = onCall(async (request) => {
 });
 
 // Admin portal #feedback: everything, with callsigns.
-export const getAdminFeedback = onCall(async (request) => {
+export const getAdminFeedback = onCall({ invoker: "public" }, async (request) => {
   if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
   return { events: await feedback.getAdminFeedback(getFirestore()) };
 });
@@ -3869,7 +3869,7 @@ export const getAdminFeedback = onCall(async (request) => {
 // can see who it is; confirm:true checks the booking in (method "code").
 // Only the event's own owner (Major host, or the field's owner) can call this,
 // and only for their event, so codes can't be guessed at scale.
-export const checkInByCode = onCall(async (request) => {
+export const checkInByCode = onCall({ invoker: "public" }, async (request) => {
   if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
   const callerUid = request.auth.uid;
   const eventId = request.data?.eventId;
@@ -7366,7 +7366,7 @@ async function hideReportedPhoto(db, caseId) {
   if (slot.path) await bucket.file(slot.path).delete().catch(() => {});
 }
 
-export const getReportedPhoto = onCall(async (request) => {
+export const getReportedPhoto = onCall({ invoker: "public" }, async (request) => {
   if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
   const caseId = request.data?.caseId;
   if (!cardPhotos.parseCaseId(caseId)) throw new HttpsError("invalid-argument", "Bad case.");
@@ -7383,7 +7383,7 @@ export const getReportedPhoto = onCall(async (request) => {
 // that isn't hidden yet (under 3 reports): "hide" (hide it now), "remove"
 // (hide, then delete) or "dismiss" (clear the reports; those reporters can't
 // report this photo again).
-export const resolvePhotoReport = onCall(async (request) => {
+export const resolvePhotoReport = onCall({ invoker: "public" }, async (request) => {
   if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
   const { caseId, action } = request.data || {};
   if (!cardPhotos.parseCaseId(caseId) || !["restore", "remove", "hide", "dismiss"].includes(action)) throw new HttpsError("invalid-argument", "Bad request.");
@@ -7450,7 +7450,7 @@ export const onPublicProfileDeletedCardPhoto = onDocumentDeleted("publicProfiles
 // sharp/low-res, free/paid changes, consent, rank, deck, reports. Reads
 // private collections (consents, credits), so it's an admin-only callable,
 // like getAdminFeedback.
-export const getAdminCardOverview = onCall({ memory: "512MiB", timeoutSeconds: 120 }, async (request) => {
+export const getAdminCardOverview = onCall({ invoker: "public", memory: "512MiB", timeoutSeconds: 120 }, async (request) => {
   if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
   const db = getFirestore();
   const [pubs, kids, links, consents, packs, credits, cases, overrides, creators, collections, deps] = await Promise.all([
@@ -7539,7 +7539,7 @@ export const getAdminCardOverview = onCall({ memory: "512MiB", timeoutSeconds: 1
 // Diamond (and Founder); kids only Common–Epic. Common–Epic is a minimum
 // (the player keeps climbing); Legendary / Onyx are fixed. Cards whose rank
 // is Diamond or Founder can't be changed here.
-export const setCardRank = onCall(async (request) => {
+export const setCardRank = onCall({ invoker: "public" }, async (request) => {
   if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
   const { ownerKind, ownerId } = request.data || {};
   const rank = request.data?.rank ?? null;
