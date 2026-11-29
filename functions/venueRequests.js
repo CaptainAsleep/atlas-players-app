@@ -17,7 +17,24 @@
 //                    terms, counter, note, lastBy: organizer|venue, round,
 //                    updatedAt }
 
-export const VENUE_TERM_KEYS = ["date", "endDate", "startTime", "endTime", "maxCapacity"];
+export const VENUE_TERM_KEYS = ["date", "endDate", "startTime", "endTime", "maxCapacity", "checkInBy"];
+// Who checks players in on the day (2026-11-28, negotiable like the dates):
+//   organizer — the organizer owns the roster and check-in (default)
+//   venue     — the venue (owner + its field staff) owns them; the organizer
+//               keeps a read-only roster
+//   both      — either side can check players in
+export const CHECK_IN_BY = ["organizer", "venue", "both"];
+export function checkInByOf(ev) {
+  return CHECK_IN_BY.includes(ev?.checkInBy) ? ev.checkInBy : "organizer";
+}
+// The venue side may check in: the event's venue link is legitimate and the
+// agreed check-in is venue or both.
+export function venueChecksIn(ev) {
+  return ev?.isMajor === true && ev?.venueLinked === true && typeof ev?.venueFieldId === "string" && ["venue", "both"].includes(checkInByOf(ev));
+}
+export function organizerChecksIn(ev) {
+  return checkInByOf(ev) !== "venue";
+}
 export const VENUE_NOTE_MAX = 1000;
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -32,6 +49,7 @@ export function termsOf(ev) {
     startTime: typeof ev?.startTime === "string" ? ev.startTime : "",
     endTime: typeof ev?.endTime === "string" ? ev.endTime : "",
     maxCapacity: Number.isInteger(cap) && cap > 0 ? cap : null,
+    checkInBy: checkInByOf(ev),
   };
 }
 
@@ -61,7 +79,9 @@ export function normalizeCounter(input) {
     if (!Number.isInteger(n) || n < 1 || n > 100000) throw new VenueRequestError("Capacity must be a whole number.");
     maxCapacity = n;
   }
-  return { date, endDate: endDate === date ? "" : endDate, startTime, endTime, maxCapacity };
+  const checkInBy = c.checkInBy == null || c.checkInBy === "" ? "organizer" : c.checkInBy;
+  if (!CHECK_IN_BY.includes(checkInBy)) throw new VenueRequestError("Pick who checks players in.");
+  return { date, endDate: endDate === date ? "" : endDate, startTime, endTime, maxCapacity, checkInBy };
 }
 
 export function cleanNote(note) {
@@ -94,7 +114,8 @@ export function describeTerms(t) {
   const dates = x.endDate ? `${fmtDate(x.date)} – ${fmtDate(x.endDate)}` : fmtDate(x.date);
   const times = x.startTime ? (x.endTime ? `${fmtTime(x.startTime)} – ${fmtTime(x.endTime)}` : `starts ${fmtTime(x.startTime)}`) : "";
   const cap = x.maxCapacity ? `up to ${x.maxCapacity} players` : "no player cap";
-  return [dates, times, cap].filter(Boolean).join(" · ");
+  const checkIn = { organizer: "organizer checks in", venue: "venue checks in", both: "both check in" }[x.checkInBy];
+  return [dates, times, cap, checkIn].filter(Boolean).join(" · ");
 }
 
 // Which terms a counter changes, for the email ("Dates, Capacity").
@@ -105,5 +126,6 @@ export function changedTermLabels(from, to) {
   if (a.date !== b.date || a.endDate !== b.endDate) out.push("dates");
   if (a.startTime !== b.startTime || a.endTime !== b.endTime) out.push("times");
   if (a.maxCapacity !== b.maxCapacity) out.push("capacity");
+  if (a.checkInBy !== b.checkInBy) out.push("check-in");
   return out;
 }

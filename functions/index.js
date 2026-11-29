@@ -71,7 +71,7 @@ const staffVerifyEmailTemplate = readFileSync(path.join(templatesDir, "staff-ver
 import { isPartyBooking, renderPartyBookingEmail } from "./bookingPartyEmail.js";
 import { hasVenueWaiver, venueSigId } from "./venueWaiver.js";
 import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems } from "./packingList.js";
-import { termsOf, sameTerms, normalizeCounter, VenueRequestError, approvalNeeded, describeTerms, changedTermLabels, cleanNote } from "./venueRequests.js";
+import { termsOf, sameTerms, normalizeCounter, VenueRequestError, approvalNeeded, describeTerms, changedTermLabels, cleanNote, venueChecksIn, organizerChecksIn } from "./venueRequests.js";
 import { renderPackingBlock, insertPackingBlock, addDaysStr, localDateIn } from "./packingEmail.js";
 import { FULL_FACE_ACK_VERSION, readYouthRules, childYouthStatus, blockedMessage, encodeYouthFlags, decodeYouthFlags } from "./youthRules.js";
 import { isEventClosed, stateFromCity, dayOfPriceStartMs, isDayOfPricing, eventCloseMs, timeZoneForState, salesCutoffMs, isSalesClosed } from "./eventClose.js";
@@ -3881,7 +3881,27 @@ export const checkInByCode = onCall(async (request) => {
   if (!eventSnap.exists) throw new HttpsError("not-found", "Event not found.");
   const eventData = eventSnap.data();
   const { ownerId } = await resolveEventHost(db, eventData);
-  if (!ownerId || ownerId !== callerUid) {
+  // Check-in responsibility on a Major at an Atlas venue (2026-11-28): with
+  // checkInBy "venue" the organizer has a read-only roster; with "venue" or
+  // "both" the venue's owner and its field staff (agreement accepted,
+  // event-day window) can check in. Same rules as firestore.rules.
+  let venueAllowed = false;
+  if (ownerId === callerUid && !organizerChecksIn(eventData)) {
+    throw new HttpsError("permission-denied", "The venue checks players in at this event.");
+  }
+  if (ownerId !== callerUid && venueChecksIn(eventData)) {
+    const venueRef = db.collection("fields").doc(eventData.venueFieldId);
+    const [venueSnap, venueStaffSnap] = await Promise.all([venueRef.get(), venueRef.collection("staff").doc(callerUid).get()]);
+    if (venueSnap.data()?.ownerId === callerUid) {
+      venueAllowed = true;
+    } else if (venueStaffSnap.exists && venueStaffSnap.data().agreementVersion) {
+      if (!staffWindowOpen(eventData.date, eventData.endDate)) {
+        throw new HttpsError("failed-precondition", "Staff check-in only works around the event day.");
+      }
+      venueAllowed = true;
+    }
+  }
+  if (!venueAllowed && (!ownerId || ownerId !== callerUid)) {
     // Field Staff Logins (2026-10-27): the field's staff may check in too —
     // field events only (not organizer-hosted), agreement accepted, and only
     // inside the event-day window. Same three checks as canStaffCheckIn() in
@@ -7500,7 +7520,7 @@ export const acceptVenueCounter = onCall({ invoker: "public", secrets: [resendAp
   const c = termsOf(vr.counter);
   const now = new Date();
   await ref.update({
-    date: c.date, endDate: c.endDate || null, startTime: c.startTime, endTime: c.endTime, maxCapacity: c.maxCapacity,
+    date: c.date, endDate: c.endDate || null, startTime: c.startTime, endTime: c.endTime, maxCapacity: c.maxCapacity, checkInBy: c.checkInBy,
     draft: false, venueLinked: true,
     "venueRequest.status": "approved", "venueRequest.terms": c, "venueRequest.counter": null, "venueRequest.note": "",
     "venueRequest.lastBy": "organizer", "venueRequest.updatedAt": now,

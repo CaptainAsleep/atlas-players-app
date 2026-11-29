@@ -66,6 +66,30 @@ service cloud.firestore {
       return isFieldStaffOf(fieldId) && staffWindowOpen(eventId);
     }
 
+    // Check-in responsibility on an Atlas Major at a venue on Atlas
+    // (2026-11-28). event.checkInBy: 'organizer' (default) | 'venue' | 'both',
+    // negotiated with the venue like the dates. With 'venue' or 'both' and a
+    // legitimate venue link (venueLinked, server-written), the venue's owner
+    // and its field staff (event-day window) can check players in and read
+    // the check-in data. With 'venue' the organizer's roster is read-only.
+    // functions/venueRequests.js venueChecksIn/organizerChecksIn and
+    // checkInByCode apply the same rule.
+    function venueCanCheckIn(eventId) {
+      let ev = get(/databases/$(database)/documents/events/$(eventId)).data;
+      let fid = ev.get('venueFieldId', null);
+      return request.auth != null
+        && ev.get('isMajor', false) == true
+        && ev.get('venueLinked', false) == true
+        && ev.get('checkInBy', 'organizer') in ['venue', 'both']
+        && fid is string
+        && (get(/databases/$(database)/documents/fields/$(fid)).data.get('ownerId', null) == request.auth.uid
+            || (isFieldStaffOf(fid) && staffWindowOpen(eventId)));
+    }
+
+    function organizerCanCheckIn(eventId) {
+      return get(/databases/$(database)/documents/events/$(eventId)).data.get('checkInBy', 'organizer') != 'venue';
+    }
+
     function validPatchArt(d) {
       return d.name is string && d.name.size() >= 1 && d.name.size() <= 40
         && d.imageUrl is string && d.imageUrl.matches('https://firebasestorage[.]googleapis[.]com/.*')
@@ -421,7 +445,8 @@ service cloud.firestore {
           // sends it to its Atlas venue for approval when one is needed.
           // venueRequest/venueLinked are server-written only.
           && request.resource.data.get('draft', false) == true
-          && !request.resource.data.keys().hasAny(['venueRequest', 'venueLinked']))
+          && !request.resource.data.keys().hasAny(['venueRequest', 'venueLinked'])
+          && request.resource.data.get('checkInBy', 'organizer') in ['organizer', 'venue', 'both'])
         ||
         (request.resource.data.get('isMajor', false) != true
           && request.resource.data.get('hostOwnerId', null) == null
@@ -499,7 +524,8 @@ service cloud.firestore {
           && !(resource.data.get('draft', false) != true
               && resource.data.get('venueRequest', null) != null
               && resource.data.venueRequest.get('status', '') == 'approved'
-              && request.resource.data.diff(resource.data).affectedKeys().hasAny(['date', 'endDate', 'startTime', 'endTime', 'maxCapacity', 'venueFieldId']))
+              && request.resource.data.diff(resource.data).affectedKeys().hasAny(['date', 'endDate', 'startTime', 'endTime', 'maxCapacity', 'venueFieldId', 'checkInBy']))
+          && request.resource.data.get('checkInBy', 'organizer') in ['organizer', 'venue', 'both']
           // Unpublish (2026-11-28): live → draft only before anyone books.
           && (!(request.resource.data.get('draft', false) == true && resource.data.get('draft', false) != true)
               || resource.data.get('bookedCount', 0) == 0))
@@ -560,7 +586,7 @@ service cloud.firestore {
         // event-day window (see canStaffCheckIn at the top).
         allow update: if request.auth != null
           && (
-            ((resource.data.get('hostOwnerId', null) == request.auth.uid
+            (((resource.data.get('hostOwnerId', null) == request.auth.uid && organizerCanCheckIn(eventId))
               || (resource.data.get('hostOwnerId', null) == null
                 && get(/databases/$(database)/documents/fields/$(resource.data.fieldId)).data.ownerId == request.auth.uid))
               && (!("checkedInBy" in request.resource.data.diff(resource.data).affectedKeys())
@@ -568,6 +594,12 @@ service cloud.firestore {
             ||
             (resource.data.get('hostOwnerId', null) == null
               && canStaffCheckIn(resource.data.get('fieldId', null), eventId)
+              && request.resource.data.get('checkedInBy', null) == request.auth.uid
+              && "checkedInBy" in request.resource.data.diff(resource.data).affectedKeys())
+            ||
+            // The venue of an Atlas Major, when it checks players in.
+            (resource.data.get('hostOwnerId', null) != null
+              && venueCanCheckIn(eventId)
               && request.resource.data.get('checkedInBy', null) == request.auth.uid
               && "checkedInBy" in request.resource.data.diff(resource.data).affectedKeys())
           )
@@ -592,6 +624,8 @@ service cloud.firestore {
             // Field staff, event-day window only (2026-10-27).
             || (get(/databases/$(database)/documents/events/$(eventId)/bookings/$(uid)).data.get('hostOwnerId', null) == null
               && canStaffCheckIn(get(/databases/$(database)/documents/events/$(eventId)/bookings/$(uid)).data.get('fieldId', null), eventId))
+            // The venue of an Atlas Major, when it checks players in (2026-11-28).
+            || venueCanCheckIn(eventId)
           );
           allow create, update: if false;
           allow delete: if request.auth != null && request.auth.uid == uid
@@ -795,7 +829,7 @@ service cloud.firestore {
         // event-day window (see canStaffCheckIn at the top).
         allow update: if request.auth != null
           && (
-            ((resource.data.get('hostOwnerId', null) == request.auth.uid
+            (((resource.data.get('hostOwnerId', null) == request.auth.uid && organizerCanCheckIn(eventId))
               || (resource.data.get('hostOwnerId', null) == null
                 && get(/databases/$(database)/documents/fields/$(resource.data.fieldId)).data.ownerId == request.auth.uid))
               && (!("checkedInBy" in request.resource.data.diff(resource.data).affectedKeys())
@@ -803,6 +837,12 @@ service cloud.firestore {
             ||
             (resource.data.get('hostOwnerId', null) == null
               && canStaffCheckIn(resource.data.get('fieldId', null), eventId)
+              && request.resource.data.get('checkedInBy', null) == request.auth.uid
+              && "checkedInBy" in request.resource.data.diff(resource.data).affectedKeys())
+            ||
+            // The venue of an Atlas Major, when it checks players in.
+            (resource.data.get('hostOwnerId', null) != null
+              && venueCanCheckIn(eventId)
               && request.resource.data.get('checkedInBy', null) == request.auth.uid
               && "checkedInBy" in request.resource.data.diff(resource.data).affectedKeys())
           )
@@ -1241,6 +1281,10 @@ service cloud.firestore {
         || (resource.data.get('fieldId', null) != null
           && resource.data.get('hostOwnerId', null) == null
           && canStaffCheckIn(resource.data.fieldId, resource.data.get('eventId', '')))
+        // The venue of an Atlas Major, when it checks players in (2026-11-28).
+        || (resource.data.get('hostOwnerId', null) != null
+          && resource.data.get('eventId', null) is string
+          && venueCanCheckIn(resource.data.eventId))
       );
       // Child waiver docs (guardian signing on behalf of a minor) reuse this
       // exact pattern: one immutable doc per child per event, id
