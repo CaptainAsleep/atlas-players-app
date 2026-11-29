@@ -11293,14 +11293,18 @@ function AppShell() {
   const activeField =
     fields.find((f) => f.id === activeFieldId) ||
     (activeEvent ? fields.find((f) => f.id === activeEvent.fieldId) : null);
+  // A field's page lists its own events plus Atlas Majors run there by an
+  // organizer, once the link is legitimate (venueLinked: the field approved
+  // it, or nobody runs the field on Atlas yet) — 2026-11-28.
+  const atActiveField = (e) => e.fieldId === activeField.id || (e.isMajor === true && e.venueLinked === true && e.venueFieldId === activeField.id);
   const activeFieldEvents = activeField
     ? events
-        .filter((e) => e.fieldId === activeField.id && !e.canceled && (e.endDate || e.date) >= localDateStr())
+        .filter((e) => atActiveField(e) && !e.canceled && (e.endDate || e.date) >= localDateStr())
         .sort((a, b) => a.date.localeCompare(b.date))
     : [];
   const activeFieldPastEvents = activeField
     ? events
-        .filter((e) => e.fieldId === activeField.id && !e.canceled && (e.endDate || e.date) < localDateStr())
+        .filter((e) => atActiveField(e) && !e.canceled && (e.endDate || e.date) < localDateStr())
         .sort((a, b) => b.date.localeCompare(a.date)) // most recent first
     : [];
 

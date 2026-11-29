@@ -55,6 +55,7 @@ const bookingConfirmationFirstTemplate = readFileSync(path.join(templatesDir, "b
 const bookingConfirmationRepeatTemplate = readFileSync(path.join(templatesDir, "booking-confirmation-repeat.html"), "utf-8");
 const teamOfficerWelcomeTemplate = readFileSync(path.join(templatesDir, "team-officer-welcome.html"), "utf-8");
 const packingListTemplate = readFileSync(path.join(templatesDir, "packing-list.html"), "utf-8");
+const venueRequestTemplate = readFileSync(path.join(templatesDir, "venue-request.html"), "utf-8");
 const organizerWelcomeTemplate = readFileSync(path.join(templatesDir, "organizer-welcome.html"), "utf-8");
 // Field-claim emails (2026-10-13): branded on the same shell as the other
 // Atlas emails, replacing Firebase's default verification email and the
@@ -70,6 +71,7 @@ const staffVerifyEmailTemplate = readFileSync(path.join(templatesDir, "staff-ver
 import { isPartyBooking, renderPartyBookingEmail } from "./bookingPartyEmail.js";
 import { hasVenueWaiver, venueSigId } from "./venueWaiver.js";
 import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems } from "./packingList.js";
+import { termsOf, sameTerms, normalizeCounter, VenueRequestError, approvalNeeded, describeTerms, changedTermLabels, cleanNote } from "./venueRequests.js";
 import { renderPackingBlock, insertPackingBlock, addDaysStr, localDateIn } from "./packingEmail.js";
 import { FULL_FACE_ACK_VERSION, readYouthRules, childYouthStatus, blockedMessage, encodeYouthFlags, decodeYouthFlags } from "./youthRules.js";
 import { isEventClosed, stateFromCity, dayOfPriceStartMs, isDayOfPricing, eventCloseMs, timeZoneForState, salesCutoffMs, isSalesClosed } from "./eventClose.js";
@@ -7274,3 +7276,242 @@ export const sendPackingListUpdates = onSchedule(
     }
   }
 );
+
+// ===========================================================================
+// Venue approval for Atlas Major events (2026-11-28) — see venueRequests.js.
+// Majors publish only through publishMajorEvent (firestore.rules refuses a
+// client draft→live flip on a Major). A claimed Atlas field owned by someone
+// else must approve first: approve / decline / counter on dates, times and
+// capacity. Emails both ways; the owners app shows a Venue Requests card.
+// ===========================================================================
+
+const VENUE_EMAIL_FROM = "Airsoft Atlas <hello@airsoftatlas.app>";
+const VENUE_HISTORY_MAX = 20;
+
+function venueEmailBlock({ title, rows, note, noteBy, buttonText, url }) {
+  const rowHtml = rows.filter(([, v]) => v).map(([k, v]) => `<tr>
+              <td style="padding:6px 0; font-family:Helvetica,Arial,sans-serif; font-size:13px; color:#686C72; width:110px; vertical-align:top;">${escapeHtml(k)}</td>
+              <td style="padding:6px 0; font-family:'Space Grotesk',Helvetica,Arial,sans-serif; font-weight:700; font-size:14px; color:#002C48;">${escapeHtml(v)}</td>
+            </tr>`).join("");
+  const noteHtml = note
+    ? `<div style="margin-top:14px; padding:12px 14px; background:#FFFFFF; border:1px solid #E4E4DC; border-radius:8px; font-family:Helvetica,Arial,sans-serif; font-size:14px; line-height:1.55; color:#2A2E33; white-space:pre-wrap;"><b>${escapeHtml(noteBy || "Note")}:</b> ${escapeHtml(note)}</div>`
+    : "";
+  return `<tr>
+    <td class="atlas-px" style="padding:24px 40px 0;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+        <td style="background:#F2F2ED; border:1px solid #E4E4DC; border-radius:10px; padding:22px 24px;">
+          <div style="font-family:'IBM Plex Mono','Courier New',monospace; font-size:10px; font-weight:600; letter-spacing:0.1em; color:#686C72; text-transform:uppercase; margin-bottom:10px;">${escapeHtml(title)}</div>
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${rowHtml}</table>
+          ${noteHtml}
+          <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:18px;"><tr>
+            <td style="background:#1554B8; border-radius:999px;">
+              <a href="${url}" style="display:inline-block; padding:11px 22px; font-family:'Space Grotesk',Helvetica,Arial,sans-serif; font-weight:700; font-size:14px; color:#FFFFFF; text-decoration:none;">${escapeHtml(buttonText)}</a>
+            </td>
+          </tr></table>
+        </td>
+      </tr></table>
+    </td>
+  </tr>
+`;
+}
+
+async function sendVenueEmail(db, ownerUid, { subject, eyebrow, headline, intro, block }) {
+  const email = (await db.collection("owners").doc(ownerUid).get()).data()?.email;
+  if (!email) { console.warn(`venue email: no email on owners/${ownerUid}`); return; }
+  try {
+    const resend = new Resend(resendApiKey.value());
+    const { error } = await resend.emails.send({
+      from: VENUE_EMAIL_FROM, to: email, subject,
+      html: fillTemplate(venueRequestTemplate, { "[EYEBROW]": escapeHtml(eyebrow), "[HEADLINE]": escapeHtml(headline), "[INTRO_LINE]": intro, "[BODY_BLOCK]": block }),
+    });
+    if (error) console.error("venue email: Resend error:", error);
+  } catch (err) {
+    console.error("venue email failed:", err?.message || err);
+  }
+}
+
+function venueHistory(vr, entry) {
+  return [...(Array.isArray(vr?.history) ? vr.history : []), entry].slice(-VENUE_HISTORY_MAX);
+}
+
+function venueCallableError(err) {
+  if (err instanceof VenueRequestError) return new HttpsError("invalid-argument", err.message);
+  return err;
+}
+
+async function loadHostedMajor(db, eventId) {
+  if (typeof eventId !== "string" || !eventId) throw new HttpsError("invalid-argument", "Missing event.");
+  const ref = db.collection("events").doc(eventId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new HttpsError("not-found", "That event no longer exists.");
+  return { ref, ev: snap.data() };
+}
+
+// Organizer taps Publish (editor or events list). Publishes straight away
+// unless the venue is someone else's claimed Atlas field — then it's sent to
+// that field's owner and stays hidden until they approve.
+export const publishMajorEvent = onCall({ invoker: "public", secrets: [resendApiKey] }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  const db = getFirestore();
+  const { ref, ev } = await loadHostedMajor(db, request.data?.eventId);
+  if (ev.isMajor !== true || ev.hostOwnerId !== uid) throw new HttpsError("permission-denied", "Only the event's organizer can publish it.");
+  if (ev.deleted || ev.canceled) throw new HttpsError("failed-precondition", "This event is canceled or deleted.");
+  if (!ev.date) throw new HttpsError("failed-precondition", "Add a date before publishing.");
+  const note = cleanNote(request.data?.note);
+
+  let field = null;
+  if (typeof ev.venueFieldId === "string" && ev.venueFieldId) {
+    const fs = await db.collection("fields").doc(ev.venueFieldId).get();
+    field = fs.exists ? fs.data() : null;
+  }
+  if (approvalNeeded(field, uid) === "none") {
+    await ref.update({ draft: false, venueLinked: !!field, venueRequest: FieldValue.delete() });
+    return { status: "published" };
+  }
+
+  const vr = ev.venueRequest || null;
+  const sameVenue = vr && vr.fieldId === ev.venueFieldId;
+  if (sameVenue && vr.status === "approved" && sameTerms(ev, vr.terms)) {
+    await ref.update({ draft: false, venueLinked: true });
+    return { status: "published" };
+  }
+  if (sameVenue && vr.status === "pending" && sameTerms(ev, vr.terms) && !note) {
+    return { status: "pending", fieldName: vr.fieldName };
+  }
+
+  const organizer = (await db.collection("owners").doc(uid).get()).data() || {};
+  const organizerName = ev.hostName || organizer.organizerName || organizer.name || "An organizer";
+  const terms = termsOf(ev);
+  const now = new Date();
+  const next = {
+    fieldId: ev.venueFieldId,
+    fieldName: field.name || "your field",
+    fieldOwnerUid: field.ownerId,
+    organizerUid: uid,
+    organizerName,
+    status: "pending",
+    terms,
+    counter: null,
+    note,
+    lastBy: "organizer",
+    round: (sameVenue ? vr.round || 0 : 0) + 1,
+    updatedAt: now,
+    history: venueHistory(sameVenue ? vr : null, { by: "organizer", action: "proposed", terms, note, at: now }),
+  };
+  await ref.update({ draft: true, venueLinked: false, venueRequest: next });
+
+  const resent = next.round > 1;
+  await sendVenueEmail(db, field.ownerId, {
+    subject: `${resent ? "Updated event request" : "Event request"}: ${ev.title || "a Major"} at ${next.fieldName}`,
+    eyebrow: resent ? "Updated event request" : "New event request",
+    headline: `${organizerName} wants to run an event at ${next.fieldName}.`,
+    intro: `${escapeHtml(organizerName)} is using Atlas Major to run <b>${escapeHtml(ev.title || "an event")}</b> at your field. It won't be listed or sold to players until you approve it. You can approve it, decline it, or suggest different dates, times or a player cap.`,
+    block: venueEmailBlock({
+      title: "The proposed event",
+      rows: [["Event", ev.title || ""], ["Organizer", organizerName], ["When", describeTerms(terms)], ["Ticket", ev.price ? String(ev.price) : ""], ["About", String(ev.description || "").slice(0, 300) + (String(ev.description || "").length > 300 ? "…" : "")]],
+      note, noteBy: organizerName,
+      buttonText: "Review in the owners app", url: OWNER_APP_URL,
+    }),
+  });
+  return { status: "pending", fieldName: next.fieldName };
+});
+
+// The venue (the linked field's owner) answers a pending request.
+export const respondVenueRequest = onCall({ invoker: "public", secrets: [resendApiKey] }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  const db = getFirestore();
+  const action = request.data?.action;
+  if (!["approve", "decline", "counter"].includes(action)) throw new HttpsError("invalid-argument", "Unknown action.");
+  try {
+    const { ref, ev } = await loadHostedMajor(db, request.data?.eventId);
+    const vr = ev.venueRequest;
+    if (!vr || vr.status !== "pending") throw new HttpsError("failed-precondition", "This request isn't waiting on you anymore.");
+    const field = (await db.collection("fields").doc(vr.fieldId).get()).data() || {};
+    if (field.ownerId !== uid || vr.fieldOwnerUid !== uid) throw new HttpsError("permission-denied", "Only the venue's owner can answer this request.");
+    const note = cleanNote(request.data?.note);
+    const now = new Date();
+    const venueName = vr.fieldName || field.name || "The venue";
+
+    if (action === "approve") {
+      if (!sameTerms(ev, vr.terms)) throw new HttpsError("failed-precondition", "The organizer changed this event after sending it. They'll need to send it again.");
+      await ref.update({
+        draft: false, venueLinked: true,
+        "venueRequest.status": "approved", "venueRequest.note": note, "venueRequest.lastBy": "venue", "venueRequest.updatedAt": now,
+        "venueRequest.history": venueHistory(vr, { by: "venue", action: "approved", note, at: now }),
+      });
+      await sendVenueEmail(db, vr.organizerUid, {
+        subject: `Approved: ${ev.title || "your event"} at ${venueName}`,
+        eyebrow: "Venue approved",
+        headline: `${venueName} approved your event.`,
+        intro: `<b>${escapeHtml(ev.title || "Your event")}</b> is now live in the Atlas player app and open for bookings.`,
+        block: venueEmailBlock({ title: "Approved", rows: [["Venue", venueName], ["When", describeTerms(vr.terms)]], note, noteBy: venueName, buttonText: "Open Atlas Major", url: MAJOR_APP_URL }),
+      });
+      return { status: "approved" };
+    }
+
+    if (action === "decline") {
+      await ref.update({
+        "venueRequest.status": "declined", "venueRequest.note": note, "venueRequest.lastBy": "venue", "venueRequest.updatedAt": now,
+        "venueRequest.history": venueHistory(vr, { by: "venue", action: "declined", note, at: now }),
+      });
+      await sendVenueEmail(db, vr.organizerUid, {
+        subject: `Declined: ${ev.title || "your event"} at ${venueName}`,
+        eyebrow: "Venue declined",
+        headline: `${venueName} declined your event.`,
+        intro: `<b>${escapeHtml(ev.title || "Your event")}</b> stays unpublished. You can change it and send it again, or pick a different venue.`,
+        block: venueEmailBlock({ title: "Declined", rows: [["Venue", venueName], ["Proposed", describeTerms(vr.terms)]], note, noteBy: venueName, buttonText: "Open Atlas Major", url: MAJOR_APP_URL }),
+      });
+      return { status: "declined" };
+    }
+
+    const counter = normalizeCounter(request.data?.counter);
+    if (sameTerms(counter, vr.terms)) throw new HttpsError("invalid-argument", "That's the same as what they proposed. Approve it instead, or change something.");
+    await ref.update({
+      "venueRequest.status": "countered", "venueRequest.counter": counter, "venueRequest.note": note, "venueRequest.lastBy": "venue", "venueRequest.updatedAt": now,
+      "venueRequest.history": venueHistory(vr, { by: "venue", action: "countered", terms: counter, note, at: now }),
+    });
+    const changed = changedTermLabels(vr.terms, counter);
+    await sendVenueEmail(db, vr.organizerUid, {
+      subject: `${venueName} suggested changes to ${ev.title || "your event"}`,
+      eyebrow: "Venue suggested changes",
+      headline: `${venueName} wants different ${changed.join(" and ") || "terms"}.`,
+      intro: `Accept their version in Atlas Major and <b>${escapeHtml(ev.title || "your event")}</b> goes live straight away. Or change the event and send it again.`,
+      block: venueEmailBlock({ title: "Their suggestion", rows: [["You proposed", describeTerms(vr.terms)], ["They suggest", describeTerms(counter)]], note, noteBy: venueName, buttonText: "Review in Atlas Major", url: MAJOR_APP_URL }),
+    });
+    return { status: "countered" };
+  } catch (err) {
+    throw venueCallableError(err);
+  }
+});
+
+// The organizer accepts the venue's counter: the event takes the venue's
+// dates/times/capacity and goes live.
+export const acceptVenueCounter = onCall({ invoker: "public", secrets: [resendApiKey] }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  const db = getFirestore();
+  const { ref, ev } = await loadHostedMajor(db, request.data?.eventId);
+  if (ev.isMajor !== true || ev.hostOwnerId !== uid) throw new HttpsError("permission-denied", "Only the event's organizer can do that.");
+  const vr = ev.venueRequest;
+  if (!vr || vr.status !== "countered" || !vr.counter) throw new HttpsError("failed-precondition", "There's no suggestion from the venue to accept.");
+  if (ev.deleted || ev.canceled) throw new HttpsError("failed-precondition", "This event is canceled or deleted.");
+  const c = termsOf(vr.counter);
+  const now = new Date();
+  await ref.update({
+    date: c.date, endDate: c.endDate || null, startTime: c.startTime, endTime: c.endTime, maxCapacity: c.maxCapacity,
+    draft: false, venueLinked: true,
+    "venueRequest.status": "approved", "venueRequest.terms": c, "venueRequest.counter": null, "venueRequest.note": "",
+    "venueRequest.lastBy": "organizer", "venueRequest.updatedAt": now,
+    "venueRequest.history": venueHistory(vr, { by: "organizer", action: "accepted", terms: c, note: "", at: now }),
+  });
+  await sendVenueEmail(db, vr.fieldOwnerUid, {
+    subject: `Confirmed: ${ev.title || "the event"} at ${vr.fieldName}`,
+    eyebrow: "Event confirmed",
+    headline: `${vr.organizerName || "The organizer"} accepted your changes.`,
+    intro: `<b>${escapeHtml(ev.title || "The event")}</b> is now live on Atlas with your dates, times and player cap.`,
+    block: venueEmailBlock({ title: "Confirmed", rows: [["Event", ev.title || ""], ["When", describeTerms(c)]], buttonText: "Open the owners app", url: OWNER_APP_URL }),
+  });
+  return { status: "published" };
+});

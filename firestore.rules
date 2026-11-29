@@ -415,7 +415,13 @@ service cloud.firestore {
           // Needs an owners/{uid} account (field owner or organizer), so a
           // player-only account can't publish public events straight to
           // Firestore. Payments would already fail without one.
-          && exists(/databases/$(database)/documents/owners/$(request.auth.uid)))
+          && exists(/databases/$(database)/documents/owners/$(request.auth.uid))
+          // Venue approval (2026-11-28): a Major is born a draft and goes
+          // live only through the publishMajorEvent Cloud Function, which
+          // sends it to its Atlas venue for approval when one is needed.
+          // venueRequest/venueLinked are server-written only.
+          && request.resource.data.get('draft', false) == true
+          && !request.resource.data.keys().hasAny(['venueRequest', 'venueLinked']))
         ||
         (request.resource.data.get('isMajor', false) != true
           && request.resource.data.get('hostOwnerId', null) == null
@@ -463,7 +469,10 @@ service cloud.firestore {
           && request.resource.data.get('hostOwnerId', null) == null
           && request.resource.data.get('isMajor', false) != true
           && get(/databases/$(database)/documents/fields/$(resource.data.fieldId)).data.ownerId == request.auth.uid
-          && request.resource.data.fieldId == resource.data.fieldId)
+          && request.resource.data.fieldId == resource.data.fieldId
+          // Unpublish (2026-11-28): live → draft only before anyone books.
+          && (!(request.resource.data.get('draft', false) == true && resource.data.get('draft', false) != true)
+              || resource.data.get('bookedCount', 0) == 0))
         ||
         // Atlas Major: the hosting organizer making a full edit. fieldId,
         // hostOwnerId and isMajor are immutable — they decide who owns the
@@ -480,7 +489,20 @@ service cloud.firestore {
           && request.resource.data.get('feeModel', 'absorb') in ['absorb', 'pass_to_player', 'split_processing']
           && (request.resource.data.get('feeModel', null) == resource.data.get('feeModel', null)
               || resource.data.get('bookedCount', 0) == 0)
-          && request.resource.data.get('testEvent', false) == resource.data.get('testEvent', false))
+          && request.resource.data.get('testEvent', false) == resource.data.get('testEvent', false)
+          // Venue approval (2026-11-28): the approval state is server-only,
+          // a Major goes live only through publishMajorEvent (never a client
+          // draft → live flip), and a live, venue-approved Major keeps the
+          // dates, times, capacity and venue its venue approved.
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['venueRequest', 'venueLinked'])
+          && !(request.resource.data.get('draft', false) != true && resource.data.get('draft', false) == true)
+          && !(resource.data.get('draft', false) != true
+              && resource.data.get('venueRequest', null) != null
+              && resource.data.venueRequest.get('status', '') == 'approved'
+              && request.resource.data.diff(resource.data).affectedKeys().hasAny(['date', 'endDate', 'startTime', 'endTime', 'maxCapacity', 'venueFieldId']))
+          // Unpublish (2026-11-28): live → draft only before anyone books.
+          && (!(request.resource.data.get('draft', false) == true && resource.data.get('draft', false) != true)
+              || resource.data.get('bookedCount', 0) == 0))
       );
 
       // Real bookings — public read, same openness as team rosters, so a
