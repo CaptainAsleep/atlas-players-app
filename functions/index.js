@@ -3977,9 +3977,46 @@ function crewAppFor(kind) {
     : { url: OWNER_APP_URL, name: "Atlas Owners" };
 }
 
+// ── Sign-in codes (2026-11-29) ──────────────────────────────────────────
+// Crew (and anyone) can sign in to the Owners app / Atlas Major with a
+// 6-digit code emailed to them: no password, works inside installed iPhone
+// apps (email links open in Safari, which keeps a separate login). Codes
+// live hashed in server-only signInCodes/{sha256(email)}; 5 wrong tries
+// burn a code; one new code per address per minute, 20 per day. A crew
+// invite carries a 7-day code; "Email me a code" codes last 15 minutes.
+// verifySignInCode returns a Firebase custom token (needs the functions
+// service account to hold Service Account Token Creator on itself).
+const SIGN_IN_CODE_TTL_MS = 15 * 60 * 1000;
+const INVITE_CODE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const signInCodeDocId = (email) => createHash("sha256").update(email).digest("hex");
+const signInCodeHash = (email, code) => createHash("sha256").update(`${email}|${code}`).digest("hex");
+
+// Issues a fresh code for this address (replacing any older one).
+// Returns { code } or { throttled: true } / { capped: true }.
+async function issueSignInCode(db, email, ttlMs) {
+  const ref = db.collection("signInCodes").doc(signInCodeDocId(email));
+  const nowMs = Date.now();
+  const dayKey = new Date(nowMs).toISOString().slice(0, 10);
+  const code = String(randomInt(0, 1000000)).padStart(6, "0");
+  return db.runTransaction(async (t) => {
+    const s = await t.get(ref);
+    const d = s.data() || {};
+    if (typeof d.issuedAtMs === "number" && nowMs - d.issuedAtMs < 60 * 1000) return { throttled: true };
+    const dayCount = d.dayKey === dayKey ? (d.dayCount || 0) : 0;
+    if (dayCount >= 20) return { capped: true };
+    t.set(ref, { codeHash: signInCodeHash(email, code), expiresAtMs: nowMs + ttlMs, attempts: 0, issuedAtMs: nowMs, dayKey, dayCount: dayCount + 1 });
+    return { code };
+  });
+}
+
 async function sendStaffInviteEmail({ toEmail, staffName, inviterName, crewName, kind }) {
   const app = crewAppFor(kind);
+  const issued = await issueSignInCode(getFirestore(), toEmail, INVITE_CODE_TTL_MS);
+  const codeHtml = issued.code
+    ? `<p style="margin:16px 0 0; font-size:15px; line-height:1.65; color:#2A2E33;">Your sign-in code:</p><p style="margin:6px 0 0; font-family:'IBM Plex Mono','Courier New',monospace; font-size:32px; font-weight:700; letter-spacing:0.25em; color:#002C48;">${issued.code}</p><p style="margin:6px 0 0; font-size:13px; line-height:1.6; color:#686C72;">Good for 7 days. Open ${escapeHtml(app.name)}, tap <b>Sign in with a code</b>, and enter your email and this code.</p>`
+    : "";
   const html = fillTemplate(staffInviteTemplate, {
+    "[SIGN IN CODE]": codeHtml,
     "[STAFF NAME]": escapeHtml(staffName || "there"),
     "[INVITER NAME]": escapeHtml(inviterName || "The owner"),
     "[FIELD NAME]": escapeHtml(crewName || "their crew"),
@@ -4331,8 +4368,9 @@ async function upcomingEventsForCrew(db, scope, nowMs = Date.now()) {
   });
 }
 
-async function sendStaffNotice({ to, staffName, subject, headline, preview, bodyHtml, buttonText, appUrl, footnote = "" }) {
+async function sendStaffNotice({ to, staffName, subject, headline, preview, bodyHtml, buttonText, appUrl, footnote = "", eyebrow = "Atlas Crew" }) {
   const html = fillTemplate(staffNoticeTemplate, {
+    "[EYEBROW]": escapeHtml(eyebrow),
     "[STAFF NAME]": escapeHtml(staffName || "there"),
     "[HEADLINE]": escapeHtml(headline),
     "[PREVIEW]": escapeHtml(preview || headline),
@@ -4548,6 +4586,77 @@ export const staffOnCrewWritten = onDocumentWritten(
     }
   }
 );
+
+// "Email me a code" on the Owners app / Atlas Major login screen. Never
+// says whether an account exists (a new address gets one on first sign-in).
+export const sendSignInCode = onCall({ invoker: "public", secrets: [resendApiKey] }, async (request) => {
+  const email = normalizeStaffEmail(request.data?.email);
+  if (!isValidEmail(email)) throw new HttpsError("invalid-argument", "That doesn't look like a valid email address.");
+  const app = request.data?.app === "major" ? crewAppFor("organizer") : crewAppFor("field");
+  const issued = await issueSignInCode(getFirestore(), email, SIGN_IN_CODE_TTL_MS);
+  if (issued.throttled) return { ok: true, throttled: true };
+  if (issued.capped) throw new HttpsError("resource-exhausted", "Too many codes today for that address. Try again tomorrow, or use Continue with Google.");
+  try {
+    await sendStaffNotice({
+      to: email,
+      staffName: "",
+      eyebrow: app.name,
+      subject: `${issued.code} is your ${app.name} sign-in code`,
+      headline: `Your sign-in code`,
+      preview: `${issued.code} is your ${app.name} sign-in code. It works for 15 minutes.`,
+      bodyHtml: P(`Enter this code in <b>${escapeHtml(app.name)}</b> to sign in. It works for 15 minutes.`)
+        + `<p style="margin:0 0 16px; font-family:'IBM Plex Mono','Courier New',monospace; font-size:32px; font-weight:700; letter-spacing:0.25em; color:#002C48;">${issued.code}</p>`,
+      buttonText: `Open ${app.name}`,
+      appUrl: app.url,
+      footnote: "Didn't ask for this? You can ignore it. Nobody can sign in without this code.",
+    });
+  } catch (err) {
+    console.error("sendSignInCode: email failed:", err);
+    await getFirestore().collection("signInCodes").doc(signInCodeDocId(email)).update({ issuedAtMs: FieldValue.delete() }).catch(() => {});
+    throw new HttpsError("unavailable", "Couldn't send the email. Try again in a minute.");
+  }
+  return { ok: true };
+});
+
+// { email, code } → { token } (Firebase custom token). Creates the account
+// on first sign-in; the code proves the address, so it's marked verified.
+export const verifySignInCode = onCall({ invoker: "public" }, async (request) => {
+  const email = normalizeStaffEmail(request.data?.email);
+  const code = String(request.data?.code ?? "").replace(/\D/g, "");
+  if (!isValidEmail(email) || code.length !== 6) throw new HttpsError("invalid-argument", "Enter your email and the 6-digit code.");
+  const db = getFirestore();
+  const ref = db.collection("signInCodes").doc(signInCodeDocId(email));
+  const ok = await db.runTransaction(async (t) => {
+    const s = await t.get(ref);
+    if (!s.exists) return false;
+    const d = s.data();
+    if (!d.codeHash || typeof d.expiresAtMs !== "number" || d.expiresAtMs < Date.now() || (d.attempts || 0) >= 5) return false;
+    const given = Buffer.from(signInCodeHash(email, code), "hex");
+    const want = Buffer.from(d.codeHash, "hex");
+    if (given.length === want.length && timingSafeEqual(given, want)) {
+      t.update(ref, { codeHash: FieldValue.delete(), expiresAtMs: FieldValue.delete(), attempts: 0 });
+      return true;
+    }
+    t.update(ref, { attempts: (d.attempts || 0) + 1 });
+    return false;
+  });
+  if (!ok) throw new HttpsError("permission-denied", "That code isn't right or has expired. Check it, or send yourself a new one.");
+  let user;
+  try {
+    user = await getAuth().getUserByEmail(email);
+    if (!user.emailVerified) user = await getAuth().updateUser(user.uid, { emailVerified: true });
+  } catch (err) {
+    if (err?.code !== "auth/user-not-found") throw err;
+    user = await getAuth().createUser({ email, emailVerified: true });
+  }
+  if (user.disabled) throw new HttpsError("permission-denied", "This account is disabled.");
+  try {
+    return { token: await getAuth().createCustomToken(user.uid) };
+  } catch (err) {
+    console.error("verifySignInCode: createCustomToken failed (grant Service Account Token Creator):", err);
+    throw new HttpsError("internal", "Sign-in with a code isn't fully set up yet. Use your password or Continue with Google for now.");
+  }
+});
 
 // Pack List check (decision 30). Staff with the Pack List job on the event's
 // day (or the event's own organizer) read a party's lists and record
