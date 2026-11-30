@@ -44,7 +44,7 @@ import { hasPackingList } from "./lib/packingList";
 import { PackingListPreview, PackingListCard } from "./PackingList";
 import { FONTS } from "./theme";
 import { httpsCallable } from "firebase/functions";
-import { functions as firebaseFunctions } from "./lib/firebase";
+import { functions as firebaseFunctions, reconnectFirestore } from "./lib/firebase";
 import { ThemeProvider, useTheme } from "./hooks/useTheme";
 // Paid skins (2026-11-09) — scope: project doc claude/atlas-skins-scope.md.
 import { AppearanceScreen, SkinPreviewChrome, SkinPurchaseSheet, SkinAddonPanel, EMPTY_SKIN_PICK, skinPickRequest, SkinsLaunchAnnouncement } from "./Skins";
@@ -5137,13 +5137,7 @@ function PlayerProfileScreen({ uid, onBack, currentUser, currentProfile, current
     .filter(Boolean)
     .sort((a, b) => a.date.localeCompare(b.date));
 
-  if (profileLoading) {
-    return (
-      <div className="h-full flex items-center justify-center" style={{ backgroundColor: T.void }}>
-        <p className="text-[13px]" style={{ ...body, color: T.ashDim }}>Loading…</p>
-      </div>
-    );
-  }
+  if (profileLoading) return <ProfileLoading onBack={onBack} />;
   if (!profile) {
     return (
       <div className="h-full flex flex-col items-center justify-center" style={{ backgroundColor: T.void }}>
@@ -8766,12 +8760,51 @@ function ChildPublicProfileScreen({ publicId, profile, onBack }) {
   );
 }
 
+// Loading state for a player profile (2026-11-30). Was a blank page with no
+// back button; if the Firestore connection had stalled after the app sat in
+// the background, players were stuck on it until they force-closed the app.
+// Now it says it's loading, keeps a way back, and after a few seconds offers
+// to rebuild the connection.
+const PROFILE_SLOW_MS = 6000;
+function ProfileLoading({ onBack }) {
+  const { T, display, body } = useTheme();
+  const [attempt, setAttempt] = useState(0);
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    const t = setTimeout(() => setSlow(true), PROFILE_SLOW_MS);
+    return () => clearTimeout(t);
+  }, [attempt]);
+  return (
+    <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+      <div className="px-6 pt-2 pb-4 flex items-center">
+        <button onClick={onBack} className="w-9 h-9 -ml-2 flex items-center justify-center">
+          <ChevronLeft size={20} color={T.ash} />
+        </button>
+      </div>
+      <div className="flex-1 flex flex-col items-center justify-center px-6 text-center">
+        <p className="text-[13px] mb-4" style={{ ...body, color: T.ashDim }}>
+          {slow ? "This is taking longer than it should." : "Loading…"}
+        </p>
+        {slow && (
+          <button
+            onClick={() => { reconnectFirestore(); setAttempt((n) => n + 1); }}
+            className="px-4 py-2 text-[13px] font-semibold"
+            style={{ ...display, background: T.cta, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowSm }}
+          >
+            Try again
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // Player ids opened from rosters and search can be an adult uid or a public
 // child id; this picks the right screen.
 function PlayerOrChildProfileScreen(props) {
-  const { T } = useTheme();
   const { profile: childProfile, loading } = useChildPublicProfile(props.uid);
-  if (loading) return <div className="h-full" style={{ backgroundColor: T.void }} />;
+  if (loading) return <ProfileLoading onBack={props.onBack} />;
   if (childProfile) return <ChildPublicProfileScreen publicId={props.uid} profile={childProfile} onBack={props.onBack} />;
   return <PlayerProfileScreen {...props} />;
 }

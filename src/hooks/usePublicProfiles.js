@@ -14,10 +14,19 @@ export function usePublicProfile(uid) {
       setLoading(false);
       return;
     }
-    const unsub = onSnapshot(doc(db, "publicProfiles", uid), (snap) => {
-      setProfile(snap.exists() ? { uid, ...snap.data() } : null);
-      setLoading(false);
-    });
+    setLoading(true);
+    const unsub = onSnapshot(
+      doc(db, "publicProfiles", uid),
+      (snap) => {
+        setProfile(snap.exists() ? { uid, ...snap.data() } : null);
+        setLoading(false);
+      },
+      (err) => {
+        console.error("usePublicProfile error:", err);
+        setProfile(null);
+        setLoading(false);
+      }
+    );
     return unsub;
   }, [uid]);
 
