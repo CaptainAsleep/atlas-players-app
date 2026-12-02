@@ -2415,6 +2415,15 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   useEffect(() => {
     locationPromiseRef.current = getQuickLocation();
   }, []);
+  // Event analytics (2026-12-02): one page view for the organizer's Funnel.
+  // Deduped server-side (once per player per event per day); signed-out
+  // visitors, owners previewing their own events and test events are
+  // skipped there too. Fire-and-forget — never shown to the player.
+  const viewerUid = user?.uid || null;
+  useEffect(() => {
+    if (!viewerUid || !ev?.id) return;
+    httpsCallable(firebaseFunctions, "logEventView")({ eventId: ev.id }).catch(() => {});
+  }, [ev?.id, viewerUid]);
   // Price Options — a group of player-picked, differently-priced choices
   // (weapon class, BB weight, etc.), set by the field owner on the event.
   // Absent for a normal flat-price or free event.

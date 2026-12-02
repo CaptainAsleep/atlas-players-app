@@ -1367,6 +1367,12 @@ service cloud.firestore {
     }
     // Photo reports (2026-11-26): written only by reportPhoto. Individual
     // reports are never readable; the per-photo case is admin-only.
+    // Event analytics counters (2026-12-02): page views and checkout starts,
+    // plus per-player markers that dedupe them. Cloud Functions only —
+    // owners read counts through getEventFunnel, never the markers.
+    match /eventStats/{eventId}/{document=**} {
+      allow read, write: if false;
+    }
     match /photoReports/{id} {
       allow read, write: if false;
     }

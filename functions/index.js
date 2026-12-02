@@ -83,6 +83,7 @@ import { GIFT_MONTHLY_CAP, monthStartUtc, capResetLabel, parseExpiresAtMs, clean
 import { reserveBookingCode, writeBookingCode, normalizeBookingCode, bookingCodeDocId, bookingCodeIndexId, renderCheckInCodeBlock } from "./bookingCode.js";
 import { profileChanged, todayInDetroit, collectProfileCopyUpdates, applyProfileCopyUpdates } from "./profileSync.js";
 import { STAFF_CAP, STAFF_INVITE_COOLDOWN_MS, STAFF_VERIFY_COOLDOWN_MS, normalizeStaffEmail, isValidEmail, cleanStaffName, cleanPermissions, jobsLabel, crewCollectionPath, eventOwnCrewScope, staffWindowFor, staffAccess, computeStaffSummary, sameSummary, assignmentChange } from "./staff.js";
+import { statsDayKey, planView, planCheckoutStart, shouldSkipView, canReadEventStats, summarizeFunnel, normalizeFunnelRequest, isValidEventId } from "./eventStats.js";
 import { GRADUATION_TTL_MS, GRADUATION_RESEND_COOLDOWN_MS, GRADUATION_MAX_WRITES, newGraduationToken, hashGraduationToken, isWellFormedToken, isValidDependentId, maskEmail, formatGraduationExpiry, mirrorHasChildren, planChildClaim } from "./childGraduation.js";
 
 // Plain [token] -> value substitution, same style already proven in
@@ -1181,6 +1182,12 @@ export const createBookingCheckout = onCall(
         stripe.checkout.sessions.expire(previousSessionId).catch(() => {});
       }
     }
+
+    // Analytics funnel (2026-12-02): "checkout started" for this player.
+    // Best-effort and after the session exists — a failure here is logged
+    // and never blocks the player from paying.
+    await recordCheckoutStart(db, eventId, uid, timeZoneForState(eventData.venueState || stateFromCity(fieldData?.city)))
+      .catch((err) => console.warn("createBookingCheckout: couldn't record checkout start:", err?.message || err));
 
     return { url: session.url };
   }
@@ -8062,3 +8069,124 @@ export const acceptVenueCounter = onCall({ invoker: "public", secrets: [resendAp
   });
   return { status: "published" };
 });
+
+// ===========================================================================
+// Event analytics tracking (2026-12-02) — page views + checkout funnel
+// ===========================================================================
+// Scope: project doc claude/atlas-major-analytics-scope.md (decision 24).
+// Pure logic and the data shape live in eventStats.js. Everything under
+// eventStats/ is server-only (firestore.rules denies all client access);
+// owners read it through getEventFunnel, which returns counts only — never
+// who viewed an event or who walked away from a checkout.
+
+async function eventStatsFieldOwner(db, eventData, cache = {}) {
+  if (!eventData?.fieldId || eventData.hostOwnerId) return null;
+  if (!(eventData.fieldId in cache)) {
+    cache[eventData.fieldId] = (await db.collection("fields").doc(eventData.fieldId).get()).data()?.ownerId || null;
+  }
+  return cache[eventData.fieldId];
+}
+
+async function recordCheckoutStart(db, eventId, uid, timeZone) {
+  const dayKey = statsDayKey(timeZone);
+  const rootRef = db.collection("eventStats").doc(eventId);
+  const markerRef = rootRef.collection("checkouts").doc(uid);
+  await db.runTransaction(async (t) => {
+    const marker = await t.get(markerRef);
+    const plan = planCheckoutStart(marker.exists ? marker.data() : null, dayKey);
+    const now = new Date();
+    t.set(markerRef, {
+      ...(plan.newStarter ? { firstStartedAt: now } : {}),
+      lastStartedAt: now, lastStartDate: dayKey, starts: FieldValue.increment(1),
+    }, { merge: true });
+    if (plan.newStarter) {
+      t.set(rootRef, { checkoutsStarted: FieldValue.increment(1), updatedAt: now }, { merge: true });
+    }
+    if (plan.countToday) {
+      t.set(rootRef.collection("days").doc(dayKey), { date: dayKey, checkoutsStarted: FieldValue.increment(1) }, { merge: true });
+    }
+  });
+}
+
+// Player app: called once when an event page opens. Signed-in players only
+// (a signed-out visitor is simply not counted); never throws for an
+// ordinary miss, so the page never shows an error over analytics.
+export const logEventView = onCall(async (request) => {
+  if (!request.auth) return { counted: false };
+  const eventId = request.data?.eventId;
+  if (!isValidEventId(eventId)) return { counted: false };
+  const uid = request.auth.uid;
+  const db = getFirestore();
+  const eventSnap = await db.collection("events").doc(eventId).get();
+  if (!eventSnap.exists) return { counted: false };
+  const eventData = eventSnap.data();
+  let fieldData = null;
+  if (eventData.fieldId) fieldData = (await db.collection("fields").doc(eventData.fieldId).get()).data() || null;
+  if (shouldSkipView({ eventData, viewerUid: uid, fieldOwnerId: fieldData?.ownerId || null })) return { counted: false };
+  const dayKey = statsDayKey(timeZoneForState(eventData.venueState || stateFromCity(fieldData?.city)));
+  const rootRef = db.collection("eventStats").doc(eventId);
+  const viewerRef = rootRef.collection("viewers").doc(uid);
+  const counted = await db.runTransaction(async (t) => {
+    const [viewer, root] = await Promise.all([t.get(viewerRef), t.get(rootRef)]);
+    const plan = planView(viewer.exists ? viewer.data() : null, dayKey);
+    if (!plan.count) return false;
+    const now = new Date();
+    t.set(viewerRef, {
+      ...(plan.newViewer ? { firstViewedAt: now } : {}),
+      lastViewDate: dayKey, viewDays: FieldValue.increment(1),
+    }, { merge: true });
+    t.set(rootRef, {
+      views: FieldValue.increment(1),
+      ...(plan.newViewer ? { uniqueViewers: FieldValue.increment(1) } : {}),
+      ...(root.exists && root.data()?.trackingSince ? {} : { trackingSince: dayKey }),
+      updatedAt: now,
+    }, { merge: true });
+    t.set(rootRef.collection("days").doc(dayKey), {
+      date: dayKey, views: FieldValue.increment(1),
+      ...(plan.newViewer ? { newViewers: FieldValue.increment(1) } : {}),
+    }, { merge: true });
+    return true;
+  });
+  return { counted };
+});
+
+// Owners/Major apps' Analytics > Funnel. Counts per event, for events the
+// caller hosts (Major) or whose field they own. Events they can't read are
+// left out of the answer rather than failing the whole call.
+export const getEventFunnel = onCall({ memory: "512MiB", timeoutSeconds: 120 }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  let eventIds;
+  try {
+    eventIds = normalizeFunnelRequest(request.data);
+  } catch (err) {
+    throw new HttpsError("invalid-argument", err.message);
+  }
+  const uid = request.auth.uid;
+  const db = getFirestore();
+  const ownerCache = {};
+  const out = {};
+  await Promise.all(eventIds.map(async (eventId) => {
+    const eventSnap = await db.collection("events").doc(eventId).get();
+    if (!eventSnap.exists) return;
+    const eventData = eventSnap.data();
+    const fieldOwnerId = await eventStatsFieldOwner(db, eventData, ownerCache);
+    if (!canReadEventStats({ eventData, callerUid: uid, fieldOwnerId })) return;
+    const rootRef = db.collection("eventStats").doc(eventId);
+    const [root, days, viewers, starters, bookings] = await Promise.all([
+      rootRef.get(),
+      rootRef.collection("days").get(),
+      rootRef.collection("viewers").select().get(),
+      rootRef.collection("checkouts").select().get(),
+      db.collection("events").doc(eventId).collection("bookings").select("uid", "paid", "isTest").get(),
+    ]);
+    out[eventId] = summarizeFunnel({
+      root: root.exists ? root.data() : null,
+      days: days.docs.map((d) => d.data()),
+      viewerUids: viewers.docs.map((d) => d.id),
+      starterUids: starters.docs.map((d) => d.id),
+      bookings: bookings.docs.map((d) => ({ uid: d.data().uid || d.id, paid: !!d.data().paid, isTest: !!d.data().isTest })),
+    });
+  }));
+  return { events: out };
+});
+
