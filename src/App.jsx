@@ -22,6 +22,10 @@ import { useFriends, useIncomingRequests, useOutgoingRequestUids, useFriendActio
 import { useFeed } from "./hooks/useFeed";
 import { ReactionIcon, REACTION_KINDS, REACTION_LABELS } from "./ReactionIcons";
 import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY, EULA } from "./legalText";
+// Accepted the current terms or a later version. Versions are ISO dates, so
+// string order is date order. A plain !== would re-prompt players who accepted
+// the briefly-live 2026-12-02 version after it was rolled back to 2026-08-26.
+const hasAcceptedTerms = (profile) => typeof profile?.acceptedTermsVersion === "string" && profile.acceptedTermsVersion >= CURRENT_TERMS_VERSION;
 import { useAchievementCatalog, redeemPatchCode } from "./hooks/useAchievementCatalog";
 import { evaluateAchievements, achievementProgress, fieldPatchToEnginePatch, childEligiblePatch } from "./achievementEngine";
 import { useFieldPatches } from "./hooks/useFieldPatches";
@@ -1447,17 +1451,37 @@ function HomeScreen({
     }
   };
 
+  // Approximate home area for organizers' Audience analytics (2026-12-02):
+  // the server rounds it to ~7 miles and keeps only that plus the state.
+  // Once per app session; signed-out visitors are never saved.
+  const saveHomeArea = (loc, stateName) => {
+    if (!user?.uid || !loc) return;
+    try {
+      if (sessionStorage.getItem("atlasHomeAreaSaved") === user.uid) return;
+      sessionStorage.setItem("atlasHomeAreaSaved", user.uid);
+    } catch {
+      // Private mode etc. — still save; the server skips unchanged areas.
+    }
+    httpsCallable(firebaseFunctions, "saveHomeArea")({ lat: loc.lat, lng: loc.lng, state: stateName || null }).catch(() => {});
+  };
+
   useEffect(() => {
     if (viewMode === "map" || stateDetectAttempted) return;
     setStateDetectAttempted(true);
     if (userLocation) {
-      reverseGeocodeState(userLocation).then((name) => setSelectedState(name && Object.values(US_STATES).includes(name) ? name : "Michigan"));
+      reverseGeocodeState(userLocation).then((name) => {
+        setSelectedState(name && Object.values(US_STATES).includes(name) ? name : "Michigan");
+        saveHomeArea(userLocation, name);
+      });
     } else if (navigator.geolocation) {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
           const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
           setUserLocation(loc); // shared with Nearby — no reason to ask twice
-          reverseGeocodeState(loc).then((name) => setSelectedState(name && Object.values(US_STATES).includes(name) ? name : "Michigan"));
+          reverseGeocodeState(loc).then((name) => {
+            setSelectedState(name && Object.values(US_STATES).includes(name) ? name : "Michigan");
+            saveHomeArea(loc, name);
+          });
         },
         () => setSelectedState("Michigan"),
         { timeout: 8000 }
@@ -11453,7 +11477,7 @@ function AppShell() {
     content = <LoginScreen signIn={signIn} signUp={signUp} signInWithGoogle={signInWithGoogle} sendPasswordReset={sendPasswordReset} referralCode={referralCode} />;
   } else if (!profile) {
     content = <LoadingScreen />;
-  } else if (profile.acceptedTermsVersion !== CURRENT_TERMS_VERSION) {
+  } else if (!hasAcceptedTerms(profile)) {
     content = <LegalAgreementScreen onAccept={() => acceptTerms(CURRENT_TERMS_VERSION)} />;
   } else if (profile.completedOnboarding === false && !welcomeDismissed) {
     content = <WelcomeSplashScreen onContinue={() => setWelcomeDismissed(true)} />;
@@ -11885,7 +11909,7 @@ function AppShell() {
       )}
       {needRefresh && <UpdateAvailableToast onRefresh={refreshNow} />}
       {user && profile && !installGate && skinsIntroReady && !skinsIntroHidden && !skinsIntroSeen && screen === "home"
-        && profile.acceptedTermsVersion === CURRENT_TERMS_VERSION && profile.completedOnboarding !== false
+        && hasAcceptedTerms(profile) && profile.completedOnboarding !== false
         && unseenForOverlay.length === 0 && !noticeToShow && !(graduateToken && !graduatePromptHidden)
         && !previewTheme && !skinSheetReq && !collectedCard && (
         <SkinsLaunchAnnouncement onOpen={() => closeSkinsIntro(true)} onDismiss={() => closeSkinsIntro(false)} />

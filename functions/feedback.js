@@ -76,8 +76,16 @@ export function childDayLabel(childCallsigns) {
 // childCallsigns: set only for a child-only booking (the parent didn't
 // play) — then the email is about the child's day, so parent and child can
 // talk it over. Otherwise the original "How was [field]?" copy.
-export function renderPlayerEmail({ callsign, fieldName, eventTitle, eventDate, token, childCallsigns = null }) {
+// Major events (decision 26, 2026-12-02): players rate the event and its
+// organizer instead of "the field" — isMajor swaps the subject to the event
+// title and says the comments go to the organizer (hostName).
+export function renderPlayerEmail({ callsign, fieldName, eventTitle, eventDate, token, childCallsigns = null, isMajor = false, hostName = "" }) {
   const link = `${FEEDBACK_PAGE_URL}?t=${encodeURIComponent(token)}`;
+  const subjectName = isMajor ? (eventTitle || fieldName) : fieldName;
+  const firstRating = isMajor ? "one for the event" : "one for the field";
+  const shareLine = isMajor
+    ? `Your comments about the event are shared with ${escapeHtml(hostName || "the organizer")} without your name.`
+    : `Your comments about the field are shared with ${escapeHtml(fieldName)} without your name.`;
   const early = eventDate && eventDate <= EARLY_PLAYER_LINE_UNTIL
     ? ", and for being one of the first players to book through Atlas."
     : ".";
@@ -86,26 +94,28 @@ export function renderPlayerEmail({ callsign, fieldName, eventTitle, eventDate, 
     const day = childDayLabel(childCallsigns);
     const kids = joinCallsigns(childCallsigns);
     const html = fill(playerTemplate, {
-      "[TITLE]": `How was ${escapeHtml(day)} at ${escapeHtml(fieldName)}?`,
-      "[HEADING]": `How was ${escapeHtml(day)} at ${escapeHtml(fieldName)}?`,
+      "[TITLE]": `How was ${escapeHtml(day)} at ${escapeHtml(isMajor ? subjectName : fieldName)}?`,
+      "[HEADING]": `How was ${escapeHtml(day)} at ${escapeHtml(isMajor ? subjectName : fieldName)}?`,
       "[INTRO_LINE]": `Hey ${escapeHtml(callsign)}, thanks for bringing ${escapeHtml(kids)} to ${escapeHtml(eventTitle)} on ${dateStr}.`,
-      "[ASK_LINE]": "Ask them how it went &mdash; then give us two quick ratings, one for the field and one for Atlas, plus anything they want us to hear. We read every one.",
-      "[FIELD NAME]": escapeHtml(fieldName),
+      "[ASK_LINE]": `Ask them how it went &mdash; then give us two quick ratings, ${firstRating} and one for Atlas, plus anything they want us to hear. We read every one.`,
+      "[FIELD NAME]": escapeHtml(subjectName),
+      "[SHARE_LINE]": shareLine,
       "[FEEDBACK_LINK]": link,
       "[BUTTON_LABEL]": `Rate ${escapeHtml(day)} &rarr;`,
     });
-    return { subject: `How was ${day} at ${fieldName}?`, html };
+    return { subject: `How was ${day} at ${isMajor ? subjectName : fieldName}?`, html };
   }
   const html = fill(playerTemplate, {
-    "[TITLE]": `How was ${escapeHtml(fieldName)}?`,
-    "[HEADING]": `How was ${escapeHtml(fieldName)}?`,
+    "[TITLE]": `How was ${escapeHtml(subjectName)}?`,
+    "[HEADING]": `How was ${escapeHtml(subjectName)}?`,
     "[INTRO_LINE]": `Hey ${escapeHtml(callsign)}, thanks for attending ${escapeHtml(eventTitle)} on ${dateStr}${early}`,
-    "[ASK_LINE]": "Two quick ratings &mdash; one for the field, one for Atlas &mdash; plus anything you want to tell us.",
-    "[FIELD NAME]": escapeHtml(fieldName),
+    "[ASK_LINE]": `Two quick ratings &mdash; ${firstRating}, one for Atlas &mdash; plus anything you want to tell us.`,
+    "[FIELD NAME]": escapeHtml(subjectName),
+    "[SHARE_LINE]": shareLine,
     "[FEEDBACK_LINK]": link,
     "[BUTTON_LABEL]": "Rate your day &rarr;",
   });
-  return { subject: `How was ${fieldName}?`, html };
+  return { subject: `How was ${subjectName}?`, html };
 }
 
 export function renderOwnerEmail({ fieldName, eventTitle, token, firstLine }) {
@@ -150,7 +160,9 @@ async function resolveHost(db, eventData) {
   if (eventData.fieldId) field = (await db.collection("fields").doc(eventData.fieldId).get()).data() || {};
   const ownerId = eventData.hostOwnerId || field.ownerId || null;
   const fieldName = field.name || eventData.venueName || eventData.fieldName || "the field";
-  return { ownerId, fieldName };
+  // Majors: players rate the event/organizer, not the venue (decision 26).
+  const isMajor = eventData.isMajor === true && !!eventData.hostOwnerId;
+  return { ownerId, fieldName, isMajor, hostName: isMajor ? String(eventData.hostName || "").slice(0, 120) : "" };
 }
 
 // Plans (and, unless dryRun, sends) every feedback email for one event.
@@ -163,7 +175,7 @@ export async function processEvent(db, { id: eventId, data: ev }, { dryRun = tru
   if (ev.canceled) { report.skipped = "event was canceled"; return report; }
   if (ev.externalTicketing) { report.skipped = "event is ticketed outside Atlas"; return report; }
 
-  const { ownerId, fieldName } = await resolveHost(db, ev);
+  const { ownerId, fieldName, isMajor, hostName } = await resolveHost(db, ev);
   report.fieldName = fieldName;
   const eventTitle = ev.title || "your event";
 
@@ -231,7 +243,7 @@ export async function processEvent(db, { id: eventId, data: ev }, { dryRun = tru
     if (r.alreadySent) { row.status = "skipped: already sent"; report.recipients.push(row); continue; }
     const token = r.token || newToken();
     const rendered = r.role === "player"
-      ? renderPlayerEmail({ callsign: r.callsign, fieldName, eventTitle, eventDate: ev.date, token, childCallsigns: r.childCallsigns })
+      ? renderPlayerEmail({ callsign: r.callsign, fieldName, eventTitle, eventDate: ev.date, token, childCallsigns: r.childCallsigns, isMajor, hostName })
       : renderOwnerEmail({ fieldName, eventTitle, token, firstLine: ownerFirstLine });
     row.subject = rendered.subject;
     if (dryRun) { row.status = "would send"; row.html = rendered.html; report.recipients.push(row); continue; }
@@ -286,11 +298,14 @@ export async function getContextForToken(db, token) {
   const t = await loadToken(db, token);
   if (!t) return null;
   const ev = (await db.collection("events").doc(t.eventId).get()).data() || {};
-  const { fieldName } = await resolveHost(db, ev);
+  const { fieldName, isMajor, hostName } = await resolveHost(db, ev);
   const existing = (await db.collection("eventFeedback").doc(feedbackDocId(t.eventId, t.role, t.uid)).get()).data() || null;
   return {
     role: t.role,
     fieldName,
+    // Majors (decision 26): the page asks about the event and its organizer.
+    isMajor,
+    hostName,
     // Child-only booking: the page asks about the child's day.
     childCallsigns: Array.isArray(t.childCallsigns) && t.childCallsigns.length ? t.childCallsigns : null,
     eventTitle: ev.title || "",

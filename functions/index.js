@@ -83,6 +83,7 @@ import { GIFT_MONTHLY_CAP, monthStartUtc, capResetLabel, parseExpiresAtMs, clean
 import { reserveBookingCode, writeBookingCode, normalizeBookingCode, bookingCodeDocId, bookingCodeIndexId, renderCheckInCodeBlock } from "./bookingCode.js";
 import { profileChanged, todayInDetroit, collectProfileCopyUpdates, applyProfileCopyUpdates } from "./profileSync.js";
 import { STAFF_CAP, STAFF_INVITE_COOLDOWN_MS, STAFF_VERIFY_COOLDOWN_MS, normalizeStaffEmail, isValidEmail, cleanStaffName, cleanPermissions, jobsLabel, crewCollectionPath, eventOwnCrewScope, staffWindowFor, staffAccess, computeStaffSummary, sameSummary, assignmentChange } from "./staff.js";
+import { normalizeArea, sameArea, summarizeAreas } from "./playerAreas.js";
 import { statsDayKey, planView, planCheckoutStart, shouldSkipView, canReadEventStats, summarizeFunnel, normalizeFunnelRequest, isValidEventId } from "./eventStats.js";
 import { GRADUATION_TTL_MS, GRADUATION_RESEND_COOLDOWN_MS, GRADUATION_MAX_WRITES, newGraduationToken, hashGraduationToken, isWellFormedToken, isValidDependentId, maskEmail, formatGraduationExpiry, mirrorHasChildren, planChildClaim } from "./childGraduation.js";
 
@@ -8188,5 +8189,78 @@ export const getEventFunnel = onCall({ memory: "512MiB", timeoutSeconds: 120 }, 
     });
   }));
   return { events: out };
+});
+
+// ===========================================================================
+// Player home area (2026-12-02) — approximate location for owner analytics
+// ===========================================================================
+// Saved when the player app's load-time location prompt is answered. Only a
+// rounded point (~7 miles) and the state, in server-only playerAreas/{uid}
+// (firestore.rules denies clients). Owners get totals via getAudienceAreas.
+export const saveHomeArea = onCall(async (request) => {
+  if (!request.auth) return { saved: false };
+  let area;
+  try {
+    area = normalizeArea(request.data);
+  } catch (err) {
+    throw new HttpsError("invalid-argument", err.message);
+  }
+  const ref = getFirestore().collection("playerAreas").doc(request.auth.uid);
+  const prev = (await ref.get()).data();
+  if (sameArea(prev, area)) return { saved: false };
+  await ref.set({ ...area, updatedAt: new Date() });
+  return { saved: true };
+});
+
+// The account's own data goes with it.
+export const onUserDeletedPlayerArea = onDocumentDeleted("users/{uid}", async (event) => {
+  await getFirestore().collection("playerAreas").doc(event.params.uid).delete().catch(() => {});
+});
+
+// Owners/Major apps' Analytics > Audience: where players come from, as
+// totals only (by state, by distance band), for events the caller hosts or
+// whose field they own. Events they can't read are skipped.
+export const getAudienceAreas = onCall({ memory: "512MiB", timeoutSeconds: 120 }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  let eventIds;
+  try {
+    eventIds = normalizeFunnelRequest(request.data);
+  } catch (err) {
+    throw new HttpsError("invalid-argument", err.message);
+  }
+  const uid = request.auth.uid;
+  const db = getFirestore();
+  const ownerCache = {};
+  const fieldPoints = {};
+  const attendance = [];
+  await Promise.all(eventIds.map(async (eventId) => {
+    const eventSnap = await db.collection("events").doc(eventId).get();
+    if (!eventSnap.exists) return;
+    const ev = eventSnap.data();
+    const fieldOwnerId = await eventStatsFieldOwner(db, ev, ownerCache);
+    if (!canReadEventStats({ eventData: ev, callerUid: uid, fieldOwnerId })) return;
+    let point = typeof ev.lat === "number" && typeof ev.lng === "number" ? { lat: ev.lat, lng: ev.lng } : null;
+    if (!point && ev.fieldId) {
+      if (!(ev.fieldId in fieldPoints)) {
+        const f = (await db.collection("fields").doc(ev.fieldId).get()).data() || {};
+        fieldPoints[ev.fieldId] = typeof f.lat === "number" && typeof f.lng === "number" ? { lat: f.lat, lng: f.lng } : null;
+      }
+      point = fieldPoints[ev.fieldId];
+    }
+    const bookings = await db.collection("events").doc(eventId).collection("bookings").select("uid", "isTest").get();
+    bookings.docs.forEach((d) => {
+      if (d.data().isTest) return;
+      attendance.push({ uid: d.data().uid || d.id, eventPoint: point });
+    });
+  }));
+  const uids = [...new Set(attendance.map((a) => a.uid))];
+  const areas = {};
+  for (let i = 0; i < uids.length; i += 300) {
+    const refs = uids.slice(i, i + 300).map((u) => db.collection("playerAreas").doc(u));
+    if (refs.length === 0) continue;
+    const snaps = await db.getAll(...refs);
+    snaps.forEach((s) => { if (s.exists) areas[s.id] = s.data(); });
+  }
+  return summarizeAreas(attendance, areas);
 });
 

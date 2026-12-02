@@ -1373,6 +1373,11 @@ service cloud.firestore {
     match /eventStats/{eventId}/{document=**} {
       allow read, write: if false;
     }
+    // Players' approximate home area (2026-12-02): rounded point + state.
+    // Cloud Functions only — owners read totals through getAudienceAreas.
+    match /playerAreas/{uid} {
+      allow read, write: if false;
+    }
     match /photoReports/{id} {
       allow read, write: if false;
     }

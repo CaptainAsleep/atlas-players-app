@@ -3,8 +3,12 @@
 // CURRENT_TERMS_VERSION whenever the text changes meaningfully — that
 // forces every existing user to re-accept before they can keep using the
 // app, the same way a first-time signup does.
-// 2026-12-02: privacy policy gained event-page analytics (sections 2 and 4).
-export const CURRENT_TERMS_VERSION = "2026-12-02";
+// Not bumped for the 2026-12-02 privacy-policy additions (event-page activity,
+// approximate home area), per Michael: a "Terms updated for 2027" re-accept
+// is planned for the start of the year instead. 2026-12-02 was live briefly,
+// so App.jsx treats any accepted version >= this one as accepted, and the next
+// bump must be later than 2026-12-02 (any 2027 date is).
+export const CURRENT_TERMS_VERSION = "2026-08-26";
 
 export const TERMS_OF_USE = `Last updated: [DATE]
 
@@ -56,7 +60,7 @@ export const PRIVACY_POLICY = `Last updated: [DATE]
 This policy describes how Atlas collects, uses, and shares information when you use the app.
 
 2. Information We Collect
-Account info (email, password, callsign, optionally first/last name and phone), profile content (avatar, patches), field-owner info (business/field details), and content you create (waiver signatures, team memberships, friend connections). Location, only with your permission, to show nearby fields — not stored as a persistent history. Event page activity: when you're signed in and open an event's page or start checking out for it, Atlas notes that it happened (at most once per event per day), so organizers can see how their events are doing.
+Account info (email, password, callsign, optionally first/last name and phone), profile content (avatar, patches), field-owner info (business/field details), and content you create (waiver signatures, team memberships, friend connections). Location, only with your permission, to show nearby fields. If you allow it, Atlas saves your approximate area (rounded to about 7 miles, plus your state) — not your exact position and not a history of where you've been. Event page activity: when you're signed in and open an event's page or start checking out for it, Atlas notes that it happened (at most once per event per day), so organizers can see how their events are doing.
 
 What we deliberately do NOT make public: your email, phone number, and real first/last name are never shown to other players. Only your callsign, avatar, featured patch, and team are part of your public profile.
 
@@ -64,7 +68,7 @@ What we deliberately do NOT make public: your email, phone number, and real firs
 To operate the app's core features, show your public profile to other players if you choose to connect with them, and let field owners see who has signed the waiver for their own events.
 
 4. How Information Is Shared
-Field owners can see the real name you sign your waiver with, for events at fields they own. Other players can see your public profile if you're findable via search or connect as friends. Organizers and field owners see page views and checkout counts for their own events as totals only — never which players viewed an event or left a checkout unfinished. Atlas runs on Google Firebase, which processes and stores data as our infrastructure provider. We do not sell your personal information.
+Field owners can see the real name you sign your waiver with, for events at fields they own. Other players can see your public profile if you're findable via search or connect as friends. Organizers and field owners see page views, checkout counts and where their players come from (by state and rough distance) for their own events as totals only — never which players viewed an event, left a checkout unfinished or live where. Atlas runs on Google Firebase, which processes and stores data as our infrastructure provider. We do not sell your personal information.
 
 5. Data Retention & Deletion
 You can delete your account anytime. Waiver signatures are not deleted even after account deletion — they're treated as permanent records of agreeing to a specific event's liability waiver.
