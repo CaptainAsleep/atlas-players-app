@@ -27,6 +27,7 @@
 
 import { initializeApp, cert } from "firebase-admin/app";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import { getAuth } from "firebase-admin/auth";
 import { readFileSync } from "fs";
 import { Resend } from "resend";
 
@@ -51,6 +52,29 @@ const template = readFileSync(
   new URL("../functions/templates/signup-welcome.html", import.meta.url),
   "utf-8"
 );
+const verifySectionTemplate = readFileSync(
+  new URL("../functions/templates/verify-email-section.html", import.meta.url),
+  "utf-8"
+);
+
+// Mirrors sendPlayerWelcomeEmail: unverified accounts get the verify card,
+// verified ones (e.g. Google sign-ins) get an empty section. Always returns
+// a string so [VERIFY_EMAIL_SECTION] never leaks into the email as raw text.
+async function buildVerifySection(p) {
+  try {
+    const authUser = p.id
+      ? await getAuth().getUser(p.id)
+      : await getAuth().getUserByEmail(p.email);
+    if (authUser.emailVerified) return "";
+    const link = await getAuth().generateEmailVerificationLink(p.email, {
+      url: "https://airsoftatlas.app/verify-email.html",
+    });
+    return fillTemplate(verifySectionTemplate, { "[VERIFY_LINK]": link });
+  } catch (err) {
+    console.warn(`  (no verify card for ${p.email}: ${err?.code || err?.message || err})`);
+    return "";
+  }
+}
 
 // Same plain [token] -> value substitution used everywhere else in this
 // email pipeline (atlas-email-sender/send.mjs, functions/index.js).
@@ -132,7 +156,10 @@ if (toSend.length === 0) {
 let sent = 0;
 let failed = 0;
 for (const p of toSend) {
-  const html = fillTemplate(template, { "[PLAYER CALLSIGN]": p.callsign });
+  const html = fillTemplate(template, {
+    "[PLAYER CALLSIGN]": p.callsign,
+    "[VERIFY_EMAIL_SECTION]": await buildVerifySection(p),
+  });
   try {
     const { error } = await resend.emails.send({
       from: FROM,

@@ -3193,9 +3193,19 @@ export const sendPlayerWelcomeEmail = onDocumentUpdated(
     try {
       const authUser = await getAuth().getUser(event.params.userId);
       if (!authUser.emailVerified) {
-        const verifyLink = await getAuth().generateEmailVerificationLink(after.email, {
-          url: "https://airsoftatlas.app/verify-email.html",
-        });
+        // generateEmailVerificationLink is rate-limited by Firebase
+        // (TOO_MANY_ATTEMPTS_TRY_LATER when several signups land close
+        // together). Retry once after a short pause before giving up, so
+        // a burst of signups doesn't silently drop the verify card.
+        const linkOpts = { url: "https://airsoftatlas.app/verify-email.html" };
+        let verifyLink;
+        try {
+          verifyLink = await getAuth().generateEmailVerificationLink(after.email, linkOpts);
+        } catch (firstErr) {
+          console.warn(`sendPlayerWelcomeEmail: verify link attempt 1 failed for ${event.params.userId}, retrying:`, firstErr?.code || firstErr);
+          await new Promise((r) => setTimeout(r, 3000));
+          verifyLink = await getAuth().generateEmailVerificationLink(after.email, linkOpts);
+        }
         verifySectionHtml = fillTemplate(verifyEmailSectionTemplate, { "[VERIFY_LINK]": verifyLink });
       }
     } catch (err) {
