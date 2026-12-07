@@ -1,11 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   collection,
   collectionGroup,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -18,27 +20,88 @@ import {
 import { deleteObject, getDownloadURL, ref, uploadBytes } from "firebase/storage";
 import { db, storage } from "../lib/firebase";
 
-// Every team a player might browse — public data, no auth gating needed to read.
-export function useAllTeams() {
-  const [teams, setTeams] = useState([]);
-  const [loading, setLoading] = useState(true);
+// Team directory (code review item 4, 2026-12-06). The app used to keep
+// every team in memory. Now the Teams tab gets your own teams by id (live),
+// the first TEAM_DIRECTORY_PAGE teams alphabetically, and a name search.
+export const TEAM_DIRECTORY_PAGE = 20;
+export const TEAM_SEARCH_MIN = 2;
 
+// Live team docs for these ids (Firestore "in" takes 30 per query).
+export function useTeamsByIds(ids) {
+  const key = useMemo(() => [...new Set((ids || []).filter(Boolean))].sort().join(","), [ids]);
+  const [state, setState] = useState({ key: "", teams: [] });
   useEffect(() => {
-    const unsub = onSnapshot(
-      query(collection(db, "teams"), orderBy("name")),
-      (snap) => {
-        setTeams(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-        setLoading(false);
-      },
-      (err) => {
-        console.error("useAllTeams error:", err);
-        setLoading(false);
-      }
-    );
-    return unsub;
-  }, []);
+    if (!key) {
+      setState({ key: "", teams: [] });
+      return undefined;
+    }
+    const list = key.split(",");
+    const parts = {};
+    const unsubs = [];
+    for (let i = 0; i < list.length; i += 30) {
+      const n = i;
+      unsubs.push(onSnapshot(
+        query(collection(db, "teams"), where(documentId(), "in", list.slice(i, i + 30))),
+        (snap) => {
+          parts[n] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          setState({ key, teams: Object.values(parts).flat() });
+        },
+        (err) => console.error("useTeamsByIds error:", err)
+      ));
+    }
+    return () => unsubs.forEach((u) => u());
+  }, [key]);
+  return state.key === key ? state.teams : [];
+}
 
-  return { teams, teamsLoading: loading };
+// Same casing variants as player search: as typed, lowercase, Capitalized,
+// UPPERCASE.
+function nameVariants(q) {
+  const s = String(q ?? "").trim();
+  if (!s) return [];
+  const cap = s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+  return [...new Set([s, s.toLowerCase(), cap, s.toUpperCase()])];
+}
+
+// No search: the first TEAM_DIRECTORY_PAGE teams by name. With a search of
+// TEAM_SEARCH_MIN+ characters: teams whose name starts with it (debounced).
+export function useTeamDirectory(search) {
+  const q = String(search || "").trim();
+  const [state, setState] = useState({ q: null, teams: [] });
+  useEffect(() => {
+    let cancelled = false;
+    if (q.length > 0 && q.length < TEAM_SEARCH_MIN) {
+      setState({ q, teams: [] });
+      return undefined;
+    }
+    const run = async () => {
+      try {
+        let teams;
+        if (!q) {
+          const snap = await getDocs(query(collection(db, "teams"), orderBy("name"), limit(TEAM_DIRECTORY_PAGE)));
+          teams = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        } else {
+          const snaps = await Promise.all(nameVariants(q.slice(0, 40)).map((v) =>
+            getDocs(query(collection(db, "teams"), where("name", ">=", v), where("name", "<", v + ""), orderBy("name"), limit(TEAM_DIRECTORY_PAGE)))
+          ));
+          const byId = new Map();
+          snaps.forEach((s) => s.docs.forEach((d) => byId.set(d.id, { id: d.id, ...d.data() })));
+          teams = [...byId.values()].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+        }
+        if (!cancelled) setState({ q, teams });
+      } catch (err) {
+        console.error("useTeamDirectory error:", err);
+        if (!cancelled) setState({ q, teams: [] });
+      }
+    };
+    const t = setTimeout(run, q ? 300 : 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [q]);
+  const current = state.q === q;
+  return { teams: current ? state.teams : [], loading: !current };
 }
 
 // One team's full profile + live roster — used for both "my team" and

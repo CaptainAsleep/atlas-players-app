@@ -10,13 +10,13 @@ import MarkerClusterGroup from "react-leaflet-cluster";
 import L from "leaflet";
 import QRCode from "qrcode";
 import { useFields } from "./hooks/useFields";
-import { useEvents } from "./hooks/useEvents";
+import { useUpcomingEvents, useStoredEvents, useRequestEvents, useFieldPastEvents } from "./hooks/useEvents";
 import { useAuth } from "./hooks/useAuth";
 import { useFavorites, useEventInterested } from "./hooks/useFavorites";
 import { usePatches } from "./hooks/usePatches";
 import { useSWUpdate } from "./hooks/useSWUpdate";
-import { useAllTeams, useTeam, useTeamActions, useMyOfficerRequest, useOfficerRequests, useMyJoinRequest, useMyJoinRequests, useMyTeamMemberships, useJoinRequests, useTeamEvents, useTeamEventRsvps, useMyTeamEventRsvp, useTeamRoles, useTeamRanks, useTeamPatchLibrary, addTeamPatch, deleteTeamPatch, fetchPatchHolders, grantTeamPatch, useMyTeamInvites, useTeamInvites, sendTeamInvite, deleteTeamInvite, acceptTeamInvite } from "./hooks/useTeams";
-import { usePublicProfile, useAllPublicProfiles } from "./hooks/usePublicProfiles";
+import { useTeamsByIds, useTeamDirectory, TEAM_SEARCH_MIN, TEAM_DIRECTORY_PAGE, useTeam, useTeamActions, useMyOfficerRequest, useOfficerRequests, useMyJoinRequest, useMyJoinRequests, useMyTeamMemberships, useJoinRequests, useTeamEvents, useTeamEventRsvps, useMyTeamEventRsvp, useTeamRoles, useTeamRanks, useTeamPatchLibrary, addTeamPatch, deleteTeamPatch, fetchPatchHolders, grantTeamPatch, useMyTeamInvites, useTeamInvites, sendTeamInvite, deleteTeamInvite, acceptTeamInvite } from "./hooks/useTeams";
+import { usePublicProfile, usePlayerSearch, useProfilesByIds, PLAYER_SEARCH_MIN } from "./hooks/usePublicProfiles";
 import { useCreatorTag } from "./hooks/useCreatorTag";
 import { useFriends, useIncomingRequests, useOutgoingRequestUids, useFriendActions } from "./hooks/useFriends";
 import { useFeed } from "./hooks/useFeed";
@@ -33,7 +33,7 @@ import { useWaiverSignature } from "./hooks/useWaiverSignature";
 import { useBookingCode, formatBookingCode } from "./hooks/useBookingCode";
 import { useDependents, setChildAvatar, useChildGraduations, startChildGraduation, cancelChildGraduation, claimChildProfile, normalizeUSPhone, formatPhoneInput, ageOnDate, CHILD_AVATAR_IDS, MAX_DEPENDENTS, MAX_ATTENDEES_PER_BOOKING, ADULT_AGE } from "./hooks/useDependents";
 import { useChildPatches, useChildHistory, grantChildPatch, markChildPatchSeen } from "./hooks/useChildPatches";
-import { useChildPublicPointers, useAllChildPublicProfiles, useChildPublicProfile, useChildPublicPatches, useChildTeamStatus, setChildProfilePublic, childTeamAction, fetchChildTeams } from "./hooks/useChildPublic";
+import { useChildPublicPointers, useChildPublicProfile, useChildPublicPatches, useChildTeamStatus, setChildProfilePublic, childTeamAction, fetchChildTeams } from "./hooks/useChildPublic";
 import { useMyBooking, useEventBookings, useMyBookings, useBookingActions, getEventBookingsOnce, isPlayedBooking } from "./hooks/useBookings";
 import { useMyVouchers, useCancellationNotices, useVoucherRedemption } from "./hooks/useVouchersAndNotices";
 import { useMyTicketHoldings, useMyEventTeamTickets } from "./hooks/useTeamTickets";
@@ -1702,7 +1702,9 @@ function HomeScreen({
       if (["relocated", "closed", "no-airsoft", "delisted"].includes(f.status)) return false;
       const cat = cats.find((c) => c.key === activeCat);
       if (cat?.fieldProp && !(f.indoorOutdoor || "").toLowerCase().includes(cat.fieldProp)) return false;
-      if (cat?.type && !cat.fieldProp && !events.some((ev) => ev.fieldId === f.id && ev.type === cat.type)) return false;
+      // Upcoming events only (item 4, 2026-12-06): past events are no longer
+      // all loaded, so a field's category comes from what's still ahead.
+      if (cat?.type && !cat.fieldProp && !events.some((ev) => ev.fieldId === f.id && ev.type === cat.type && (ev.endDate || ev.date) >= today)) return false;
       if (activeTodayOnly && !events.some((ev) => ev.fieldId === f.id && isLiveToday(ev))) return false;
       if ((dateFrom || dateTo || maxPrice !== null) && !events.some((ev) => ev.fieldId === f.id && eventPassesAdvanced(ev))) return false;
       if (nearbyOnly) {
@@ -3922,7 +3924,7 @@ function FieldPatchStrip({ rows, signedIn }) {
   );
 }
 
-function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, relocatedField, onBack, onNavigate, onOpenEvent, onOpenField, favorited, onToggleFavorite, fieldsLoading, fieldPatchRows, signedIn }) {
+function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = false, pastLoading = false, onShowMorePast, relocatedField, onBack, onNavigate, onOpenEvent, onOpenField, favorited, onToggleFavorite, fieldsLoading, fieldPatchRows, signedIn }) {
   const { T, display, body, mono } = useTheme();
   const [showPastEvents, setShowPastEvents] = useState(false);
   const [shareState, setShareState] = useState(null);
@@ -4151,7 +4153,7 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, relocatedField
                 className="w-full p-4 flex items-center justify-between transition-transform duration-100 active:scale-[0.99]"
               >
                 <span className="text-[12px] font-medium" style={{ ...body, color: T.ashFaint }}>
-                  Past Events ({pastFieldEvents.length})
+                  Past Events ({pastFieldEvents.length}{pastHasMore ? "+" : ""})
                 </span>
                 <ChevronRight size={14} color={T.ashFaint} style={{ transform: showPastEvents ? "rotate(90deg)" : "none" }} />
               </button>
@@ -4171,6 +4173,16 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, relocatedField
                       </div>
                     </button>
                   ))}
+                  {pastHasMore && onShowMorePast && (
+                    <button
+                      onClick={onShowMorePast}
+                      disabled={pastLoading}
+                      className="w-full py-2.5 text-[12px] font-semibold"
+                      style={{ ...body, color: T.accent, borderTop: `1px solid ${T.line}`, opacity: pastLoading ? 0.6 : 1 }}
+                    >
+                      {pastLoading ? "Loading…" : "Show more"}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -4404,8 +4416,8 @@ function ScheduleScreen({ onNavigate, favorites, events, onOpenEvent, myBookings
 }
 
 
-function SocialScreen({ onNavigate, onOpenTeam, onOpenPlayer, profile, user, teams, teamsLoading, createTeam,
-  allProfiles, childProfiles = [], friends, friendsLoading, incomingRequests, outgoingRequestUids, sendRequest, acceptRequest, declineRequest, cancelOrUnfriend,
+function SocialScreen({ onNavigate, onOpenTeam, onOpenPlayer, profile, user, createTeam,
+  friends, friendsLoading, incomingRequests, outgoingRequestUids, sendRequest, acceptRequest, declineRequest, cancelOrUnfriend,
   tab, setTab, teamInvites = [], feed, events = [], onOpenEvent, onOpenField }) {
   const { T, display, body, mono } = useTheme();
   // tab (feed | friends | teams) now lives in AppShell as socialTab, passed down
@@ -4416,7 +4428,7 @@ function SocialScreen({ onNavigate, onOpenTeam, onOpenPlayer, profile, user, tea
   return (
     <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
       <ScreenHeader title="Social" />
-      <TeamInvitesBlock invites={teamInvites} teams={teams} allProfiles={allProfiles} user={user} profile={profile} onOpenTeam={onOpenTeam} />
+      <TeamInvitesBlock invites={teamInvites} user={user} profile={profile} onOpenTeam={onOpenTeam} />
       <div className="px-6 pt-3 pb-1 flex gap-1" style={{ borderBottom: `1px solid ${T.line}` }}>
         {[["feed", "Feed"], ["friends", "Friends"], ["teams", "Teams"]].map(([key, label]) => (
           <button
@@ -4441,8 +4453,6 @@ function SocialScreen({ onNavigate, onOpenTeam, onOpenPlayer, profile, user, tea
           friendsCount={(friends || []).length}
           incomingCount={(incomingRequests || []).length}
           onShowFriends={() => setTab("friends")}
-          allProfiles={allProfiles}
-          childProfiles={childProfiles}
           events={events}
           onOpenPlayer={onOpenPlayer}
           onOpenEvent={onOpenEvent}
@@ -4453,8 +4463,6 @@ function SocialScreen({ onNavigate, onOpenTeam, onOpenPlayer, profile, user, tea
         <FriendsTabContent
           onOpenPlayer={onOpenPlayer}
           user={user}
-          allProfiles={allProfiles}
-          childProfiles={childProfiles}
           friends={friends}
           friendsLoading={friendsLoading}
           incomingRequests={incomingRequests}
@@ -4466,7 +4474,7 @@ function SocialScreen({ onNavigate, onOpenTeam, onOpenPlayer, profile, user, tea
           profile={profile}
         />
       ) : (
-        <TeamsTabContent onOpenTeam={onOpenTeam} profile={profile} user={user} teams={teams} teamsLoading={teamsLoading} createTeam={createTeam} />
+        <TeamsTabContent onOpenTeam={onOpenTeam} profile={profile} user={user} createTeam={createTeam} />
       )}
 
       <BottomNav active="inbox" onNavigate={onNavigate} />
@@ -4739,7 +4747,7 @@ function FeedCard({ item, myUid, actor, liveEvent, nameFor, onReact, onOpenPlaye
 }
 
 function FeedTabContent({ user, items, loading, unseenCount, markSeen, react, friendsCount, incomingCount, onShowFriends,
-  allProfiles, childProfiles = [], events, onOpenPlayer, onOpenEvent, onOpenField, onOpenTeam }) {
+  events, onOpenPlayer, onOpenEvent, onOpenField, onOpenTeam }) {
   const { T, display, body } = useTheme();
 
   // Opening Feed (or new items arriving while it's open) clears the badge.
@@ -4747,12 +4755,16 @@ function FeedTabContent({ user, items, loading, unseenCount, markSeen, react, fr
     if (unseenCount > 0) markSeen();
   }, [unseenCount]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const profileById = useMemo(() => {
-    const m = new Map();
-    for (const p of allProfiles || []) m.set(p.uid, p);
-    for (const c of childProfiles || []) if (c?.uid) m.set(c.uid, c);
-    return m;
-  }, [allProfiles, childProfiles]);
+  // Actors and reactors, read once by id (item 4, 2026-12-06): adults or
+  // public child profiles.
+  const profileIds = useMemo(
+    () => (items || []).flatMap((it) => [it.actorUid, ...Object.keys(it.reactions || {})]),
+    [items]
+  );
+  const profileById = useProfilesByIds(profileIds);
+  // Feed cards for past events (check-ins) need the event to open it (item
+  // 4, 2026-12-06); read once by id.
+  useRequestEvents((items || []).map((it) => it.eventId));
   const eventById = useMemo(() => new Map((events || []).map((e) => [e.id, e])), [events]);
   const nameFor = (uid) => profileById.get(uid)?.callsign || "A friend";
 
@@ -4818,10 +4830,12 @@ function FeedTabContent({ user, items, loading, unseenCount, markSeen, react, fr
 // Invitee side: pending invites at the top of Social, on either tab.
 // Accepting joins straight away, even on an approval team (the invite is
 // the officer's approval). Declining just deletes the invite.
-function TeamInvitesBlock({ invites, teams, allProfiles, user, profile, onOpenTeam }) {
+function TeamInvitesBlock({ invites, user, profile, onOpenTeam }) {
   const { T, display, body } = useTheme();
   const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState("");
+  const inviters = useProfilesByIds((invites || []).map((inv) => inv.invitedBy));
+  const inviteTeams = useTeamsByIds((invites || []).map((inv) => inv.teamId));
   if (!invites || invites.length === 0) return null;
 
   const handle = async (inv, accept) => {
@@ -4843,9 +4857,9 @@ function TeamInvitesBlock({ invites, teams, allProfiles, user, profile, onOpenTe
       <Eyebrow>Team Invites</Eyebrow>
       <div className="mb-2 flex flex-col gap-2">
         {invites.map((inv) => {
-          const team = (teams || []).find((t) => t.id === inv.teamId);
+          const team = inviteTeams.find((t) => t.id === inv.teamId);
           const name = team?.name || inv.teamName || "A team";
-          const inviter = (allProfiles || []).find((p) => p.uid === inv.invitedBy);
+          const inviter = inviters.get(inv.invitedBy);
           const busy = busyId === inv.id;
           return (
             <div key={inv.id} className="p-3 flex items-center gap-3" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, outline: `1.5px solid ${T.accent}`, outlineOffset: -1 }}>
@@ -4882,7 +4896,7 @@ function TeamInvitesBlock({ invites, teams, allProfiles, user, profile, onOpenTe
 // Officer side, on the team page: search any player by callsign (same
 // client-side publicProfiles search as Social > Friends), invite, and see /
 // revoke what's pending.
-function TeamInviteSection({ team, user, members, allProfiles }) {
+function TeamInviteSection({ team, user, members }) {
   const { T, display, body } = useTheme();
   const { teamInvites } = useTeamInvites(team?.id, true);
   const [search, setSearch] = useState("");
@@ -4890,12 +4904,12 @@ function TeamInviteSection({ team, user, members, allProfiles }) {
   const [error, setError] = useState("");
   const memberUids = new Set(members.map((m) => m.uid));
   const invitedUids = new Set(teamInvites.map((i) => i.uid));
-  const q = search.trim().toLowerCase();
-  const results = q.length >= 2
-    ? (allProfiles || [])
-        .filter((p) => p.uid !== user?.uid && (p.callsign || "").toLowerCase().includes(q))
-        .slice(0, 8)
-    : [];
+  const q = search.trim();
+  // Callsign "starts with" search on the server side of Firestore (item 4,
+  // 2026-12-06); the app no longer holds every profile.
+  const { results: found, searching } = usePlayerSearch(q);
+  const results = found.filter((p) => p.uid !== user?.uid).slice(0, 8);
+  const invitedProfiles = useProfilesByIds(teamInvites.map((i) => i.uid));
 
   const invite = async (p) => {
     setBusyUid(p.uid);
@@ -4943,7 +4957,10 @@ function TeamInviteSection({ team, user, members, allProfiles }) {
           style={{ ...body, color: T.ash }}
         />
       </div>
-      {q.length >= 2 && results.length === 0 && (
+      {q.length >= PLAYER_SEARCH_MIN && searching && (
+        <p className="text-[12px] mb-3 px-1" style={{ ...body, color: T.ashFaint }}>Searching…</p>
+      )}
+      {q.length >= PLAYER_SEARCH_MIN && !searching && results.length === 0 && (
         <p className="text-[12px] mb-3 px-1" style={{ ...body, color: T.ashFaint }}>No players match "{search.trim()}".</p>
       )}
       {results.length > 0 && (
@@ -4974,7 +4991,7 @@ function TeamInviteSection({ team, user, members, allProfiles }) {
           <div className="text-[11px] font-semibold mb-2 px-1" style={{ ...body, color: T.ashDim }}>Pending invites ({teamInvites.length})</div>
           <div className="flex flex-col gap-2 mb-3">
             {teamInvites.map((inv) => {
-              const p = (allProfiles || []).find((x) => x.uid === inv.uid);
+              const p = invitedProfiles.get(inv.uid);
               return (
                 <div key={inv.id} className="p-2.5 flex items-center gap-3" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
                   {avatar(p)}
@@ -4997,7 +5014,7 @@ function TeamInviteSection({ team, user, members, allProfiles }) {
   );
 }
 
-function FriendsTabContent({ onOpenPlayer, user, allProfiles, childProfiles = [], friends, friendsLoading, incomingRequests, outgoingRequestUids,
+function FriendsTabContent({ onOpenPlayer, user, friends, friendsLoading, incomingRequests, outgoingRequestUids,
   sendRequest, acceptRequest, declineRequest, cancelOrUnfriend, profile }) {
   const { T, display, body, mono } = useTheme();
   const [search, setSearch] = useState("");
@@ -5005,12 +5022,10 @@ function FriendsTabContent({ onOpenPlayer, user, allProfiles, childProfiles = []
 
   // Public child profiles are listed like any player (Public Child Profiles,
   // 2026-10-27) but can't be friended — no Add Friend button on their rows.
-  const searchResults = search.trim()
-    ? [
-        ...allProfiles.filter((p) => p.uid !== user?.uid && p.callsign.toLowerCase().includes(search.toLowerCase())),
-        ...childProfiles.filter((p) => (p.callsign || "").toLowerCase().includes(search.toLowerCase())).map((p) => ({ ...p, _child: true })),
-      ]
-    : [];
+  // Callsign "starts with" search, adults then public kids (item 4,
+  // 2026-12-06); the app no longer holds every profile.
+  const { results: found, searching } = usePlayerSearch(search, { includeChildren: true });
+  const searchResults = found.filter((p) => p._child || p.uid !== user?.uid);
 
   const relationshipBadge = (otherUid) => {
     if (friendUids.has(otherUid)) return "friends";
@@ -5037,8 +5052,12 @@ function FriendsTabContent({ onOpenPlayer, user, allProfiles, childProfiles = []
 
       {search.trim() ? (
         <div className="mb-6">
-          {searchResults.length === 0 ? (
-            <p className="text-[13px] py-4 text-center" style={{ ...body, color: T.ashFaint }}>No players match "{search}".</p>
+          {search.trim().length < PLAYER_SEARCH_MIN ? (
+            <p className="text-[13px] py-4 text-center" style={{ ...body, color: T.ashFaint }}>Keep typing — at least {PLAYER_SEARCH_MIN} letters of a callsign.</p>
+          ) : searching ? (
+            <p className="text-[13px] py-4 text-center" style={{ ...body, color: T.ashFaint }}>Searching…</p>
+          ) : searchResults.length === 0 ? (
+            <p className="text-[13px] py-4 text-center" style={{ ...body, color: T.ashFaint }}>No players match "{search.trim()}".</p>
           ) : (
             searchResults.map((p) => {
               const rel = relationshipBadge(p.uid);
@@ -5163,6 +5182,9 @@ function PlayerProfileScreen({ uid, onBack, currentUser, currentProfile, current
   // place, on this date"), not a soft signal like a favorite, and that's
   // real physical-location information worth keeping away from strangers.
   const { bookings: theirBookings, bookingsLoading: theirBookingsLoading } = useMyBookings(isFriend || isSelf ? uid : null);
+  // Their older saved/booked events aren't in the app-wide list (item 4,
+  // 2026-12-06); read them once by id.
+  useRequestEvents([...savedEventIds, ...theirBookings.map((b) => b.eventId)]);
   const booked = theirBookings
     // A parent's child-only bookings aren't games they're playing.
     .filter((b) => isSelf || isPlayedBooking(b))
@@ -5319,7 +5341,7 @@ function PlayerProfileScreen({ uid, onBack, currentUser, currentProfile, current
   );
 }
 
-function TeamsTabContent({ onOpenTeam, profile, user, teams, teamsLoading, createTeam }) {
+function TeamsTabContent({ onOpenTeam, profile, user, createTeam }) {
   const { T, display, body, mono } = useTheme();
   const [search, setSearch] = useState("");
   const [showCreate, setShowCreate] = useState(false);
@@ -5334,12 +5356,17 @@ function TeamsTabContent({ onOpenTeam, profile, user, teams, teamsLoading, creat
   // Players can be on several teams (2026-10-25). The one shown on their
   // profile is listed first, then the rest in the order they joined.
   const { memberships } = useMyTeamMemberships(user?.uid);
+  // Item 4 (2026-12-06): my teams by id, plus the first 20 teams or a name
+  // search, instead of every team in memory.
+  const myTeamDocs = useTeamsByIds(memberships.map((m) => m.teamId));
+  const { teams: directoryTeams, loading: teamsLoading } = useTeamDirectory(search);
+  const searchTooShort = search.trim().length > 0 && search.trim().length < TEAM_SEARCH_MIN;
   const myTeams = memberships
-    .map((m) => ({ ...m, team: teams.find((t) => t.id === m.teamId) }))
+    .map((m) => ({ ...m, team: myTeamDocs.find((t) => t.id === m.teamId) }))
     .filter((m) => m.team)
     .sort((a, b) => (b.teamId === profile?.teamId) - (a.teamId === profile?.teamId) || a.joinedAtMs - b.joinedAtMs)
     .map((m) => m.team);
-  const filteredTeams = teams.filter((t) => t.name.toLowerCase().includes(search.toLowerCase()));
+  const filteredTeams = directoryTeams;
 
   const handlePick = () => fileInputRef.current?.click();
   const handleFileSelected = (e) => {
@@ -5460,11 +5487,13 @@ function TeamsTabContent({ onOpenTeam, profile, user, teams, teamsLoading, creat
           />
         </div>
 
-        {teamsLoading ? (
-          <div className="text-[13px] py-6 text-center" style={{ ...body, color: T.ashFaint }}>Loading teams…</div>
+        {searchTooShort ? (
+          <div className="text-[13px] py-6 text-center" style={{ ...body, color: T.ashFaint }}>Keep typing — at least {TEAM_SEARCH_MIN} letters of a team name.</div>
+        ) : teamsLoading ? (
+          <div className="text-[13px] py-6 text-center" style={{ ...body, color: T.ashFaint }}>{search.trim() ? "Searching…" : "Loading teams…"}</div>
         ) : filteredTeams.length === 0 ? (
           <div className="text-[13px] py-6 text-center" style={{ ...body, color: T.ashFaint }}>
-            {teams.length === 0 ? "No teams yet — be the first to create one." : `No teams match "${search}".`}
+            {!search.trim() ? "No teams yet — be the first to create one." : `No teams start with "${search.trim()}".`}
           </div>
         ) : (
           filteredTeams.map((t) => (
@@ -5488,6 +5517,9 @@ function TeamsTabContent({ onOpenTeam, profile, user, teams, teamsLoading, creat
               <ChevronRight size={16} color={T.ashFaint} />
             </button>
           ))
+        )}
+        {!search.trim() && !teamsLoading && filteredTeams.length >= TEAM_DIRECTORY_PAGE && (
+          <p className="text-[12px] pb-4 text-center" style={{ ...body, color: T.ashFaint }}>Showing the first {TEAM_DIRECTORY_PAGE} teams. Search to find more.</p>
         )}
     </div>
   );
@@ -5939,6 +5971,9 @@ function TeamCalendarSection({ team, user, profile, isMember, isOfficer, fields,
   const { T, body } = useTheme();
   const { events: rawEvents } = useTeamEvents(team.id);
   const { createTeamEvent, updateTeamEvent, deleteTeamEvent } = useTeamActions();
+  // Linked Atlas events that are already past aren't in the app-wide list
+  // (item 4, 2026-12-06); read them once by id.
+  useRequestEvents(rawEvents.map((e) => e.atlasEventId));
   // A team event linked to a live Atlas event shows that event's current
   // details (so a reschedule or price change follows automatically); the
   // stored copy is only the fallback if it's canceled or removed. Resolved
@@ -6713,7 +6748,7 @@ function TeamPatchesSection({ team, members, isOfficer, user }) {
 function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerRequests, myJoinRequest, joinRequests, profile, user, onBack, onNavigate, fields, onOpenPlayer,
   joinTeam, leaveTeam, setDisplayedTeam, updateTeamInfo, setHomeField, updateTeamPatch, setMemberRole, removeMember,
   requestOfficer, deleteOfficerRequest, approveOfficerRequest, requestToJoin, deleteJoinRequest, approveJoinRequest, atlasEvents, onOpenEvent, highlightEventId,
-  allProfiles = [], publicChildren = [], onChildTeamAction }) {
+  publicChildren = [], onChildTeamAction }) {
   const { T, display, body, mono } = useTheme();
   // Public Child Profiles: the parent's public kids and where they stand on
   // this team, for the "Who's joining?" sheet.
@@ -7204,7 +7239,7 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
         )}
 
         {isOfficer && team && (
-          <TeamInviteSection team={team} user={user} members={members} allProfiles={allProfiles} />
+          <TeamInviteSection team={team} user={user} members={members} />
         )}
 
         {isOfficer && joinRequests.length > 0 && (
@@ -10849,7 +10884,16 @@ function AppShell() {
 
   const { fields, loading: fieldsLoading } = useFields();
   const claimedFieldIds = useMemo(() => new Set(fields.filter((f) => f.ownerId).map((f) => f.id)), [fields]);
-  const { events: allEvents, loading: eventsLoading } = useEvents();
+  // App-load reads (code review item 4, 2026-12-06): upcoming events are
+  // live; anything older comes from the event store, read once by id for
+  // whatever this player actually needs (requested further down).
+  const { events: upcomingEvents, loading: eventsLoading } = useUpcomingEvents();
+  const storedEvents = useStoredEvents();
+  const upcomingEventIds = useMemo(() => new Set(upcomingEvents.map((e) => e.id)), [upcomingEvents]);
+  const allEvents = useMemo(
+    () => [...upcomingEvents, ...storedEvents.filter((e) => !upcomingEventIds.has(e.id))],
+    [upcomingEvents, storedEvents, upcomingEventIds]
+  );
   // Delisted fields (status "delisted", 2026-11-16): their events stay in
   // Firestore but are dropped here so they never surface anywhere in the app.
   const listedEvents = useMemo(() => {
@@ -10873,10 +10917,8 @@ function AppShell() {
     () => dependents.filter((d) => childPublicIds[d.id]).map((d) => ({ depId: d.id, publicId: childPublicIds[d.id], callsign: d.callsign, avatar: d.avatar, avatarUrl: d.avatarUrl || null })),
     [dependents, childPublicIds]
   );
-  const { childProfiles: allChildPublicProfiles } = useAllChildPublicProfiles();
   const activeDependentIds = useMemo(() => dependents.map((d) => d.id), [dependents]);
   const { patches, patchesLoading, grantPatch, markPatchSeen, setFeaturedPatch } = usePatches(user?.uid);
-  const { teams: allTeams, teamsLoading: allTeamsLoading } = useAllTeams();
   const {
     createTeam,
     joinTeam,
@@ -10896,7 +10938,6 @@ function AppShell() {
     approveJoinRequest,
     finishApprovedJoin,
   } = useTeamActions();
-  const { profiles: allPublicProfiles } = useAllPublicProfiles();
   const { friends, friendsLoading } = useFriends(user?.uid);
   const { requests: incomingRequests } = useIncomingRequests(user?.uid);
   const outgoingRequestUids = useOutgoingRequestUids(user?.uid);
@@ -11070,6 +11111,20 @@ function AppShell() {
   const { bookings: whosGoing, bookingsLoading: whosGoingLoading } = useEventBookings(activeEvent?.id);
   const { interested: whosInterested, interestedLoading: whosInterestedLoading } = useEventInterested(activeEvent?.id);
   const { bookings: myBookings, bookingsLoading: myBookingsLoading } = useMyBookings(user?.uid);
+  // Older events this player needs (item 4, 2026-12-06): their bookings,
+  // saved events and the open/deep-linked event. Patch and achievement
+  // grants below wait for myHistoryEventsReady so they never run on a
+  // partial history.
+  const myNeededEventIds = useMemo(
+    () => [
+      ...myBookings.map((b) => b.eventId),
+      ...favorites.filter((f) => f.type === "event").map((f) => f.refId),
+      activeEventId,
+      eventDeepLinkId,
+    ].filter((id) => id && !upcomingEventIds.has(id)),
+    [myBookings, favorites, activeEventId, eventDeepLinkId, upcomingEventIds]
+  );
+  const myHistoryEventsReady = useRequestEvents(myNeededEventIds) && !eventsLoading;
   const { bookEvent, cancelBooking, createBookingCheckout } = useBookingActions();
   const { vouchers: myVouchers } = useMyVouchers(user?.uid);
 
@@ -11158,7 +11213,7 @@ function AppShell() {
   // pattern for exactly that reason.
   const grantingPatchRef = useRef(new Set());
   useEffect(() => {
-    if (!user || myBookingsLoading || patchesLoading) return;
+    if (!user || myBookingsLoading || patchesLoading || !myHistoryEventsReady) return;
     const ownedPatchNames = new Set(patches.map((p) => p.name));
 
     const tryGrant = async (name, imageUrl) => {
@@ -11183,7 +11238,7 @@ function AppShell() {
         tryGrant(event.checkInPatch.name, event.checkInPatch.imageUrl);
       }
     });
-  }, [user, myBookings, myBookingsLoading, events, patches, patchesLoading]);
+  }, [user, myBookings, myBookingsLoading, events, patches, patchesLoading, myHistoryEventsReady]);
 
   // The admin-defined achievement catalog — same self-healing grant idiom
   // as above, just evaluated against a much broader rule set (referral
@@ -11261,7 +11316,7 @@ function AppShell() {
   );
 
   useEffect(() => {
-    if (!user || myBookingsLoading || patchesLoading || achievementCatalogLoading || fieldPatchesLoading) return;
+    if (!user || myBookingsLoading || patchesLoading || achievementCatalogLoading || fieldPatchesLoading || !myHistoryEventsReady) return;
     evaluateAchievements({
       catalog: [...achievementCatalog, ...playedFieldEnginePatches],
       // Child-only bookings (parent didn't play) earn the parent nothing.
@@ -11283,7 +11338,7 @@ function AppShell() {
           .finally(() => grantingPatchRef.current.delete(key));
       });
     }).catch((err) => console.error("achievement evaluation failed:", err));
-  }, [user, myBookings, myBookingsLoading, events, fields, patches, patchesLoading, profile, achievementCatalog, achievementCatalogLoading, playedFieldEnginePatches, fieldPatchesLoading, ownsPatch]);
+  }, [user, myBookings, myBookingsLoading, events, fields, patches, patchesLoading, profile, achievementCatalog, achievementCatalogLoading, playedFieldEnginePatches, fieldPatchesLoading, ownsPatch, myHistoryEventsReady]);
 
   // ── Child Patches (2026-10-27) ──────────────────────────────────────────
   // Each active child profile earns patches from the games it was checked in
@@ -11296,6 +11351,11 @@ function AppShell() {
   // a child played at (it reads all checked-in bookings, child-only ones too).
   const { childPatchesByDep, childPatchesLoading } = useChildPatches(user?.uid, activeDependentIds);
   const { childHistoryByDep, childHistoryLoading } = useChildHistory(user?.uid, myBookings, activeDependentIds, myBookingsLoading);
+  const childNeededEventIds = useMemo(
+    () => Object.values(childHistoryByDep || {}).flat().map((b) => b.eventId).filter((id) => id && !upcomingEventIds.has(id)),
+    [childHistoryByDep, upcomingEventIds]
+  );
+  const childHistoryEventsReady = useRequestEvents(childNeededEventIds) && !eventsLoading;
   const childCatalog = useMemo(
     () => [...achievementCatalog, ...playedFieldEnginePatches].map(childEligiblePatch).filter((p) => p.rules.length > 0),
     [achievementCatalog, playedFieldEnginePatches]
@@ -11303,7 +11363,7 @@ function AppShell() {
   const grantingChildRef = useRef(new Set());
   useEffect(() => {
     if (!user || activeDependentIds.length === 0) return;
-    if (childPatchesLoading || childHistoryLoading || achievementCatalogLoading || fieldPatchesLoading) return;
+    if (childPatchesLoading || childHistoryLoading || achievementCatalogLoading || fieldPatchesLoading || !childHistoryEventsReady) return;
     activeDependentIds.forEach((depId) => {
       const owned = childPatchesByDep[depId] || [];
       const history = childHistoryByDep[depId] || [];
@@ -11329,7 +11389,7 @@ function AppShell() {
         .then((earned) => earned.forEach(tryGrant))
         .catch((err) => console.error("child achievement evaluation failed:", err));
     });
-  }, [user, activeDependentIds, childPatchesByDep, childPatchesLoading, childHistoryByDep, childHistoryLoading, achievementCatalogLoading, fieldPatchesLoading, childCatalog, events, fields]);
+  }, [user, activeDependentIds, childPatchesByDep, childPatchesLoading, childHistoryByDep, childHistoryLoading, achievementCatalogLoading, fieldPatchesLoading, childCatalog, events, fields, childHistoryEventsReady]);
 
   // A child's new unlocks share the parent's unlock overlay, labeled with
   // the child's callsign.
@@ -11368,10 +11428,14 @@ function AppShell() {
         .filter((e) => atActiveField(e) && !e.canceled && (e.endDate || e.date) >= localDateStr())
         .sort((a, b) => a.date.localeCompare(b.date))
     : [];
+  // Past events load on demand, 25 at a time (item 4, 2026-12-06). Same
+  // visibility rules as the app-wide list: delisted fields and test events
+  // never show. Multi-day events still running are in the upcoming list.
+  const fieldPast = useFieldPastEvents(activeField?.id || null);
   const activeFieldPastEvents = activeField
-    ? events
-        .filter((e) => atActiveField(e) && !e.canceled && (e.endDate || e.date) < localDateStr())
-        .sort((a, b) => b.date.localeCompare(a.date)) // most recent first
+    ? fieldPast.events
+        .filter((e) => !e.canceled && (e.endDate || e.date) < localDateStr())
+        .filter((e) => isTestViewer(user?.uid) || e.testEvent !== true)
     : [];
 
   const openEvent = (ev) => {
@@ -11606,6 +11670,9 @@ function AppShell() {
         fieldsLoading={fieldsLoading}
         fieldEvents={activeFieldEvents}
         pastFieldEvents={activeFieldPastEvents}
+        pastHasMore={fieldPast.hasMore}
+        pastLoading={fieldPast.loading}
+        onShowMorePast={fieldPast.showMore}
         relocatedField={relocatedField}
         onBack={pop}
         onNavigate={goTab}
@@ -11637,11 +11704,7 @@ function AppShell() {
         onOpenPlayer={openPlayer}
         profile={profile}
         user={user}
-        teams={allTeams}
-        teamsLoading={allTeamsLoading}
         createTeam={createTeam}
-        allProfiles={allPublicProfiles}
-        childProfiles={allChildPublicProfiles}
         friends={friends}
         friendsLoading={friendsLoading}
         incomingRequests={incomingRequests}
@@ -11709,7 +11772,6 @@ function AppShell() {
         atlasEvents={events}
         onOpenEvent={openEvent}
         highlightEventId={eventDeepLinkId}
-        allProfiles={allPublicProfiles}
         publicChildren={publicChildren}
         onChildTeamAction={childTeamAction}
       />

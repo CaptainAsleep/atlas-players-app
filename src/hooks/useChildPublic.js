@@ -27,19 +27,6 @@ export function useChildPublicPointers(uid) {
   return byDep;
 }
 
-// Every public child profile, for player search. Shape matches the adult
-// directory entries ({ uid, callsign, avatarUrl, ... }), so a child row draws
-// exactly like an adult's.
-export function useAllChildPublicProfiles() {
-  const [profiles, setProfiles] = useState([]);
-  useEffect(() => onSnapshot(
-    collection(db, "childPublicProfiles"),
-    (snap) => setProfiles(snap.docs.map((d) => ({ uid: d.id, ...d.data() }))),
-    (err) => console.error("useAllChildPublicProfiles error:", err)
-  ), []);
-  return { childProfiles: profiles };
-}
-
 // One public child profile, or null if this id isn't one (it's an adult uid).
 export function useChildPublicProfile(publicId) {
   const [state, setState] = useState({ profile: null, loading: true });
