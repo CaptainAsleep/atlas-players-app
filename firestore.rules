@@ -674,6 +674,26 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["checkedIn", "checkedInAt", "checkInMethod", "checkedInBy"])
           && (!("checkInMethod" in request.resource.data) || request.resource.data.checkInMethod in ["qr", "name"]);
 
+        // Paper waiver on file (2026-12-07): the same people who can check a
+        // player in (owner/host, field staff, a Major's venue or crew) can
+        // record that the player signed a paper waiver at the gate, or undo
+        // it. Only these three fields; paperWaiverBy must be the caller.
+        allow update: if request.auth != null
+          && (
+            (resource.data.get('hostOwnerId', null) == request.auth.uid && organizerCanCheckIn(eventId))
+            || (resource.data.get('hostOwnerId', null) == null
+              && get(/databases/$(database)/documents/fields/$(resource.data.fieldId)).data.ownerId == request.auth.uid)
+            || (resource.data.get('hostOwnerId', null) == null
+              && canStaffCheckIn(resource.data.get('fieldId', null), eventId))
+            || (resource.data.get('hostOwnerId', null) != null && venueCanCheckIn(eventId))
+            || (resource.data.get('hostOwnerId', null) != null
+              && organizerStaffCanCheckIn(eventId, resource.data.hostOwnerId))
+          )
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["paperWaiver", "paperWaiverAt", "paperWaiverBy"])
+          && request.resource.data.paperWaiver is bool
+          && request.resource.data.paperWaiverAt == request.time
+          && request.resource.data.paperWaiverBy == request.auth.uid;
+
         // Private per-attendee details for a booking (legal name, DOB,
         // guardian name/phone snapshots). The booking doc itself is
         // publicly readable (rule above), so none of this can live on it —
