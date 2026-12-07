@@ -82,6 +82,7 @@ import { MAX_TEAM_TICKETS, TeamTicketError, normalizeRecipient, normalizeTeamPur
 import { RENTAL_HOLD_MS, stockOf, maxPerPersonOf, qtyOf, normalizeRentalPicks, countBookedRentals, countHeldRentals, assertRentalStock, samePicks } from "./rentalInventory.js";
 import { GIFT_MONTHLY_CAP, monthStartUtc, capResetLabel, parseExpiresAtMs, cleanGiftNote, callsignVariants, restoredFreeEntryExpiry } from "./voucherGift.js";
 import { reserveBookingCode, writeBookingCode, normalizeBookingCode, bookingCodeDocId, bookingCodeIndexId, renderCheckInCodeBlock } from "./bookingCode.js";
+import { movedBookingId, normalizeMoveEmail, planBookingMove, buildMovedBooking, buildMovedMirror, renderMovedToEmail, renderMovedFromEmail, maskMoveEmail } from "./moveBooking.js";
 import { profileChanged, todayInDetroit, collectProfileCopyUpdates, applyProfileCopyUpdates } from "./profileSync.js";
 import { STAFF_CAP, STAFF_INVITE_COOLDOWN_MS, STAFF_VERIFY_COOLDOWN_MS, normalizeStaffEmail, isValidEmail, cleanStaffName, cleanPermissions, jobsLabel, crewCollectionPath, eventOwnCrewScope, staffWindowFor, staffAccess, computeStaffSummary, sameSummary, assignmentChange } from "./staff.js";
 import { normalizeArea, sameArea, summarizeAreas } from "./playerAreas.js";
@@ -2337,6 +2338,13 @@ async function handleBookingPaid(db, session) {
   const dependentSnapshots = dependentIds.length
     ? (await snapshotDependentsForWebhook(db, uid, eventId, dependentIds, webhookGuardianPlaying)).map((s) => ({ ...s, ...(youthFlagsById[s.id] || {}) }))
     : [];
+  // An admin moved this booking to another account (adminMoveBooking,
+  // moveBooking.js). A redelivered event for the original payment must not
+  // re-create it on the old account.
+  if ((await db.collection("movedBookings").doc(movedBookingId(eventId, uid)).get()).exists) {
+    console.warn(`stripeWebhook: session ${session.id}: booking for ${uid} on ${eventId} was moved by admin; not re-creating it.`);
+    return;
+  }
   const eventRef = db.collection("events").doc(eventId);
   const userBookingRef = db.collection("users").doc(uid).collection("bookings").doc(eventId);
   const bookingRef = eventRef.collection("bookings").doc(uid);
@@ -3280,6 +3288,9 @@ export const sendBookingConfirmationEmail = onDocumentCreated(
   async (event) => {
     const { userId, eventId } = event.params;
     const booking = event.data.data() || {};
+    // Moved here by an admin (adminMoveBooking): that sends its own email,
+    // without "your payment" copy, since this player didn't pay.
+    if (booking.movedFrom) return;
     const db = getFirestore();
 
     const profileSnap = await db.collection("users").doc(userId).get();
@@ -3914,6 +3925,168 @@ export const getOwnerFeedback = onCall(async (request) => {
 export const getAdminFeedback = onCall({ invoker: "public" }, async (request) => {
   if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
   return { events: await feedback.getAdminFeedback(getFirestore()) };
+});
+
+// --- Admin: move a booking to another account (2026-12-07) -----------------
+// See moveBooking.js. Admin portal > Bookings. confirm:false only previews
+// (who has it, who gets it, what blocks it); confirm:true moves it.
+// Same "set password" link sendPasswordReset builds, for accounts created
+// here.
+async function atlasPasswordLink(email, app = "player") {
+  const firebaseLink = await getAuth().generatePasswordResetLink(email, { url: PW_RESET_CONTINUE[app] });
+  const oobCode = new URL(firebaseLink).searchParams.get("oobCode");
+  if (!oobCode) throw new Error("no oobCode in generated link");
+  const u = new URL(PW_RESET_PAGE);
+  u.searchParams.set("mode", "resetPassword");
+  u.searchParams.set("oobCode", oobCode);
+  u.searchParams.set("continueUrl", PW_RESET_CONTINUE[app]);
+  return u.toString();
+}
+
+export const adminMoveBooking = onCall({ invoker: "public", secrets: [resendApiKey] }, async (request) => {
+  if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
+  const eventId = String(request.data?.eventId || "").trim();
+  const fromUid = String(request.data?.fromUid || "").trim();
+  const toEmail = normalizeMoveEmail(request.data?.toEmail);
+  const newName = String(request.data?.name || "").trim().slice(0, 60);
+  const reason = String(request.data?.reason || "").trim().slice(0, 300);
+  const confirm = request.data?.confirm === true;
+  if (!eventId || !fromUid) throw new HttpsError("invalid-argument", "Pick an event and a booking.");
+  if (!toEmail) throw new HttpsError("invalid-argument", "That doesn't look like a valid email address.");
+
+  const db = getFirestore();
+  const auth = getAuth();
+  const eventRef = db.collection("events").doc(eventId);
+  const fromBookingRef = eventRef.collection("bookings").doc(fromUid);
+  const [eventSnap, bookingSnap] = await Promise.all([eventRef.get(), fromBookingRef.get()]);
+  if (!eventSnap.exists) throw new HttpsError("not-found", "That event doesn't exist.");
+  const eventData = eventSnap.data();
+  const booking = bookingSnap.exists ? bookingSnap.data() : null;
+
+  let fromUser = null;
+  try { fromUser = await auth.getUser(fromUid); } catch { fromUser = null; }
+  let toUser = null;
+  try {
+    toUser = await auth.getUserByEmail(toEmail);
+  } catch (err) {
+    if (err?.code !== "auth/user-not-found") {
+      console.error("adminMoveBooking: getUserByEmail failed:", err);
+      throw new HttpsError("unavailable", "Couldn't look up that email. Try again.");
+    }
+  }
+  const toUid = toUser?.uid || null;
+  const [fromProfileSnap, toProfileSnap, toBookingSnap] = await Promise.all([
+    db.collection("users").doc(fromUid).get(),
+    toUid ? db.collection("users").doc(toUid).get() : Promise.resolve(null),
+    toUid ? eventRef.collection("bookings").doc(toUid).get() : Promise.resolve(null),
+  ]);
+  const toProfile = toProfileSnap?.exists ? toProfileSnap.data() : null;
+  const plan = planBookingMove({ booking, fromUid, toUid, toAlreadyBooked: !!toBookingSnap?.exists, fromEmail: fromUser?.email || null, toEmail });
+  const teamRole = (booking?.selections || []).map((s) => s.choiceLabel).filter(Boolean).join(" / ") || booking?.selectedChoiceLabel || null;
+
+  const preview = {
+    event: { id: eventId, title: eventData.title || null, date: eventData.date || null },
+    booking: booking ? {
+      callsign: booking.callsign || null,
+      paid: booking.paid === true,
+      paidExternally: booking.paidExternally === true,
+      amountPaidCents: booking.amountPaidCents ?? null,
+      teamRole,
+    } : null,
+    from: { uid: fromUid, email: fromUser?.email || null, callsign: fromProfileSnap.data()?.callsign || booking?.callsign || null },
+    to: { email: toEmail, exists: !!toUid, uid: toUid, callsign: toProfile?.callsign || null },
+    blockers: plan.blockers,
+    warnings: plan.warnings,
+  };
+  if (!confirm) return { ok: true, preview };
+  if (plan.blockers.length) throw new HttpsError("failed-precondition", plan.blockers[0]);
+
+  let targetUid = toUid;
+  let createdAccount = false;
+  if (!targetUid) {
+    try {
+      const u = await auth.createUser({ email: toEmail, emailVerified: false, ...(newName ? { displayName: newName } : {}) });
+      targetUid = u.uid;
+      createdAccount = true;
+    } catch (err) {
+      console.error("adminMoveBooking: createUser failed:", err);
+      throw new HttpsError("unavailable", "Couldn't create an account for that email.");
+    }
+  }
+  const callsign = toProfile?.callsign || newName.split(" ")[0] || "Player";
+  const now = new Date();
+  const fromMirrorRef = db.collection("users").doc(fromUid).collection("bookings").doc(eventId);
+  const toBookingRef = eventRef.collection("bookings").doc(targetUid);
+  const toMirrorRef = db.collection("users").doc(targetUid).collection("bookings").doc(eventId);
+
+  let code;
+  try {
+    code = await db.runTransaction(async (t) => {
+      const [b, m, tb] = await Promise.all([t.get(fromBookingRef), t.get(fromMirrorRef), t.get(toBookingRef)]);
+      const again = planBookingMove({ booking: b.exists ? b.data() : null, fromUid, toUid: targetUid, toAlreadyBooked: tb.exists });
+      if (again.blockers.length) throw new HttpsError("failed-precondition", again.blockers[0]);
+      const newCode = await reserveBookingCode(t, db, eventId);
+      const bd = b.data();
+      const mirror = m.exists ? m.data() : {
+        eventId,
+        fieldId: eventData.fieldId ?? null,
+        ...(eventData.hostOwnerId ? { hostOwnerId: eventData.hostOwnerId } : {}),
+        eventTitle: eventData.title || null,
+        fieldName: eventData.fieldName || null,
+        date: eventData.date || null,
+        endDate: eventData.endDate || null,
+        bookedAt: bd.bookedAt || now,
+        paid: bd.paid === true,
+      };
+      t.set(toBookingRef, buildMovedBooking(bd, { toUid: targetUid, callsign, avatarUrl: toProfile?.avatarUrl || null, teamId: toProfile?.teamId || null, fromUid, movedAt: now }));
+      t.set(toMirrorRef, buildMovedMirror(mirror, { fromUid, movedAt: now }));
+      t.delete(fromBookingRef);
+      if (m.exists) t.delete(fromMirrorRef);
+      t.delete(db.collection("bookingCodes").doc(bookingCodeDocId(eventId, fromUid)));
+      writeBookingCode(t, db, { code: newCode, eventId, uid: targetUid, fieldId: eventData.fieldId ?? null, hostOwnerId: eventData.hostOwnerId || null, now });
+      t.set(db.collection("movedBookings").doc(movedBookingId(eventId, fromUid)), {
+        eventId, fromUid, toUid: targetUid, toEmail,
+        stripeCheckoutSessionId: bd.stripeCheckoutSessionId || null,
+        movedAt: now, movedBy: request.auth.uid, reason: reason || null,
+      });
+      t.set(db.collection("adminActions").doc(), {
+        type: "moveBooking", eventId, fromUid, fromEmail: fromUser?.email || null,
+        toUid: targetUid, toEmail, createdAccount, reason: reason || null,
+        by: request.auth.uid, at: now,
+      });
+      return newCode;
+    });
+  } catch (err) {
+    if (createdAccount) console.warn(`adminMoveBooking: move failed after creating account ${targetUid} for ${toEmail}; the empty account is left in place.`);
+    if (err instanceof HttpsError) throw err;
+    console.error("adminMoveBooking: transaction failed:", err);
+    throw new HttpsError("unavailable", "The move didn't go through. Nothing was changed.");
+  }
+
+  // Emails. A failure here doesn't undo the move; it's reported back.
+  const emails = { to: "skipped", from: "skipped" };
+  const resend = new Resend(resendApiKey.value());
+  let passwordLink = null;
+  if (createdAccount) {
+    try { passwordLink = await atlasPasswordLink(toEmail); } catch (err) { console.error("adminMoveBooking: password link failed:", err); }
+  }
+  const eventTitle = eventData.title || "your event";
+  try {
+    const m = renderMovedToEmail({ eventTitle, eventDate: formatEventDateForEmail(eventData.date, eventData.endDate), teamRole, code, passwordLink });
+    const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: toEmail, subject: m.subject, html: m.html });
+    emails.to = error ? "failed" : "sent";
+    if (error) console.error("adminMoveBooking: new-owner email failed:", error);
+  } catch (err) { emails.to = "failed"; console.error("adminMoveBooking: new-owner email failed:", err); }
+  if (fromUser?.email) {
+    try {
+      const m = renderMovedFromEmail({ eventTitle, toEmailMasked: maskMoveEmail(toEmail) });
+      const { error } = await resend.emails.send({ from: ATLAS_EMAIL_FROM, to: fromUser.email, subject: m.subject, html: m.html });
+      emails.from = error ? "failed" : "sent";
+      if (error) console.error("adminMoveBooking: previous-holder email failed:", error);
+    } catch (err) { emails.from = "failed"; console.error("adminMoveBooking: previous-holder email failed:", err); }
+  }
+  console.log(`adminMoveBooking: ${eventId} ${fromUid} -> ${targetUid} (${toEmail})${createdAccount ? " [new account]" : ""}`);
+  return { ok: true, toUid: targetUid, createdAccount, passwordLinkSent: !!passwordLink, emails };
 });
 
 // --- Check-in by code (owner app, Manual Check-In) ----------------------------
