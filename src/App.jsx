@@ -2381,9 +2381,29 @@ function ImageViewer({ src, alt = "", onClose }) {
 function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favorited, onToggleFavorite, user, profile, signature, signWaiver, dependents = [], signedDependentIds = [], signedAbsentDependentIds = [],
   venueSignature = null, signedVenueDependentIds = [], signAbsentAck,
   myBooking, myBookingLoading, whosGoing, whosGoingLoading, whosInterested, whosInterestedLoading, bookEvent, cancelBooking, createBookingCheckout,
-  fieldVouchers, redeemVoucher, teamTicketsSlot = null }) {
+  fieldVouchers, redeemVoucher, teamTicketsSlot = null, venueField = null }) {
   const { T, display, body, mono, theme } = useTheme();
   const statusLabel = field ? STATUS_LABEL[field.status] : null;
+  // Major event rules + links (2026-12-07, scope: claude/atlas-major-event-rules-links-scope.md).
+  // Field rules show too when the venue is a claimed Atlas field the event is
+  // linked to; event rules take priority where they differ.
+  const majorRules = ev.isMajor && Array.isArray(ev.rules) ? ev.rules.filter(Boolean) : [];
+  const venueRules = ev.isMajor && venueField?.ownerId && Array.isArray(venueField.rules) ? venueField.rules.filter(Boolean) : [];
+  const eventLinkPills = (() => {
+    const LABELS = { discord: "Discord", website: "Website", facebook: "Facebook", instagram: "Instagram", youtube: "YouTube" };
+    const out = [];
+    const seen = new Set();
+    for (const links of [ev.hostLinks, ev.links]) {
+      if (!links || typeof links !== "object") continue;
+      for (const key of [...Object.keys(LABELS), "other"]) {
+        const url = key === "other" ? links.other?.url : links[key];
+        if (typeof url !== "string" || !/^https?:\/\//i.test(url) || seen.has(url)) continue;
+        seen.add(url);
+        out.push({ label: key === "other" ? (links.other?.label || "Link") : LABELS[key], url });
+      }
+    }
+    return out;
+  })();
   const heroImageUrl = ev.imageUrl || field?.imageUrl || null;
   const [heroViewerOpen, setHeroViewerOpen] = useState(false);
   // isPast (calendar date) still decides how long a booked player's check-in
@@ -3170,10 +3190,42 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             )}
           </div>
 
-          {ev.hostName && (
+          {(ev.hostName || eventLinkPills.length > 0) && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Organizer</Eyebrow>
-              <div className="text-[14px] font-medium" style={{ ...body, color: T.ash }}>{ev.hostName}</div>
+              {ev.hostName && <div className="text-[14px] font-medium" style={{ ...body, color: T.ash }}>{ev.hostName}</div>}
+              {eventLinkPills.length > 0 && (
+                <div className="flex flex-wrap gap-2 mt-2">
+                  {eventLinkPills.map((l) => (
+                    <a key={l.url} href={l.url} target="_blank" rel="noreferrer noopener"
+                      className="px-3 py-1.5 text-[12px] font-semibold"
+                      style={{ ...body, border: `1px solid ${T.line}`, color: T.accent, borderRadius: T.rPill }}>
+                      {l.label}
+                    </a>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {majorRules.length > 0 && (
+            <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+              <Eyebrow>Event Rules</Eyebrow>
+              {venueRules.length > 0 && (
+                <p className="text-[11px] mb-2" style={{ ...body, color: T.ashFaint }}>Event rules take priority where they differ from the field&rsquo;s rules.</p>
+              )}
+              <ul className="text-[12px] leading-relaxed pl-4" style={{ ...body, color: T.ashDim, listStyle: "disc" }}>
+                {majorRules.map((r, i) => <li key={i}>{r}</li>)}
+              </ul>
+            </div>
+          )}
+
+          {venueRules.length > 0 && (
+            <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+              <Eyebrow>Field Rules · {venueField.name}</Eyebrow>
+              <ul className="text-[12px] leading-relaxed pl-4" style={{ ...body, color: T.ashDim, listStyle: "disc" }}>
+                {venueRules.map((r, i) => <li key={i}>{r}</li>)}
+              </ul>
             </div>
           )}
 
@@ -11600,6 +11652,7 @@ function AppShell() {
       <EventDetailScreen
         ev={activeEvent}
         field={activeField}
+        venueField={activeEvent.isMajor && activeEvent.venueLinked === true && activeEvent.venueFieldId ? fields.find((f) => f.id === activeEvent.venueFieldId) || null : null}
         fieldsLoading={fieldsLoading}
         onBack={pop}
         onOpenField={() => openField(activeField)}
