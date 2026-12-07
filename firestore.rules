@@ -1289,6 +1289,13 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Webhook payment issues (2026-12-06): paid sessions that granted
+    // nothing. Written only by stripeWebhook (Admin SDK).
+    match /paymentIssues/{issueId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
     match /playerFeedback/{feedbackId} {
       allow read: if isAdmin();
       allow write: if false;

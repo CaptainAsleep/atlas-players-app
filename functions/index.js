@@ -22,6 +22,7 @@ import { getStorage } from "firebase-admin/storage";
 import { SelectionError, resolveSelections, normalizeSelectionGroups, assertCapacity, snapshotSelections, selectionPairs } from "./selections.js";
 import { passedFeeCents as computePassedFeeCents } from "./fees.js";
 import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant } from "./skins.js";
+import { checkoutAction, paymentKindOf, paymentIssueId, paymentIssueDoc, renderPaymentIssueAlert } from "./paymentSafety.js";
 
 initializeApp();
 
@@ -2259,6 +2260,230 @@ export const bookEventWithVoucher = onCall(
   }
 );
 
+// Paid event booking: the checkout.session.completed path that used to
+// live inline in stripeWebhook (moved out 2026-12-06 so the same code runs
+// for checkout.session.async_payment_succeeded too).
+async function handleBookingPaid(db, session) {
+  const { firebaseUid: uid, eventId, fieldId, bookingFeeCents, entryPriceCents, priceTier, selectedChoiceLabel, selectedChoicePriceCents, walkOnNearField, selectedRentals, selections: selectionsMeta, attendeeDependentIds: attendeeIdsMeta, passFeeToPlayer: passFeeMeta, passedFeeCents: passedFeeMeta, guardianPlaying: guardianPlayingMeta } = session.metadata;
+  if (!uid || !eventId) {
+    console.error(`stripeWebhook: booking session ${session.id} has no uid/eventId in metadata — nothing booked.`);
+    await recordPaymentIssue(db, session, { kind: "booking", reason: "bad_metadata" });
+    return;
+  }
+  // Written by createBookingCheckout as a JSON string (Stripe
+  // metadata values are strings only) — parsed back out here the
+  // same defensive way selectedChoiceLabel/Cents are trusted:
+  // this function wrote it moments earlier off server-validated
+  // data, never anything the player's browser could shape
+  // directly, but a malformed/missing value still degrades to
+  // "no rentals" rather than failing the whole webhook.
+  let parsedRentals = [];
+  if (selectedRentals) {
+    try {
+      parsedRentals = JSON.parse(selectedRentals);
+    } catch {
+      parsedRentals = [];
+    }
+  }
+  // Party bookings: ids only came through metadata (written by
+  // createBookingCheckout off ids it had already validated). A
+  // solo booking has none, so attendeeCount stays 1.
+  let dependentIds = [];
+  if (attendeeIdsMeta) {
+    try {
+      const parsed = JSON.parse(attendeeIdsMeta);
+      if (Array.isArray(parsed)) dependentIds = parsed.filter((x) => typeof x === "string");
+    } catch {
+      dependentIds = [];
+    }
+  }
+  // Child-only booking: the parent holds no ticket of their own.
+  // Only honoured when there are children to book for.
+  const webhookGuardianPlaying = !(guardianPlayingMeta === "false" && dependentIds.length > 0);
+  // Skin add-on (2026-11-09): granted with the booking, below.
+  const skinMeta = parseSkinMetadata(session.metadata);
+  const bookedAttendeeCount = (webhookGuardianPlaying ? 1 : 0) + dependentIds.length;
+  // Payment data is untrusted until proven consistent: recompute
+  // what this session SHOULD have charged from the tickets,
+  // rentals and fee model recorded in its own metadata, and refuse
+  // to create the booking if Stripe's amount_total disagrees. Only
+  // sessions created after this shipped carry passFeeToPlayer, so
+  // any in-flight older session skips the check.
+  if (passFeeMeta != null) {
+    const expectedTotal =
+      bookedAttendeeCount * Number(entryPriceCents || 0) +
+      parsedRentals.reduce((sum, r) => sum + (typeof r.priceCents === "number" ? r.priceCents * qtyOf(r) : 0), 0) +
+      (passFeeMeta === "true" ? Number(bookingFeeCents || 0) : passFeeMeta === "split" ? Number(passedFeeMeta || 0) : 0) +
+      skinMeta.skinCents;
+    if (expectedTotal !== session.amount_total) {
+      console.error(`stripeWebhook: amount mismatch for session ${session.id} (uid ${uid}, event ${eventId}) — expected ${expectedTotal}, Stripe charged ${session.amount_total}. NO booking created; needs manual review.`);
+      await recordPaymentIssue(db, session, { kind: "booking", reason: "amount_mismatch", expectedCents: expectedTotal });
+      return;
+    }
+  }
+  // Team/role-style picks (organizer events): ids only came through
+  // metadata; labels and prices are re-derived from the event doc
+  // inside the transaction below. Malformed -> none.
+  let selectionPairsMeta = [];
+  if (selectionsMeta) {
+    try {
+      const parsed = JSON.parse(selectionsMeta);
+      if (Array.isArray(parsed)) selectionPairsMeta = parsed;
+    } catch {
+      selectionPairsMeta = [];
+    }
+  }
+  const youthFlagsById = decodeYouthFlags(session.metadata.youthFlags);
+  const dependentSnapshots = dependentIds.length
+    ? (await snapshotDependentsForWebhook(db, uid, eventId, dependentIds, webhookGuardianPlaying)).map((s) => ({ ...s, ...(youthFlagsById[s.id] || {}) }))
+    : [];
+  const eventRef = db.collection("events").doc(eventId);
+  const userBookingRef = db.collection("users").doc(uid).collection("bookings").doc(eventId);
+  const bookingRef = eventRef.collection("bookings").doc(uid);
+  const walkOnNear = walkOnNearField === "true";
+
+  // The real, authoritative check — the one in
+  // createBookingCheckout only prevents the overwhelming
+  // majority of oversells; this transaction is what actually
+  // guards against two people finishing checkout at nearly the
+  // same instant, since it's the one place that actually
+  // creates the booking record.
+  await db.runTransaction(async (t) => {
+    const [eventSnap, existingBooking, profileSnap, priorBookingsSnap] = await Promise.all([
+      t.get(eventRef),
+      t.get(bookingRef),
+      t.get(db.collection("users").doc(uid)),
+      walkOnNear ? t.get(db.collection("users").doc(uid).collection("bookings").limit(1)) : Promise.resolve(null),
+    ]);
+    if (existingBooking.exists) return; // already booked somehow — don't double up
+    // Skin add-on reads — before any write in this transaction.
+    const skinState = skinMeta.skinIds.length > 0 ? await readSkinGrantState(t, db, uid, session.id, skinMeta.skinIds) : null;
+    const eventData = eventSnap.data();
+    const profileData = profileSnap.data() || {};
+    const now = new Date();
+    // Same "confirm inside the transaction, don't trust an
+    // earlier moment" reasoning as bookFreeEvent — this is what
+    // actually decides "first-ever," not the proximity flag
+    // carried in from checkout creation, which could be minutes
+    // stale by the time payment actually completes.
+    const walkOnFields = (walkOnNear && priorBookingsSnap.empty) ? { walkOnEligible: true } : {};
+    // Check-in code: only created here, once payment is confirmed
+    // (booking data isn't trusted before the webhook). Read phase.
+    const checkInCode = await reserveBookingCode(t, db, eventId);
+    writeBookingCode(t, db, { code: checkInCode, eventId, uid, fieldId: fieldId || null, hostOwnerId: eventData?.hostOwnerId || null, now });
+
+    t.set(bookingRef, {
+      uid,
+      fieldId: fieldId || null,
+      ...(eventData?.hostOwnerId ? { hostOwnerId: eventData.hostOwnerId } : {}),
+      teamId: profileData.teamId || null,
+      callsign: profileData.callsign || "Player",
+      avatarUrl: profileData.avatarUrl || null,
+      bookedAt: now,
+      paid: true,
+      stripeCheckoutSessionId: session.id,
+      amountPaidCents: session.amount_total,
+      // Atlas's actual cut of this booking (the Stripe
+      // application_fee_amount set at checkout time in
+      // createBookingCheckout) — stored explicitly so revenue
+      // reporting (admin portal) never has to recompute the fee
+      // formula from amountPaidCents. Read straight off checkout
+      // metadata since it was already computed once, at checkout
+      // creation.
+      bookingFeeCents: bookingFeeCents != null ? Number(bookingFeeCents) : null,
+      // Split-fee Majors (2026-11-24): the part of Atlas's fee the
+      // player paid (card processing). Absent on other bookings.
+      ...(passFeeMeta === "split" ? { feeModel: "split_processing", passedFeeCents: Number(passedFeeMeta || 0) } : {}),
+      // The real ticket price this booking paid — base price +
+      // whichever Price Option was picked, excluding rentals
+      // and the platform fee. Read straight off checkout
+      // metadata (resolveEntryPrice, computed once at checkout
+      // creation) so cancellation vouchers never have to
+      // reconstruct it later from amountPaidCents.
+      entryPriceCents: entryPriceCents != null ? Number(entryPriceCents) : null,
+      // "prepay" | "day_of" on events with a day-of price, else null.
+      priceTier: priceTier || null,
+      // Which Price Options choice this player picked, if the
+      // event has that group — read straight off checkout
+      // metadata since it was already validated once, server-
+      // side, at checkout creation. Null for an event with no
+      // Price Options group at all.
+      selectedChoiceLabel: selectedChoiceLabel || null,
+      selectedChoicePriceCents: selectedChoicePriceCents != null ? Number(selectedChoicePriceCents) : null,
+      // Which rental items (if any) this player picked at
+      // checkout — [] rather than omitted when none, so the
+      // owner app's Roster screen and any future query can
+      // always assume the field is an array. amountPaidCents
+      // above already includes their cost (each rental was its
+      // own Stripe line item), so no separate rentals-total
+      // field is needed for the money side of this.
+      selectedRentals: parsedRentals,
+      // Skin add-on: what it cost (amountPaidCents above includes it)
+      // and which skins. Omitted when none, so other bookings keep
+      // exactly the shape they always had.
+      ...(skinMeta.skinCents > 0 ? { skinCents: skinMeta.skinCents, skinIds: skinMeta.skinIds } : {}),
+      // Organizer events: the full team/role snapshot. Omitted
+      // (not []) when there are none, so a field-event booking doc
+      // keeps exactly the shape it always had.
+      ...(snapshotSelections(eventData, selectionPairsMeta).length > 0 ? { selections: snapshotSelections(eventData, selectionPairsMeta) } : {}),
+      ...walkOnFields,
+      ...attendeePublicFields(profileData, dependentSnapshots, webhookGuardianPlaying),
+    });
+    writeAttendeeDetails(t, bookingRef, uid, profileData, dependentSnapshots, webhookGuardianPlaying);
+    t.set(userBookingRef, {
+      eventId,
+      fieldId: fieldId || null,
+      ...(eventData?.hostOwnerId ? { hostOwnerId: eventData.hostOwnerId } : {}),
+      eventTitle: eventData?.title || null,
+      fieldName: eventData?.fieldName || null,
+      date: eventData?.date || null,
+      endDate: eventData?.endDate || null,
+      bookedAt: now,
+      paid: true,
+      selectedChoiceLabel: selectedChoiceLabel || null,
+      ...walkOnFields,
+      ...attendeePublicFields(profileData, dependentSnapshots, webhookGuardianPlaying),
+    });
+    t.update(eventRef, { bookedCount: (eventData?.bookedCount || 0) + bookedAttendeeCount });
+    // Their rental hold becomes real booked stock now — release it.
+    if (session.metadata?.rentalHold === "true") t.delete(eventRef.collection("rentalHolds").doc(uid));
+    if (skinState) {
+      writeSkinGrant(t, db, { uid, sessionId: session.id, skinIds: skinMeta.skinIds, via: skinMeta.via, amountCents: skinMeta.skinCents, eventId, now }, skinState);
+    }
+  });
+}
+
+// Which handler grants what a paid checkout session bought.
+async function routePaidSession(db, session) {
+  switch (paymentKindOf(session)) {
+    case "skin": return handleSkinPurchasePaid(db, session);
+    case "cardPhoto": return handleCardPhotoPaid(db, session);
+    case "teamTickets": return handleTeamTicketsPaid(db, session);
+    case "booking": return handleBookingPaid(db, session);
+    default: return undefined;
+  }
+}
+
+// A payment that granted nothing: record it in paymentIssues and email
+// Michael, once per (session, reason). The doc is the source of truth; if
+// the email fails, alertSent stays false and the error is logged.
+async function recordPaymentIssue(db, session, { kind, reason, expectedCents = null, note = null }) {
+  const issue = paymentIssueDoc({ session, kind, reason, expectedCents, note });
+  const ref = db.collection("paymentIssues").doc(paymentIssueId(session.id, reason));
+  try {
+    await ref.create(issue);
+  } catch (err) {
+    if (err.code === 6) return; // already recorded (retried webhook)
+    throw err;
+  }
+  try {
+    await feedbackSender()({ to: feedback.FEEDBACK_ALERT_TO, ...renderPaymentIssueAlert(issue) });
+    await ref.update({ alertSent: true });
+  } catch (err) {
+    console.error(`payment issue alert email failed for ${ref.id}:`, err?.message || err);
+  }
+}
+
 // Real Stripe events land here, not the checkout redirect — a person can
 // land on the success_url above without payment actually having gone
 // through, so the redirect is only ever immediate visual feedback. This
@@ -2300,208 +2525,18 @@ export const stripeWebhook = onRequest(
 
     try {
       switch (event.type) {
-        case "checkout.session.completed": {
+        // Webhook payment safety (2026-12-06, code review items 1 and 2):
+        // grant only once the money has cleared. A delayed method (ACH)
+        // completes "unpaid" and is granted on async_payment_succeeded;
+        // ACH is off today, so "pending"/"failed" are insurance.
+        case "checkout.session.completed":
+        case "checkout.session.async_payment_succeeded":
+        case "checkout.session.async_payment_failed": {
           const session = event.data.object;
-          // Paid skins (2026-11-09): Appearance-screen purchases.
-          if (session.mode === "payment" && session.metadata?.kind === "skin") {
-            await handleSkinPurchasePaid(db, session);
-            break;
-          }
-          // Paid card photo changes (2026-11-26): one credit per session.
-          if (session.mode === "payment" && session.metadata?.kind === "cardPhoto") {
-            await handleCardPhotoPaid(db, session);
-            break;
-          }
-          // Team Bookings (2026-11-05): tickets bought for others. Checked
-          // first — these sessions also carry an eventId.
-          if (session.mode === "payment" && session.metadata?.kind === "teamTickets") {
-            await handleTeamTicketsPaid(db, session);
-            break;
-          }
-          // Only booking-fee checkouts carry this metadata shape.
-          if (session.mode === "payment" && session.metadata?.eventId) {
-            const { firebaseUid: uid, eventId, fieldId, bookingFeeCents, entryPriceCents, priceTier, selectedChoiceLabel, selectedChoicePriceCents, walkOnNearField, selectedRentals, selections: selectionsMeta, attendeeDependentIds: attendeeIdsMeta, passFeeToPlayer: passFeeMeta, passedFeeCents: passedFeeMeta, guardianPlaying: guardianPlayingMeta } = session.metadata;
-            // Written by createBookingCheckout as a JSON string (Stripe
-            // metadata values are strings only) — parsed back out here the
-            // same defensive way selectedChoiceLabel/Cents are trusted:
-            // this function wrote it moments earlier off server-validated
-            // data, never anything the player's browser could shape
-            // directly, but a malformed/missing value still degrades to
-            // "no rentals" rather than failing the whole webhook.
-            let parsedRentals = [];
-            if (selectedRentals) {
-              try {
-                parsedRentals = JSON.parse(selectedRentals);
-              } catch {
-                parsedRentals = [];
-              }
-            }
-            // Party bookings: ids only came through metadata (written by
-            // createBookingCheckout off ids it had already validated). A
-            // solo booking has none, so attendeeCount stays 1.
-            let dependentIds = [];
-            if (attendeeIdsMeta) {
-              try {
-                const parsed = JSON.parse(attendeeIdsMeta);
-                if (Array.isArray(parsed)) dependentIds = parsed.filter((x) => typeof x === "string");
-              } catch {
-                dependentIds = [];
-              }
-            }
-            // Child-only booking: the parent holds no ticket of their own.
-            // Only honoured when there are children to book for.
-            const webhookGuardianPlaying = !(guardianPlayingMeta === "false" && dependentIds.length > 0);
-            // Skin add-on (2026-11-09): granted with the booking, below.
-            const skinMeta = parseSkinMetadata(session.metadata);
-            const bookedAttendeeCount = (webhookGuardianPlaying ? 1 : 0) + dependentIds.length;
-            // Payment data is untrusted until proven consistent: recompute
-            // what this session SHOULD have charged from the tickets,
-            // rentals and fee model recorded in its own metadata, and refuse
-            // to create the booking if Stripe's amount_total disagrees. Only
-            // sessions created after this shipped carry passFeeToPlayer, so
-            // any in-flight older session skips the check.
-            if (passFeeMeta != null) {
-              const expectedTotal =
-                bookedAttendeeCount * Number(entryPriceCents || 0) +
-                parsedRentals.reduce((sum, r) => sum + (typeof r.priceCents === "number" ? r.priceCents * qtyOf(r) : 0), 0) +
-                (passFeeMeta === "true" ? Number(bookingFeeCents || 0) : passFeeMeta === "split" ? Number(passedFeeMeta || 0) : 0) +
-                skinMeta.skinCents;
-              if (expectedTotal !== session.amount_total) {
-                console.error(`stripeWebhook: amount mismatch for session ${session.id} (uid ${uid}, event ${eventId}) — expected ${expectedTotal}, Stripe charged ${session.amount_total}. NO booking created; needs manual review.`);
-                break;
-              }
-            }
-            // Team/role-style picks (organizer events): ids only came through
-            // metadata; labels and prices are re-derived from the event doc
-            // inside the transaction below. Malformed -> none.
-            let selectionPairsMeta = [];
-            if (selectionsMeta) {
-              try {
-                const parsed = JSON.parse(selectionsMeta);
-                if (Array.isArray(parsed)) selectionPairsMeta = parsed;
-              } catch {
-                selectionPairsMeta = [];
-              }
-            }
-            const youthFlagsById = decodeYouthFlags(session.metadata.youthFlags);
-            const dependentSnapshots = dependentIds.length
-              ? (await snapshotDependentsForWebhook(db, uid, eventId, dependentIds, webhookGuardianPlaying)).map((s) => ({ ...s, ...(youthFlagsById[s.id] || {}) }))
-              : [];
-            const eventRef = db.collection("events").doc(eventId);
-            const userBookingRef = db.collection("users").doc(uid).collection("bookings").doc(eventId);
-            const bookingRef = eventRef.collection("bookings").doc(uid);
-            const walkOnNear = walkOnNearField === "true";
-
-            // The real, authoritative check — the one in
-            // createBookingCheckout only prevents the overwhelming
-            // majority of oversells; this transaction is what actually
-            // guards against two people finishing checkout at nearly the
-            // same instant, since it's the one place that actually
-            // creates the booking record.
-            await db.runTransaction(async (t) => {
-              const [eventSnap, existingBooking, profileSnap, priorBookingsSnap] = await Promise.all([
-                t.get(eventRef),
-                t.get(bookingRef),
-                t.get(db.collection("users").doc(uid)),
-                walkOnNear ? t.get(db.collection("users").doc(uid).collection("bookings").limit(1)) : Promise.resolve(null),
-              ]);
-              if (existingBooking.exists) return; // already booked somehow — don't double up
-              // Skin add-on reads — before any write in this transaction.
-              const skinState = skinMeta.skinIds.length > 0 ? await readSkinGrantState(t, db, uid, session.id, skinMeta.skinIds) : null;
-              const eventData = eventSnap.data();
-              const profileData = profileSnap.data() || {};
-              const now = new Date();
-              // Same "confirm inside the transaction, don't trust an
-              // earlier moment" reasoning as bookFreeEvent — this is what
-              // actually decides "first-ever," not the proximity flag
-              // carried in from checkout creation, which could be minutes
-              // stale by the time payment actually completes.
-              const walkOnFields = (walkOnNear && priorBookingsSnap.empty) ? { walkOnEligible: true } : {};
-              // Check-in code: only created here, once payment is confirmed
-              // (booking data isn't trusted before the webhook). Read phase.
-              const checkInCode = await reserveBookingCode(t, db, eventId);
-              writeBookingCode(t, db, { code: checkInCode, eventId, uid, fieldId: fieldId || null, hostOwnerId: eventData?.hostOwnerId || null, now });
-
-              t.set(bookingRef, {
-                uid,
-                fieldId: fieldId || null,
-                ...(eventData?.hostOwnerId ? { hostOwnerId: eventData.hostOwnerId } : {}),
-                teamId: profileData.teamId || null,
-                callsign: profileData.callsign || "Player",
-                avatarUrl: profileData.avatarUrl || null,
-                bookedAt: now,
-                paid: true,
-                stripeCheckoutSessionId: session.id,
-                amountPaidCents: session.amount_total,
-                // Atlas's actual cut of this booking (the Stripe
-                // application_fee_amount set at checkout time in
-                // createBookingCheckout) — stored explicitly so revenue
-                // reporting (admin portal) never has to recompute the fee
-                // formula from amountPaidCents. Read straight off checkout
-                // metadata since it was already computed once, at checkout
-                // creation.
-                bookingFeeCents: bookingFeeCents != null ? Number(bookingFeeCents) : null,
-                // Split-fee Majors (2026-11-24): the part of Atlas's fee the
-                // player paid (card processing). Absent on other bookings.
-                ...(passFeeMeta === "split" ? { feeModel: "split_processing", passedFeeCents: Number(passedFeeMeta || 0) } : {}),
-                // The real ticket price this booking paid — base price +
-                // whichever Price Option was picked, excluding rentals
-                // and the platform fee. Read straight off checkout
-                // metadata (resolveEntryPrice, computed once at checkout
-                // creation) so cancellation vouchers never have to
-                // reconstruct it later from amountPaidCents.
-                entryPriceCents: entryPriceCents != null ? Number(entryPriceCents) : null,
-                // "prepay" | "day_of" on events with a day-of price, else null.
-                priceTier: priceTier || null,
-                // Which Price Options choice this player picked, if the
-                // event has that group — read straight off checkout
-                // metadata since it was already validated once, server-
-                // side, at checkout creation. Null for an event with no
-                // Price Options group at all.
-                selectedChoiceLabel: selectedChoiceLabel || null,
-                selectedChoicePriceCents: selectedChoicePriceCents != null ? Number(selectedChoicePriceCents) : null,
-                // Which rental items (if any) this player picked at
-                // checkout — [] rather than omitted when none, so the
-                // owner app's Roster screen and any future query can
-                // always assume the field is an array. amountPaidCents
-                // above already includes their cost (each rental was its
-                // own Stripe line item), so no separate rentals-total
-                // field is needed for the money side of this.
-                selectedRentals: parsedRentals,
-                // Skin add-on: what it cost (amountPaidCents above includes it)
-                // and which skins. Omitted when none, so other bookings keep
-                // exactly the shape they always had.
-                ...(skinMeta.skinCents > 0 ? { skinCents: skinMeta.skinCents, skinIds: skinMeta.skinIds } : {}),
-                // Organizer events: the full team/role snapshot. Omitted
-                // (not []) when there are none, so a field-event booking doc
-                // keeps exactly the shape it always had.
-                ...(snapshotSelections(eventData, selectionPairsMeta).length > 0 ? { selections: snapshotSelections(eventData, selectionPairsMeta) } : {}),
-                ...walkOnFields,
-                ...attendeePublicFields(profileData, dependentSnapshots, webhookGuardianPlaying),
-              });
-              writeAttendeeDetails(t, bookingRef, uid, profileData, dependentSnapshots, webhookGuardianPlaying);
-              t.set(userBookingRef, {
-                eventId,
-                fieldId: fieldId || null,
-                ...(eventData?.hostOwnerId ? { hostOwnerId: eventData.hostOwnerId } : {}),
-                eventTitle: eventData?.title || null,
-                fieldName: eventData?.fieldName || null,
-                date: eventData?.date || null,
-                endDate: eventData?.endDate || null,
-                bookedAt: now,
-                paid: true,
-                selectedChoiceLabel: selectedChoiceLabel || null,
-                ...walkOnFields,
-                ...attendeePublicFields(profileData, dependentSnapshots, webhookGuardianPlaying),
-              });
-              t.update(eventRef, { bookedCount: (eventData?.bookedCount || 0) + bookedAttendeeCount });
-              // Their rental hold becomes real booked stock now — release it.
-              if (session.metadata?.rentalHold === "true") t.delete(eventRef.collection("rentalHolds").doc(uid));
-              if (skinState) {
-                writeSkinGrant(t, db, { uid, sessionId: session.id, skinIds: skinMeta.skinIds, via: skinMeta.via, amountCents: skinMeta.skinCents, eventId, now }, skinState);
-              }
-            });
-          }
+          const action = checkoutAction(event.type, session);
+          if (action === "route") await routePaidSession(db, session);
+          else if (action === "pending") await recordPaymentIssue(db, session, { reason: "payment_pending" });
+          else if (action === "failed") await recordPaymentIssue(db, session, { reason: "async_failed" });
           break;
         }
         case "account.updated": {
@@ -5864,12 +5899,14 @@ async function handleTeamTicketsPaid(db, session) {
   const passFeeToPlayer = m.passFeeToPlayer === "true";
   if (!uid || !eventId || !Number.isInteger(quantity) || quantity < 1 || quantity > MAX_TEAM_TICKETS || !(entryPriceCents > 0)) {
     console.error(`teamTickets webhook: bad metadata on session ${session.id}`);
+    await recordPaymentIssue(db, session, { kind: "teamTickets", reason: "bad_metadata" });
     return;
   }
   // Payment data is untrusted until it adds up (project rule).
   const { totalCents, applicationFeeCents } = teamTicketTotals({ entryPriceCents, perTicketFeeCents, quantity, passFeeToPlayer });
   if (totalCents !== session.amount_total) {
     console.error(`teamTickets webhook: amount mismatch for session ${session.id} (uid ${uid}, event ${eventId}) — expected ${totalCents}, Stripe charged ${session.amount_total}. NO tickets created; needs manual review.`);
+    await recordPaymentIssue(db, session, { kind: "teamTickets", reason: "amount_mismatch", expectedCents: totalCents });
     return;
   }
   const groupRef = db.collection("teamTicketGroups").doc(session.id);
@@ -6886,6 +6923,7 @@ async function handleSkinPurchasePaid(db, session) {
   const meta = parseSkinMetadata(session.metadata);
   if (!uid || meta.skinIds.length === 0) {
     console.error(`stripeWebhook: skin session ${session.id} has no uid/skins in metadata — nothing granted.`);
+    await recordPaymentIssue(db, session, { kind: "skin", reason: "bad_metadata" });
     return;
   }
   if (session.payment_status === "unpaid") {
@@ -6894,6 +6932,7 @@ async function handleSkinPurchasePaid(db, session) {
   }
   if (meta.skinCents !== session.amount_total) {
     console.error(`stripeWebhook: skin amount mismatch for session ${session.id} (uid ${uid}) — expected ${meta.skinCents}, Stripe charged ${session.amount_total}. NOTHING granted; needs manual review.`);
+    await recordPaymentIssue(db, session, { kind: "skin", reason: "amount_mismatch", expectedCents: meta.skinCents });
     return;
   }
   await db.runTransaction(async (t) => {
@@ -7348,6 +7387,7 @@ async function handleCardPhotoPaid(db, session) {
   const uid = session.metadata?.firebaseUid;
   if (!uid) {
     console.error(`stripeWebhook: card photo session ${session.id} has no uid — nothing granted.`);
+    await recordPaymentIssue(db, session, { kind: "cardPhoto", reason: "bad_metadata" });
     return;
   }
   if (session.payment_status === "unpaid") {
@@ -7356,6 +7396,7 @@ async function handleCardPhotoPaid(db, session) {
   }
   if (session.amount_total !== cardPhotos.CARD_PHOTO_PRICE_CENTS) {
     console.error(`stripeWebhook: card photo amount mismatch for session ${session.id} (uid ${uid}) — expected ${cardPhotos.CARD_PHOTO_PRICE_CENTS}, Stripe charged ${session.amount_total}. NOTHING granted; needs manual review.`);
+    await recordPaymentIssue(db, session, { kind: "cardPhoto", reason: "amount_mismatch", expectedCents: cardPhotos.CARD_PHOTO_PRICE_CENTS });
     return;
   }
   // One credit per session; Stripe retries just hit "already exists".
