@@ -14,3 +14,7 @@ scripts/_tmp_*
 # iCloud sync duplicates ("App 2.jsx", "index 2.css", …)
 * 2.*
 scripts/_backup_*
+
+# Local-only scripts/reports with player data
+scripts/migrate-*.mjs
+scripts/*-report.md
