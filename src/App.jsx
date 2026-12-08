@@ -2488,18 +2488,26 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   // AO map first; otherwise the field's map (a Major's linked venue field).
   const mapSets = buildMapSets({ ev, field: ev.isMajor ? venueField : field, isMajor: !!ev.isMajor });
   const [mapViewerOpen, setMapViewerOpen] = useState(false);
+  // Organizer links (hostLinks) + this event's links. Where both set the
+  // same kind (e.g. Website), the event's one wins so it shows once
+  // (2026-12-08, Luke). Custom links from both are listed; links.other is
+  // the pre-2026-12-08 single custom link.
   const eventLinkPills = (() => {
     const LABELS = { discord: "Discord", website: "Website", facebook: "Facebook", instagram: "Instagram", youtube: "YouTube" };
+    const isUrl = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
+    const host = ev.hostLinks && typeof ev.hostLinks === "object" ? ev.hostLinks : {};
+    const own = ev.links && typeof ev.links === "object" ? ev.links : {};
     const out = [];
     const seen = new Set();
-    for (const links of [ev.hostLinks, ev.links]) {
-      if (!links || typeof links !== "object") continue;
-      for (const key of [...Object.keys(LABELS), "other"]) {
-        const url = key === "other" ? links.other?.url : links[key];
-        if (typeof url !== "string" || !/^https?:\/\//i.test(url) || seen.has(url)) continue;
-        seen.add(url);
-        out.push({ label: key === "other" ? (links.other?.label || "Link") : LABELS[key], url });
-      }
+    const push = (label, url) => {
+      if (!isUrl(url) || seen.has(url)) return;
+      seen.add(url);
+      out.push({ label, url });
+    };
+    for (const key of Object.keys(LABELS)) push(LABELS[key], isUrl(own[key]) ? own[key] : host[key]);
+    for (const links of [host, own]) {
+      const custom = [...(links.other?.url ? [links.other] : []), ...(Array.isArray(links.custom) ? links.custom : [])];
+      custom.forEach((l) => push(String(l?.label || "Link").slice(0, 30), l?.url));
     }
     return out;
   })();
