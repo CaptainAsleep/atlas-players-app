@@ -3,7 +3,7 @@ import {
   Compass, Heart, Calendar, Inbox, User, ChevronLeft, Share2, Users, Shield,
   Search, SlidersHorizontal, MapPin, Star, Check, Plus, Crosshair,
   ArrowRight, ChevronRight, LogOut, MessageCircle, Ticket, Radio, Camera, Phone, BadgeCheck, FileSignature, RefreshCw, Maximize2, X, TreePine, ChevronsUp, Home, Trophy, Zap, Target, Flag, Rocket, Medal, Flame,
-  Settings, ScanLine, UserPlus, Copy, Lock, Mail, Globe, Palette, AlertTriangle, ExternalLink, CalendarDays
+  Settings, ScanLine, UserPlus, Copy, Lock, Mail, Globe, Palette, AlertTriangle, ExternalLink, CalendarDays, MoreHorizontal
 } from "lucide-react";
 import { MapContainer, TileLayer, Marker, Popup, useMap } from "react-leaflet";
 import MarkerClusterGroup from "react-leaflet-cluster";
@@ -2223,7 +2223,102 @@ const guardianAbsentNoticeText = (fieldName) =>
 // pinch-zoom is unavailable — this handles pinch, pan, double-tap and
 // mouse-wheel zoom itself. Closes via the X button or Escape only (not a
 // backdrop tap) so panning around a map can't accidentally dismiss it.
-function ImageViewer({ src, alt = "", onClose }) {
+// AO / field maps (2026-12-08, project doc claude/atlas-ao-maps-scope.md).
+// mapsOf returns an owner/organizer's uploaded maps ({ id, title, path, url })
+// with anything malformed dropped. buildMapSets gives the viewer its sets in
+// display order: the event's AO map first, then the field (or, for a Major,
+// the linked venue field) map, which is reached from the ⋯ menu.
+const mapsOf = (doc) => (doc && Array.isArray(doc.maps) ? doc.maps.filter((m) => m && typeof m.url === "string" && m.url) : []);
+function buildMapSets({ ev = null, field = null, isMajor = false }) {
+  const sets = [];
+  const ao = mapsOf(ev);
+  const fm = mapsOf(field);
+  if (ao.length) sets.push({ key: "ao", label: "AO Map", menuLabel: "View AO map", maps: ao });
+  if (fm.length) sets.push({ key: "field", label: "Field Map", menuLabel: isMajor ? "View venue field map" : "View field map", maps: fm });
+  return sets;
+}
+
+// Full-screen map viewer: the banner ImageViewer (zoom/pan) plus a title,
+// previous/next when a set has more than one map, and a ⋯ menu to switch
+// to the other set. key={url} on ImageViewer resets zoom on every switch.
+function MapViewer({ sets, onClose }) {
+  const { body } = useTheme();
+  const [si, setSi] = useState(0);
+  const [mi, setMi] = useState(0);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const set = sets[si] || sets[0];
+  const list = set ? set.maps : [];
+  const idx = Math.min(mi, Math.max(0, list.length - 1));
+  const m = list[idx];
+  if (!m) return null;
+  const others = sets.map((s, i) => ({ s, i })).filter((o) => o.i !== si);
+  const circle = { background: "rgba(255,255,255,0.15)", borderRadius: 999 };
+  return (
+    <ImageViewer key={m.url} src={m.url} alt={m.title || set.label} onClose={onClose}>
+      <div className="absolute left-4 flex items-center gap-3" style={{ top: "calc(env(safe-area-inset-top, 0px) + 12px)", right: 68 }}>
+        {others.length > 0 && (
+          <div className="relative shrink-0">
+            <button onClick={() => setMenuOpen((o) => !o)} aria-label="More maps" aria-expanded={menuOpen} className="w-10 h-10 flex items-center justify-center transition-transform duration-100 active:scale-90" style={circle}>
+              <MoreHorizontal size={20} color="#FFFFFF" />
+            </button>
+            {menuOpen && (
+              <div className="absolute left-0 mt-2 py-1" style={{ background: "#1C1F24", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 12, minWidth: 210, boxShadow: "0 8px 24px rgba(0,0,0,0.5)" }}>
+                {others.map(({ s, i }) => (
+                  <button key={s.key} onClick={() => { setSi(i); setMi(0); setMenuOpen(false); }} className="block w-full text-left px-4 py-3 text-[14px]" style={{ ...body, color: "#FFFFFF" }}>
+                    {s.menuLabel}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        <div className="min-w-0">
+          <div className="text-[14px] font-semibold truncate" style={{ ...body, color: "#FFFFFF" }}>{m.title || set.label}</div>
+          <div className="text-[11px] truncate" style={{ ...body, color: "rgba(255,255,255,0.6)" }}>
+            {set.label}{list.length > 1 ? ` · ${idx + 1} of ${list.length}` : ""}
+          </div>
+        </div>
+      </div>
+      {list.length > 1 && (
+        <>
+          <button onClick={() => setMi((idx - 1 + list.length) % list.length)} aria-label="Previous map" className="absolute left-3 w-10 h-10 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ ...circle, top: "50%", marginTop: -20 }}>
+            <ChevronLeft size={22} color="#FFFFFF" />
+          </button>
+          <button onClick={() => setMi((idx + 1) % list.length)} aria-label="Next map" className="absolute right-3 w-10 h-10 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ ...circle, top: "50%", marginTop: -20 }}>
+            <ChevronRight size={22} color="#FFFFFF" />
+          </button>
+        </>
+      )}
+    </ImageViewer>
+  );
+}
+
+// The one Map card on an event or field page: thumbnail of the first map in
+// the first set, tap to open the viewer. Other maps stay behind the viewer's
+// ⋯ menu (standing "contextual menus over more options" stance).
+function MapCard({ sets, onOpen }) {
+  const { T, body } = useTheme();
+  const first = sets[0];
+  if (!first) return null;
+  const m = first.maps[0];
+  const count = first.maps.length;
+  return (
+    <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+      <Eyebrow>{first.label}</Eyebrow>
+      <button onClick={onOpen} className="relative block w-full overflow-hidden text-left" style={{ borderRadius: 8, background: T.panelAlt || T.void }} aria-label={`Open ${first.label}`}>
+        <img src={m.url} alt={m.title || first.label} className="w-full" style={{ maxHeight: 220, objectFit: "cover", display: "block" }} />
+        <div className="absolute right-2 bottom-2 w-8 h-8 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.55)", borderRadius: 999 }}>
+          <Maximize2 size={15} color="#FFFFFF" />
+        </div>
+      </button>
+      <div className="text-[12px] mt-2" style={{ ...body, color: T.ashFaint }}>
+        {m.title ? `${m.title} · ` : ""}{count > 1 ? `${count} maps · ` : ""}Tap to zoom{sets.length > 1 ? " · more in ⋯" : ""}
+      </div>
+    </div>
+  );
+}
+
+function ImageViewer({ src, alt = "", onClose, children = null }) {
   const { body } = useTheme();
   const [t, setT] = useState({ s: 1, x: 0, y: 0 });
   const [gesturing, setGesturing] = useState(false);
@@ -2357,6 +2452,7 @@ function ImageViewer({ src, alt = "", onClose }) {
       >
         <X size={20} color="#FFFFFF" />
       </button>
+      {children}
       <div
         className="flex items-center justify-between px-5 pt-3"
         style={{ paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 14px)" }}
@@ -2389,6 +2485,9 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   // linked to; event rules take priority where they differ.
   const majorRules = ev.isMajor && Array.isArray(ev.rules) ? ev.rules.filter(Boolean) : [];
   const venueRules = ev.isMajor && venueField?.ownerId && Array.isArray(venueField.rules) ? venueField.rules.filter(Boolean) : [];
+  // AO map first; otherwise the field's map (a Major's linked venue field).
+  const mapSets = buildMapSets({ ev, field: ev.isMajor ? venueField : field, isMajor: !!ev.isMajor });
+  const [mapViewerOpen, setMapViewerOpen] = useState(false);
   const eventLinkPills = (() => {
     const LABELS = { discord: "Discord", website: "Website", facebook: "Facebook", instagram: "Instagram", youtube: "YouTube" };
     const out = [];
@@ -3040,6 +3139,9 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
 
   return (
     <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+      {mapViewerOpen && mapSets.length > 0 && (
+        <MapViewer sets={mapSets} onClose={() => setMapViewerOpen(false)} />
+      )}
       {heroViewerOpen && heroImageUrl && (
         <ImageViewer src={heroImageUrl} alt={ev.title || "Event banner"} onClose={() => setHeroViewerOpen(false)} />
       )}
@@ -3207,6 +3309,8 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               )}
             </div>
           )}
+
+          <MapCard sets={mapSets} onOpen={() => setMapViewerOpen(true)} />
 
           {majorRules.length > 0 && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
@@ -3981,6 +4085,8 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
   const [showPastEvents, setShowPastEvents] = useState(false);
   const [shareState, setShareState] = useState(null);
   const [heroViewerOpen, setHeroViewerOpen] = useState(false);
+  const fieldMapSets = buildMapSets({ field });
+  const [mapViewerOpen, setMapViewerOpen] = useState(false);
   const handleShare = async () => {
     const fieldShareUrl = field?.id ? `https://playerapp.airsoftatlas.app/?field=${field.id}` : undefined;
     const result = await shareContent(field?.name, `${field?.name}${field?.city ? ` — ${field.city}` : ""}.`, fieldShareUrl);
@@ -4049,6 +4155,9 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
 
   return (
     <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+      {mapViewerOpen && fieldMapSets.length > 0 && (
+        <MapViewer sets={fieldMapSets} onClose={() => setMapViewerOpen(false)} />
+      )}
       {heroViewerOpen && field.imageUrl && (
         <ImageViewer src={field.imageUrl} alt={field.name || "Field banner"} onClose={() => setHeroViewerOpen(false)} />
       )}
@@ -4140,6 +4249,8 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
           )}
 
           <FieldFacts field={field} />
+
+          <MapCard sets={fieldMapSets} onOpen={() => setMapViewerOpen(true)} />
 
           <FieldPatchStrip rows={fieldPatchRows} signedIn={signedIn} />
 

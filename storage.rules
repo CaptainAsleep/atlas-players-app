@@ -154,6 +154,37 @@ service firebase.storage {
                    && request.resource.contentType.matches('image/.*');
     }
 
+    // AO / field maps (2026-12-08, project doc claude/atlas-ao-maps-scope.md).
+    // Public read like banners. Same ownership checks as fieldGallery,
+    // eventBanners and hostEventBanners. Same 5MB / image-only limits.
+    match /fieldMaps/{fieldId}/{fileName} {
+      allow read: if true;
+      allow delete: if request.auth != null
+                   && firestore.get(/databases/(default)/documents/fields/$(fieldId)).data.ownerId == request.auth.uid;
+      allow create, update: if request.auth != null
+                   && firestore.get(/databases/(default)/documents/fields/$(fieldId)).data.ownerId == request.auth.uid
+                   && request.resource.size < 5 * 1024 * 1024
+                   && request.resource.contentType.matches('image/.*');
+    }
+
+    match /eventMaps/{fieldId}/{eventId}/{fileName} {
+      allow read: if true;
+      allow delete: if request.auth != null
+                   && firestore.get(/databases/(default)/documents/fields/$(fieldId)).data.ownerId == request.auth.uid;
+      allow create, update: if request.auth != null
+                   && firestore.get(/databases/(default)/documents/fields/$(fieldId)).data.ownerId == request.auth.uid
+                   && request.resource.size < 5 * 1024 * 1024
+                   && request.resource.contentType.matches('image/.*');
+    }
+
+    match /hostEventMaps/{ownerUid}/{eventId}/{fileName} {
+      allow read: if true;
+      allow delete: if request.auth != null && request.auth.uid == ownerUid;
+      allow create, update: if request.auth != null && request.auth.uid == ownerUid
+                   && request.resource.size < 5 * 1024 * 1024
+                   && request.resource.contentType.matches('image/.*');
+    }
+
     match /achievementPatches/{fileName} {
       // The admin-only achievement catalog's artwork — public read, no
       // client write at all. Uploaded only via the seed script, same
