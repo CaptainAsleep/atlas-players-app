@@ -1008,7 +1008,7 @@ export const createBookingCheckout = onCall(
           quantity: 1,
         })) : []),
         ...(splitPassedCents > 0 ? [{
-          price_data: { currency: "usd", product_data: { name: "Card payment processing", description: "Covers card payment processing for your tickets." }, unit_amount: splitPassedCents },
+          price_data: { currency: "usd", product_data: { name: "Processing fee", description: "Covers card payment processing for your tickets." }, unit_amount: splitPassedCents },
           quantity: 1,
         }] : []),
       ],
