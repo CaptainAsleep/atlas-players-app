@@ -19,7 +19,9 @@ import path from "node:path";
 import { Resend } from "resend";
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
 import { getStorage } from "firebase-admin/storage";
-import { SelectionError, resolveSelections, normalizeSelectionGroups, assertCapacity, snapshotSelections, selectionPairs } from "./selections.js";
+import { SelectionError, resolveSelections, normalizeSelectionGroups, assertCapacity, assertCapacityForTickets, snapshotSelections, selectionPairs } from "./selections.js";
+import { TicketError, readTicketRequest, attendeeShape, roleKeysOf, resolveTicketAddons, ticketFees, ticketLineItems } from "./tickets.js";
+import { RegistrationError, checkTicketAnswers, registrationHasRequired } from "./registration.js";
 import { passedFeeCents as computePassedFeeCents } from "./fees.js";
 import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant } from "./skins.js";
 import { checkoutAction, paymentKindOf, paymentIssueId, paymentIssueDoc, renderPaymentIssueAlert } from "./paymentSafety.js";
@@ -760,6 +762,9 @@ function writeAttendeeDetails(t, bookingRef, uid, profileData, dependents, guard
 function resolveVoucherAmountCents(booking, passFeeToPlayer) {
   // x attendeeCount: a party's voucher is worth every ticket they paid for
   // (missing attendeeCount = a solo booking = 1).
+  // Per-ticket bookings (Phase B) store the tickets' sum — prices can differ
+  // by ticket, so entryPriceCents x heads would be wrong (or null).
+  if (typeof booking.ticketsTotalCents === "number") return booking.ticketsTotalCents;
   if (typeof booking.entryPriceCents === "number") return booking.entryPriceCents * Math.max(1, booking.attendeeCount || 1);
   const feeCents = typeof booking.bookingFeeCents === "number" ? booking.bookingFeeCents : 0;
   const rentalsCents = (booking.selectedRentals || []).reduce(
@@ -802,6 +807,146 @@ function isNearField(location, fieldData) {
   if (!location || typeof location.lat !== "number" || typeof location.lng !== "number") return false;
   if (typeof fieldData?.lat !== "number" || typeof fieldData?.lng !== "number") return false;
   return distanceMilesServer(location.lat, location.lng, fieldData.lat, fieldData.lng) <= WALK_ON_RADIUS_MILES;
+}
+
+// --- Per-ticket purchases (Phase B, 2026-12-08) -------------------------------
+// Plan: claude/atlas-phase-b-app-checkout-plan.md. The app sends
+// `attendees: [{ key: "self" | childId, selections, addons, answers }]` for
+// Majors; each ticket gets its own team/role, price, add-ons and answers.
+// Pure logic lives in tickets.js / registration.js (tested). Picks and
+// answers are too big for Stripe metadata, so the paid path saves them in
+// checkoutDrafts/{id} first; the webhook reads the draft.
+
+function ticketHttpsError(err) {
+  if (err instanceof TicketError || err instanceof RegistrationError) return new HttpsError("invalid-argument", err.message);
+  if (err instanceof SelectionError) return new HttpsError(err.code, err.message);
+  return err;
+}
+
+// An older app (no `attendees`) can't answer questions, so it can't book an
+// event that asks required ones.
+function assertRegistrationClient(eventData, ticketReq) {
+  if (!ticketReq && registrationHasRequired(eventData?.registration)) {
+    throw new HttpsError("failed-precondition", "Update Atlas to book this event: it has questions to answer when you book. Close and reopen the app to update.");
+  }
+}
+
+// Validates a whole per-ticket purchase: who's coming (resolveAttendees, as
+// every path), each ticket's picks and price, add-ons, and answers.
+async function resolveTicketPurchase(db, { uid, eventId, eventData, fieldData, tickets, data, profileData }) {
+  const shape = attendeeShape(tickets);
+  const attendees = await resolveAttendees(db, { uid, eventId, eventData, fieldData, profileData, dependentIds: shape.dependentIds, guardianPlaying: shape.guardianPlaying, ...readYouthAcks(data) });
+  const groups = normalizeSelectionGroups(eventData);
+  const depById = Object.fromEntries(attendees.dependents.map((d) => [d.id, d]));
+  const nameOf = (t) => (t.key === "self" ? "Your ticket" : `${depById[t.key]?.callsign || "A child"}'s ticket`);
+  try {
+    const priced = tickets.map((t) => {
+      const r = resolveEntryPrice(eventData, null, t.selections, fieldData);
+      return { ...t, resolved: r.resolved, selections: r.selections, entryPriceCents: r.entryPriceCents, priceTier: r.priceTier, label: r.selectedChoice?.label || "", roleKeys: roleKeysOf(groups, r.selections) };
+    });
+    const addons = resolveTicketAddons(fieldData?.rentals, priced.map((t) => ({ key: t.key, roleKeys: t.roleKeys, addons: t.addons })));
+    const reg = eventData.registration || null;
+    for (const t of priced) {
+      const r = checkTicketAnswers(reg, { app: true, roleKeys: t.roleKeys, addonIds: (addons.perTicket[t.key] || []).map((a) => a.id), answers: t.answers });
+      if (r.missing.length) {
+        throw new HttpsError("failed-precondition", `${nameOf(t)}: ${r.missing.length} required question${r.missing.length === 1 ? "" : "s"} still need${r.missing.length === 1 ? "s" : ""} an answer.`);
+      }
+      t.cleanAnswers = r.answers;
+      t.addonDetails = addons.perTicket[t.key] || [];
+      t.kind = t.key === "self" ? "adult" : "minor";
+      t.callsign = t.key === "self" ? null : depById[t.key]?.callsign || "Child";
+    }
+    const entries = priced.map((t) => t.entryPriceCents);
+    const uniform = entries.every((e) => e === entries[0]);
+    return {
+      attendees,
+      tickets: priced,
+      entries,
+      addons,
+      uniformEntryCents: uniform ? entries[0] : null,
+      ticketsTotalCents: entries.reduce((a, b) => a + b, 0),
+      priceTier: priced[0].priceTier,
+      // Older readers show one label per booking: the booker's own picks
+      // (or the first ticket's on a child-only booking).
+      summaryChoice: priced[0].label ? { label: priced[0].label, priceCents: priced[0].entryPriceCents } : null,
+    };
+  } catch (err) {
+    throw ticketHttpsError(err);
+  }
+}
+
+// Hard per-choice caps for a per-ticket purchase (reads bookings only when a
+// picked choice is capped). Pass `t` inside a transaction.
+async function assertTicketCapacity(eventRef, eventData, purchase, t) {
+  const groups = normalizeSelectionGroups(eventData);
+  const capped = purchase.tickets.some((tk) => tk.selections.some((s) => typeof groups.find((g) => g.id === s.groupId)?.choices.find((c) => c.id === s.choiceId)?.capacity === "number"));
+  if (!capped) return;
+  const col = eventRef.collection("bookings");
+  const snap = await (t ? t.get(col) : col.get());
+  try {
+    assertCapacityForTickets(eventData, purchase.tickets.map((tk) => tk.resolved), snap.docs.map((d) => d.data()));
+  } catch (err) {
+    throw ticketHttpsError(err);
+  }
+}
+
+// What the booking doc stores per ticket (public booking doc: no answers,
+// no names beyond callsigns — answers go to the registrations collection).
+function attendeePicksFor(purchaseTickets, eventData) {
+  return purchaseTickets.map((t) => ({
+    key: t.key,
+    kind: t.kind,
+    ...(t.callsign ? { callsign: t.callsign } : {}),
+    selections: snapshotSelections(eventData, selectionPairs(t.selections)),
+    addons: (t.addonDetails || []).map((a) => ({ id: a.id, name: a.name, priceCents: a.priceCents, qty: a.qty })),
+    entryPriceCents: t.entryPriceCents,
+  }));
+}
+
+// One registrations doc per ticket: events/{eventId}/registrations/{uid}_{key}.
+// Private (firestore.rules): the account, the organizer, crew on the day.
+function writeRegistrations(t, eventRef, { uid, eventId, eventData, tickets, now, source }) {
+  for (const tk of tickets) {
+    t.set(eventRef.collection("registrations").doc(`${uid}_${tk.key}`), {
+      uid, eventId, key: tk.key, kind: tk.kind,
+      ...(tk.callsign ? { callsign: tk.callsign } : {}),
+      answers: tk.cleanAnswers || {},
+      answeredAt: now,
+      editedAt: null,
+      source,
+      // For the 6-month deletion job.
+      eventEndDate: eventData.endDate || eventData.date || null,
+    });
+  }
+}
+
+// Booking-doc fields for a per-ticket purchase, rebuilt from its checkout
+// draft. Labels and prices are re-derived from the event doc, add-on names
+// and prices from the booking's own rental lines.
+function draftBookingFields(draft, eventData, parsedRentals, ticketsTotalMeta) {
+  const byId = new Map((parsedRentals || []).map((r) => [r.id, r]));
+  const attendeePicks = draft.tickets.map((d) => ({
+    key: d.key,
+    kind: d.kind,
+    ...(d.callsign ? { callsign: d.callsign } : {}),
+    selections: snapshotSelections(eventData, d.selections),
+    addons: (d.addons || []).map((a) => ({ id: a.id, name: byId.get(a.id)?.name || "", priceCents: byId.get(a.id)?.priceCents || 0, qty: a.qty })),
+    entryPriceCents: d.entryPriceCents,
+  }));
+  const first = attendeePicks[0]?.selections || [];
+  return {
+    attendeePicks,
+    ticketsTotalCents: Number(ticketsTotalMeta) || attendeePicks.reduce((s, p) => s + (p.entryPriceCents || 0), 0),
+    ...(first.length > 0 ? { selections: first } : {}),
+  };
+}
+
+// Stable id for a checkout draft: the same purchase (same tickets, picks,
+// add-ons, answers) always gets the same id, so a repeat tap reuses the same
+// Stripe session (idempotency key), and any change gets a fresh one.
+function checkoutDraftId(uid, eventId, priceTier, tickets) {
+  const canon = JSON.stringify({ uid, eventId, priceTier: priceTier || null, t: tickets.map((t) => [t.key, selectionPairs(t.selections), (t.addonDetails || []).map((a) => [a.id, a.qty]), t.cleanAnswers || {}]) });
+  return `${eventId}_${createHash("sha256").update(canon).digest("hex").slice(0, 24)}`;
 }
 
 export const createBookingCheckout = onCall(
@@ -867,26 +1012,56 @@ export const createBookingCheckout = onCall(
       throw new HttpsError("failed-precondition", "This field hasn't finished payment setup yet.");
     }
 
-    const attendees = await resolveAttendees(db, { uid, eventId, eventData, fieldData, dependentIds: request.data?.attendeeDependentIds, guardianPlaying: readGuardianPlaying(request.data), ...readYouthAcks(request.data) });
+    // Phase B (2026-12-08): a per-ticket purchase (Majors) — each ticket its
+    // own team/role, price, add-ons and answers. An older app sends no
+    // `attendees` and keeps the single-pick path, unless the event asks
+    // required questions (then it's told to update).
+    let ticketReq;
+    try {
+      ticketReq = readTicketRequest(request.data);
+    } catch (err) {
+      throw ticketHttpsError(err);
+    }
+    if (ticketReq && !isMajor) throw new HttpsError("invalid-argument", "Per-ticket booking is only for Major events.");
+    assertRegistrationClient(eventData, ticketReq);
+    const purchase = ticketReq ? await resolveTicketPurchase(db, { uid, eventId, eventData, fieldData, tickets: ticketReq, data: request.data }) : null;
+    const attendees = purchase
+      ? purchase.attendees
+      : await resolveAttendees(db, { uid, eventId, eventData, fieldData, dependentIds: request.data?.attendeeDependentIds, guardianPlaying: readGuardianPlaying(request.data), ...readYouthAcks(request.data) });
     const attendeeCount = attendees.attendeeCount;
-    const { entryPriceCents, selectedChoice, selections, resolved, priceTier } = resolveEntryPrice(eventData, request.data?.selectedChoiceId, request.data?.selections, fieldData);
+    const single = purchase ? null : resolveEntryPrice(eventData, request.data?.selectedChoiceId, request.data?.selections, fieldData);
+    // Per-ticket purchases with mixed prices have no single entry price
+    // (null); ticketsTotalCents carries the sum.
+    const entryPriceCents = purchase ? purchase.uniformEntryCents : single.entryPriceCents;
+    const selectedChoice = purchase ? purchase.summaryChoice : single.selectedChoice;
+    const selections = purchase ? [] : single.selections;
+    const priceTier = purchase ? purchase.priceTier : single.priceTier;
     // Hard cap on team/role-style choices, checked before any Stripe call.
     // (The paid webhook can't reject, so two near-simultaneous checkouts for
     // the last seat can both land — a known, accepted 1–2 head overshoot.)
-    await assertSelectionCapacity(eventRef, eventData, resolved, attendeeCount);
+    if (purchase) await assertTicketCapacity(eventRef, eventData, purchase);
+    else await assertSelectionCapacity(eventRef, eventData, single.resolved, attendeeCount);
     let rentalPicks;
-    try {
-      rentalPicks = normalizeRentalPicks(request.data?.selectedRentals, request.data?.selectedRentalIds);
-    } catch (err) {
-      throw new HttpsError("invalid-argument", err.message);
+    if (purchase) {
+      rentalPicks = purchase.addons.combined.map((r) => ({ id: r.id, qty: r.qty }));
+    } else {
+      try {
+        rentalPicks = normalizeRentalPicks(request.data?.selectedRentals, request.data?.selectedRentalIds);
+      } catch (err) {
+        throw new HttpsError("invalid-argument", err.message);
+      }
     }
-    const { rentalsCents, selectedRentalDetails } = resolveRentalsTotal(fieldData, rentalPicks, attendeeCount);
+    const { rentalsCents, selectedRentalDetails } = purchase
+      ? { rentalsCents: purchase.addons.rentalsCents, selectedRentalDetails: purchase.addons.combined }
+      : resolveRentalsTotal(fieldData, rentalPicks, attendeeCount);
+    const ticketsTotalCents = purchase ? purchase.ticketsTotalCents : entryPriceCents * attendeeCount;
     // Combined, not entry-only — this is what lets a free event become a
     // real checkout the moment a paid rental is added, and what makes
     // Atlas's platform fee below grow with rentals the same way it
-    // already does with Price Options.
-    const chargeableCents = entryPriceCents + rentalsCents;
-    if (!chargeableCents || chargeableCents <= 0) {
+    // already does with Price Options. (Per-ticket: the last ticket's price
+    // + add-ons; the other tickets carry their own fee.)
+    const chargeableCents = purchase ? purchase.entries[purchase.entries.length - 1] + rentalsCents : entryPriceCents + rentalsCents;
+    if (purchase ? ticketsTotalCents + rentalsCents <= 0 : (!chargeableCents || chargeableCents <= 0)) {
       throw new HttpsError("failed-precondition", "This event doesn't have a valid price set.");
     }
 
@@ -908,7 +1083,10 @@ export const createBookingCheckout = onCall(
     // the math sane rather than throwing if that ever changes).
     // Total fee across all N tickets (see computeBookingFeeCents) — this is
     // also exactly what goes on application_fee_amount below.
-    const { perTicketFeeCents, bookingFeeCents } = computeBookingFeeCents(entryPriceCents, chargeableCents, attendeeCount, isMajor);
+    const purchaseFees = purchase ? ticketFees({ entries: purchase.entries, rentalsCents, uncapped: isMajor }) : null;
+    const { perTicketFeeCents, bookingFeeCents } = purchase
+      ? { perTicketFeeCents: null, bookingFeeCents: purchaseFees.bookingFeeCents }
+      : computeBookingFeeCents(entryPriceCents, chargeableCents, attendeeCount, isMajor);
     // Paid skins add-on (2026-11-09, functions/skins.js). Priced here from
     // the server catalog and what the player already owns — never from the
     // client. The skin money goes to Atlas: it's added to
@@ -938,9 +1116,9 @@ export const createBookingCheckout = onCall(
     // player's share (card processing) is its own line item. Pass and
     // absorb build exactly the same line items as before.
     const splitFee = isMajor && majorFeeModel(eventData) === "split_processing";
-    const splitPassedCents = splitFee
-      ? computePassedFeeCents({ model: "split_processing", entryPriceCents, chargeableCents, attendeeCount, uncapped: true, bookingFeeCents })
-      : 0;
+    const splitPassedCents = !splitFee ? 0 : purchase
+      ? purchaseFees.splitPassedCents
+      : computePassedFeeCents({ model: "split_processing", entryPriceCents, chargeableCents, attendeeCount, uncapped: true, bookingFeeCents });
     // Only the entry line item's own price carries the fee (exactly as
     // before) — a rental's cost is a real, hard cost, never something an
     // owner "absorbs" the way Atlas's own fee can be. Each rental gets its
@@ -951,17 +1129,39 @@ export const createBookingCheckout = onCall(
     // The last (or only) ticket carries the rentals' share of the fee, so a
     // solo booking's line is identical to before. For N > 1, the other N-1
     // tickets go on one extra line at entry + their own per-ticket fee.
-    const entryLineItemCents = passFeeToPlayer ? entryPriceCents + computeStandardFee(chargeableCents, isMajor) : entryPriceCents;
+    const entryLineItemCents = purchase ? null : passFeeToPlayer ? entryPriceCents + computeStandardFee(chargeableCents, isMajor) : entryPriceCents;
     const ticketProductData = {
       name: eventData.title,
       description: selectedChoice
         ? `Entry to ${eventData.title} at ${eventData.fieldName || fieldData.name} — ${selectedChoice.label}`
         : `Entry to ${eventData.title} at ${eventData.fieldName || fieldData.name}`,
     };
-    const extraTicketUnitCents = passFeeToPlayer ? entryPriceCents + perTicketFeeCents : entryPriceCents;
-    const extraTicketLineItems = attendeeCount > 1 && extraTicketUnitCents > 0
+    const extraTicketUnitCents = purchase ? 0 : passFeeToPlayer ? entryPriceCents + perTicketFeeCents : entryPriceCents;
+    const extraTicketLineItems = !purchase && attendeeCount > 1 && extraTicketUnitCents > 0
       ? [{ price_data: { currency: "usd", product_data: ticketProductData, unit_amount: extraTicketUnitCents }, quantity: attendeeCount - 1 }]
       : [];
+    // Per-ticket: one line per distinct (price, picks), the last ticket on its
+    // own line (it carries the add-ons' share of the fee). The fee rides on
+    // the ticket lines when it's passed to the player, as above.
+    const ticketLines = !purchase ? null : ticketLineItems({
+      entries: purchase.entries,
+      labels: purchase.tickets.map((t) => t.label),
+      perTicketFees: purchaseFees.perTicketFees,
+      passFee: passFeeToPlayer,
+    }).map((l) => ({
+      price_data: {
+        currency: "usd",
+        product_data: {
+          name: eventData.title,
+          description: l.label
+            ? `Entry to ${eventData.title} at ${eventData.fieldName || fieldData.name} — ${l.label}`
+            : `Entry to ${eventData.title} at ${eventData.fieldName || fieldData.name}`,
+        },
+        unit_amount: l.unitCents,
+      },
+      quantity: l.quantity,
+    }));
+    const draftId = purchase ? checkoutDraftId(uid, eventId, priceTier, purchase.tickets) : null;
 
     // A deterministic key, not a random one — the whole point is that a
     // second call for the same player + event (impatient re-tap after the
@@ -977,6 +1177,7 @@ export const createBookingCheckout = onCall(
       mode: "payment",
       customer_email: request.auth.token?.email,
       line_items: [
+        ...(purchase ? ticketLines : [
         ...extraTicketLineItems,
         {
           price_data: {
@@ -991,10 +1192,13 @@ export const createBookingCheckout = onCall(
           },
           quantity: 1,
         },
+        ]),
         // One line item per selected rental, itemized on the receipt at
         // its own real price — see resolveRentalsTotal above for where
         // that price actually comes from (never the client).
-        ...selectedRentalDetails.map((r) => ({
+        // Free add-ons (e.g. Blank Fire) are recorded on the booking but are
+        // never a Stripe line (Stripe can't take a $0 item).
+        ...selectedRentalDetails.filter((r) => r.priceCents > 0).map((r) => ({
           price_data: {
             currency: "usd",
             product_data: { name: `Rental: ${r.name}` },
@@ -1043,7 +1247,11 @@ export const createBookingCheckout = onCall(
         // webhook below and stored on the booking doc so a future
         // cancellation voucher (resolveVoucherAmountCents) never has to
         // reverse-engineer this out of amountPaidCents.
-        entryPriceCents: String(entryPriceCents),
+        // Mixed-price per-ticket purchases have no single entry price.
+        ...(entryPriceCents != null ? { entryPriceCents: String(entryPriceCents) } : {}),
+        // Per-ticket purchases: the tickets' sum (the webhook's total check
+        // uses it) and the draft holding each ticket's picks and answers.
+        ...(purchase ? { ticketsTotalCents: String(ticketsTotalCents), draftId } : {}),
         // "prepay" | "day_of" — only on events with a day-of price.
         ...(priceTier ? { priceTier } : {}),
         ...(selectedChoice ? { selectedChoiceLabel: String(selectedChoice.label).slice(0, 450), selectedChoicePriceCents: String(selectedChoice.priceCents) } : {}),
@@ -1081,6 +1289,9 @@ export const createBookingCheckout = onCall(
     // The price tier is part of the key so a checkout opened before the
     // day-of price kicks in can never be handed back after it does.
     let idempotencyKey = `booking-checkout:${eventId}:${uid}${priceTier ? `:${priceTier}` : ""}`;
+    // Per-ticket: changed picks/answers are a different purchase, so a
+    // different key (the draft id is derived from them).
+    if (draftId) idempotencyKey = `${idempotencyKey}:t:${draftId.slice(-12)}`;
     // A changed skin pick is a different request, so it gets its own key
     // rather than tripping the mismatch-and-retry path below.
     if (skinPriced) idempotencyKey = `${idempotencyKey}:${skinKeyPart(skinReq)}`;
@@ -1112,11 +1323,12 @@ export const createBookingCheckout = onCall(
         const mine = holds.find((h) => h.uid === uid);
         // Same picks, still-live hold = a re-tap/relaunch: keep it (and its
         // session) instead of starting a second one.
-        if (mine && mine.expiresAtMs > nowMs && samePicks(mine.items, rentalPicks) && (mine.skinsKey || "") === skinKeyPart(skinReq)) {
+        if (mine && mine.expiresAtMs > nowMs && samePicks(mine.items, rentalPicks) && (mine.skinsKey || "") === skinKeyPart(skinReq) && (mine.draftId || "") === (draftId || "")) {
           return { expiresAtMs: mine.expiresAtMs, existingSessionId: mine.sessionId || null, isNew: false, previousSessionId: null };
         }
         const expiresAtMs = nowMs + RENTAL_HOLD_MS;
-        t.set(holdRef, { uid, items: rentalPicks, skinsKey: skinKeyPart(skinReq), expiresAt: new Date(expiresAtMs), createdAt: new Date(nowMs), sessionId: null });
+        // draftId: per-ticket purchases — changed picks/answers mean a new session.
+        t.set(holdRef, { uid, items: rentalPicks, skinsKey: skinKeyPart(skinReq), ...(draftId ? { draftId } : {}), expiresAt: new Date(expiresAtMs), createdAt: new Date(nowMs), sessionId: null });
         return { expiresAtMs, existingSessionId: null, isNew: true, previousSessionId: mine?.sessionId || null };
       });
       holdIsNew = hold.isNew;
@@ -1162,6 +1374,22 @@ export const createBookingCheckout = onCall(
     // expire with their short hold, and their Stripe idempotency key is tied
     // to that expiry.
     if (sessionParams.metadata?.rentalHold !== "true") clampExpiryToSalesCutoff(sessionParams, eventData, fieldData);
+
+    // Per-ticket: save the picks and answers before the session exists (the
+    // webhook reads them by draftId). Same content -> same doc.
+    if (purchase) {
+      await db.collection("checkoutDrafts").doc(draftId).set({
+        uid, eventId,
+        tickets: purchase.tickets.map((t) => ({
+          key: t.key, kind: t.kind, callsign: t.callsign || null,
+          selections: selectionPairs(t.selections),
+          addons: (t.addonDetails || []).map((a) => ({ id: a.id, qty: a.qty })),
+          answers: t.cleanAnswers || {},
+          entryPriceCents: t.entryPriceCents,
+        })),
+        createdAt: new Date(),
+      });
+    }
 
     let session;
     try {
@@ -1301,13 +1529,27 @@ export const bookFreeEvent = onCall(
     await assertBookerWaivers(db, uid, eventId, eventData);
 
     // Field resolved first — its state decides whether the day-of price applies.
-    const { fieldData, ownerId } = await resolveEventHost(db, eventData);
-    const { entryPriceCents, selectedChoice, selections, resolved } = resolveEntryPrice(eventData, request.data?.selectedChoiceId, request.data?.selections, fieldData);
+    const { fieldData, ownerId, isMajor } = await resolveEventHost(db, eventData);
+    // Phase B: per-ticket purchase (Majors) — same request shape as checkout.
+    let ticketReq;
+    try {
+      ticketReq = readTicketRequest(request.data);
+    } catch (err) {
+      throw ticketHttpsError(err);
+    }
+    if (ticketReq && !isMajor) throw new HttpsError("invalid-argument", "Per-ticket booking is only for Major events.");
+    assertRegistrationClient(eventData, ticketReq);
+    const profileSnap = await db.collection("users").doc(uid).get();
+    const profileData = profileSnap.data() || {};
+    const purchase = ticketReq ? await resolveTicketPurchase(db, { uid, eventId, eventData, fieldData, tickets: ticketReq, data: request.data, profileData }) : null;
+    const single = purchase ? null : resolveEntryPrice(eventData, request.data?.selectedChoiceId, request.data?.selections, fieldData);
+    const { selectedChoice, selections, resolved } = single || { selectedChoice: purchase.summaryChoice, selections: [], resolved: null };
     // The real backstop: if this event (plus whatever was picked) isn't
     // actually free, this is the wrong function to have called —
     // createBookingCheckout is. A well-behaved client never reaches this
-    // with a paid total; this is what stops a misbehaving one.
-    if (entryPriceCents > 0) {
+    // with a paid total; this is what stops a misbehaving one. (Per-ticket:
+    // every ticket and every add-on must be free.)
+    if (purchase ? purchase.ticketsTotalCents + purchase.addons.rentalsCents > 0 : single.entryPriceCents > 0) {
       throw new HttpsError("failed-precondition", "This event requires payment — use checkout instead.");
     }
 
@@ -1320,13 +1562,13 @@ export const bookFreeEvent = onCall(
       throw new HttpsError("failed-precondition", "This field hasn't been claimed by an owner yet, so bookings aren't available.");
     }
 
-    const profileSnap = await db.collection("users").doc(uid).get();
-    const profileData = profileSnap.data() || {};
     const choiceFields = {
       ...(selectedChoice ? { selectedChoiceLabel: selectedChoice.label } : {}),
       ...(selections.length > 0 ? { selections } : {}),
     };
-    const attendees = await resolveAttendees(db, { uid, eventId, eventData, fieldData, profileData, dependentIds: request.data?.attendeeDependentIds, guardianPlaying: readGuardianPlaying(request.data), ...readYouthAcks(request.data) });
+    const attendees = purchase
+      ? purchase.attendees
+      : await resolveAttendees(db, { uid, eventId, eventData, fieldData, profileData, dependentIds: request.data?.attendeeDependentIds, guardianPlaying: readGuardianPlaying(request.data), ...readYouthAcks(request.data) });
     const attendeeCount = attendees.attendeeCount;
 
     // Walk-On Survivor: earned by creating an account and completing a
@@ -1362,7 +1604,22 @@ export const bookFreeEvent = onCall(
       // A capped team/role choice IS a hard cap, re-checked here against
       // the current bookings (a read, so it sits before the writes below).
       const freshEventData = freshEventSnap.data();
-      await assertSelectionCapacity(eventRef, freshEventData, resolved, attendeeCount, t);
+      if (purchase) await assertTicketCapacity(eventRef, freshEventData, purchase, t);
+      else await assertSelectionCapacity(eventRef, freshEventData, resolved, attendeeCount, t);
+      // Free add-ons with a stock count (rare) — same count as checkout's
+      // hold: confirmed bookings + other players' live holds. A read, so
+      // before the writes.
+      const freeAddons = purchase ? purchase.addons.combined : [];
+      const catalog = Array.isArray(fieldData.rentals) ? fieldData.rentals : [];
+      if (freeAddons.some((p) => stockOf(catalog.find((r) => r.id === p.id)) != null)) {
+        const [bSnap, hSnap] = await Promise.all([t.get(eventRef.collection("bookings")), t.get(eventRef.collection("rentalHolds"))]);
+        const holds = hSnap.docs.map((d) => ({ ...d.data(), uid: d.id, expiresAtMs: d.data().expiresAt?.toMillis?.() ?? 0 }));
+        try {
+          assertRentalStock(catalog, freeAddons.map((r) => ({ id: r.id, qty: r.qty })), countBookedRentals(bSnap.docs.map((d) => d.data())), countHeldRentals(holds, Date.now(), uid));
+        } catch (err) {
+          throw new HttpsError("failed-precondition", err.message);
+        }
+      }
       // Re-confirmed inside the transaction rather than trusted from a
       // check earlier in the function — this is what actually stops two
       // simultaneous first bookings (two tabs, say) from both counting as
@@ -1383,10 +1640,18 @@ export const bookFreeEvent = onCall(
         avatarUrl: profileData.avatarUrl || null,
         bookedAt: now,
         ...choiceFields,
+        // Per-ticket: each ticket's picks (capacity counts these), $0 total,
+        // free add-ons, and the first ticket's picks for one-team readers.
+        ...(purchase ? (() => {
+          const attendeePicks = attendeePicksFor(purchase.tickets, freshEventData);
+          const first = attendeePicks[0]?.selections || [];
+          return { attendeePicks, ticketsTotalCents: 0, selectedRentals: purchase.addons.combined, ...(first.length > 0 ? { selections: first } : {}) };
+        })() : {}),
         ...walkOnFields,
         ...attendeePublicFields(profileData, attendees.dependents, attendees.guardianPlaying),
       });
       writeAttendeeDetails(t, bookingRef, uid, profileData, attendees.dependents, attendees.guardianPlaying);
+      if (purchase) writeRegistrations(t, eventRef, { uid, eventId, eventData: freshEventData, tickets: purchase.tickets, now, source: "checkout" });
       t.set(userBookingRef, {
         eventId,
         fieldId: eventData.fieldId ?? null,
@@ -2116,6 +2381,12 @@ export const bookEventWithVoucher = onCall(
 
     await assertBookerWaivers(db, uid, eventId, eventData);
 
+    // Phase B: voucher booking has no per-ticket picks or answers yet, so an
+    // event with required questions can't be booked this way.
+    if (registrationHasRequired(eventData.registration)) {
+      throw new HttpsError("failed-precondition", "This event asks questions every player has to answer, so it can't be booked with a voucher yet. Contact the organizer.");
+    }
+
     const existingBooking = await bookingRef.get();
     if (existingBooking.exists) {
       throw new HttpsError("already-exists", "Already booked for this event.");
@@ -2265,7 +2536,7 @@ export const bookEventWithVoucher = onCall(
 // live inline in stripeWebhook (moved out 2026-12-06 so the same code runs
 // for checkout.session.async_payment_succeeded too).
 async function handleBookingPaid(db, session) {
-  const { firebaseUid: uid, eventId, fieldId, bookingFeeCents, entryPriceCents, priceTier, selectedChoiceLabel, selectedChoicePriceCents, walkOnNearField, selectedRentals, selections: selectionsMeta, attendeeDependentIds: attendeeIdsMeta, passFeeToPlayer: passFeeMeta, passedFeeCents: passedFeeMeta, guardianPlaying: guardianPlayingMeta } = session.metadata;
+  const { firebaseUid: uid, eventId, fieldId, bookingFeeCents, entryPriceCents, priceTier, selectedChoiceLabel, selectedChoicePriceCents, walkOnNearField, selectedRentals, selections: selectionsMeta, attendeeDependentIds: attendeeIdsMeta, passFeeToPlayer: passFeeMeta, passedFeeCents: passedFeeMeta, guardianPlaying: guardianPlayingMeta, ticketsTotalCents: ticketsTotalMeta, draftId } = session.metadata;
   if (!uid || !eventId) {
     console.error(`stripeWebhook: booking session ${session.id} has no uid/eventId in metadata — nothing booked.`);
     await recordPaymentIssue(db, session, { kind: "booking", reason: "bad_metadata" });
@@ -2311,8 +2582,9 @@ async function handleBookingPaid(db, session) {
   // sessions created after this shipped carry passFeeToPlayer, so
   // any in-flight older session skips the check.
   if (passFeeMeta != null) {
+    // Per-ticket purchases carry the tickets' own sum (prices can differ).
     const expectedTotal =
-      bookedAttendeeCount * Number(entryPriceCents || 0) +
+      (ticketsTotalMeta != null ? Number(ticketsTotalMeta) : bookedAttendeeCount * Number(entryPriceCents || 0)) +
       parsedRentals.reduce((sum, r) => sum + (typeof r.priceCents === "number" ? r.priceCents * qtyOf(r) : 0), 0) +
       (passFeeMeta === "true" ? Number(bookingFeeCents || 0) : passFeeMeta === "split" ? Number(passedFeeMeta || 0) : 0) +
       skinMeta.skinCents;
@@ -2332,6 +2604,23 @@ async function handleBookingPaid(db, session) {
       if (Array.isArray(parsed)) selectionPairsMeta = parsed;
     } catch {
       selectionPairsMeta = [];
+    }
+  }
+  // Per-ticket purchase (Phase B): each ticket's picks, add-ons and answers
+  // were saved server-side before the session existed. If the draft is gone
+  // (deleted early, a bug) the player still gets their booking — they paid —
+  // flagged `answersMissing` (the new-questions prompt catches it) and
+  // recorded in paymentIssues so the team/role picks get fixed by hand.
+  let draft = null;
+  let answersMissing = false;
+  if (draftId) {
+    const draftSnap = await db.collection("checkoutDrafts").doc(draftId).get();
+    draft = draftSnap.exists ? draftSnap.data() : null;
+    if (!draft || draft.uid !== uid || draft.eventId !== eventId || !Array.isArray(draft.tickets)) {
+      console.error(`stripeWebhook: session ${session.id}: checkout draft ${draftId} missing or doesn't match. Booking created WITHOUT picks/answers; needs manual review.`);
+      await recordPaymentIssue(db, session, { kind: "booking", reason: "missing_draft", note: "Booked without per-ticket team/role picks or answers. Set them by hand." });
+      draft = null;
+      answersMissing = true;
     }
   }
   const youthFlagsById = decodeYouthFlags(session.metadata.youthFlags);
@@ -2434,10 +2723,19 @@ async function handleBookingPaid(db, session) {
       // (not []) when there are none, so a field-event booking doc
       // keeps exactly the shape it always had.
       ...(snapshotSelections(eventData, selectionPairsMeta).length > 0 ? { selections: snapshotSelections(eventData, selectionPairsMeta) } : {}),
+      // Per-ticket purchase: each ticket's own picks (capacity counts these),
+      // the tickets' sum (vouchers, analytics), and — for older readers that
+      // show one team per booking — the first ticket's picks as `selections`.
+      ...(draft ? draftBookingFields(draft, eventData, parsedRentals, ticketsTotalMeta) : {}),
+      ...(answersMissing ? { answersMissing: true, ticketsTotalCents: Number(ticketsTotalMeta) || 0 } : {}),
       ...walkOnFields,
       ...attendeePublicFields(profileData, dependentSnapshots, webhookGuardianPlaying),
     });
     writeAttendeeDetails(t, bookingRef, uid, profileData, dependentSnapshots, webhookGuardianPlaying);
+    if (draft) {
+      writeRegistrations(t, eventRef, { uid, eventId, eventData, tickets: draft.tickets.map((d) => ({ ...d, cleanAnswers: d.answers || {} })), now, source: "checkout" });
+      t.delete(db.collection("checkoutDrafts").doc(draftId));
+    }
     t.set(userBookingRef, {
       eventId,
       fieldId: fieldId || null,
@@ -8532,3 +8830,23 @@ export const getAudienceAreas = onCall({ memory: "512MiB", timeoutSeconds: 120 }
   return summarizeAreas(attendance, areas);
 });
 
+
+// Phase B checkout drafts (createBookingCheckout): the webhook deletes each
+// one when its booking lands. Anything older than 7 days was never paid
+// (Stripe sessions expire within 24h), so it's safe to drop. Server-only
+// collection; createdAt is set when the draft is written.
+export const sweepCheckoutDrafts = onSchedule({ schedule: "every 24 hours", timeZone: "America/Detroit" }, async () => {
+  const db = getFirestore();
+  const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+  let removed = 0;
+  for (;;) {
+    const snap = await db.collection("checkoutDrafts").where("createdAt", "<", cutoff).limit(300).get();
+    if (snap.empty) break;
+    const batch = db.batch();
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+    removed += snap.size;
+    if (snap.size < 300) break;
+  }
+  if (removed) console.log(`sweepCheckoutDrafts: removed ${removed} stale draft(s).`);
+});

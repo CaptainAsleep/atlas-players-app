@@ -591,6 +591,21 @@ service cloud.firestore {
               || resource.data.get('bookedCount', 0) == 0))
       );
 
+      // Registration answers (Phase B, 2026-12-09): one doc per ticket,
+      // {uid}_{key}. Private — emergency contacts, medical notes. Readable by
+      // the account that booked, the event's organizer, and the organizer's
+      // crew with Check-in on the event day only (canStaffAs' day window).
+      // Written only by the booking functions (createBookingCheckout's
+      // webhook, bookFreeEvent); answer edits come later through a callable.
+      match /registrations/{regId} {
+        allow read: if request.auth != null && (
+          resource.data.uid == request.auth.uid
+          || get(/databases/$(database)/documents/events/$(eventId)).data.get('hostOwnerId', null) == request.auth.uid
+          || organizerStaffCanCheckIn(eventId, get(/databases/$(database)/documents/events/$(eventId)).data.get('hostOwnerId', null))
+        );
+        allow write: if false;
+      }
+
       // Real bookings — public read, same openness as team rosters, so a
       // "who's going" list is basically free once this exists. Creating one
       // requires being signed in as the exact uid being booked, and — this
@@ -1347,6 +1362,12 @@ service cloud.firestore {
 
     // Webhook payment issues (2026-12-06): paid sessions that granted
     // nothing. Written only by stripeWebhook (Admin SDK).
+    // Per-ticket checkout drafts (Phase B): picks + answers saved before the
+    // Stripe session; server-only, deleted by the webhook or the daily sweep.
+    match /checkoutDrafts/{draftId} {
+      allow read, write: if false;
+    }
+
     match /paymentIssues/{issueId} {
       allow read: if isAdmin();
       allow write: if false;

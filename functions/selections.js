@@ -120,17 +120,53 @@ export function resolveSelections(eventData, { selectedChoiceId, selections } = 
   return groups.length > 0 ? resolveGrouped(eventData, groups, selections) : resolveLegacy(eventData, selectedChoiceId);
 }
 
-// Seats already taken by a choice: every head in every booking that picked
-// it. `bookingDocs` are plain booking-doc data objects.
+// Seats already taken by a choice. `bookingDocs` are plain booking-doc data
+// objects. A per-ticket booking (Phase B, `attendeePicks`) counts each
+// ticket's own picks; an older booking counts every head on it against the
+// booking's one set of picks, as before.
 export function takenSeats(bookingDocs, groupId, choiceId) {
   let taken = 0;
+  const hit = (sel) => Array.isArray(sel) && sel.some((s) => s.groupId === groupId && s.choiceId === choiceId);
   for (const b of bookingDocs || []) {
-    if (!Array.isArray(b?.selections)) continue;
-    if (b.selections.some((s) => s.groupId === groupId && s.choiceId === choiceId)) {
-      taken += Math.max(1, Number(b.attendeeCount) || 1);
+    if (Array.isArray(b?.attendeePicks) && b.attendeePicks.length > 0) {
+      for (const p of b.attendeePicks) if (hit(p?.selections)) taken += 1;
+      continue;
     }
+    if (hit(b?.selections)) taken += Math.max(1, Number(b.attendeeCount) || 1);
   }
   return taken;
+}
+
+// Per-ticket purchase (Phase B): `resolvedList` is one resolveSelections
+// result per ticket. Every capped choice is checked against the heads this
+// whole purchase adds to it, so two tickets can't both take the last spot.
+export function assertCapacityForTickets(eventData, resolvedList, bookingDocs) {
+  const groups = normalizeSelectionGroups(eventData);
+  const adding = new Map();
+  for (const r of resolvedList || []) {
+    if (!r?.grouped) continue;
+    for (const s of r.selections) {
+      const k = `${s.groupId}|${s.choiceId}`;
+      const cur = adding.get(k) || { s, heads: 0 };
+      cur.heads += 1;
+      adding.set(k, cur);
+    }
+  }
+  for (const { s, heads } of adding.values()) {
+    const choice = groups.find((g) => g.id === s.groupId)?.choices.find((c) => c.id === s.choiceId);
+    const cap = choice?.capacity;
+    if (typeof cap !== "number" || !(cap >= 0)) continue;
+    const taken = takenSeats(bookingDocs, s.groupId, s.choiceId);
+    if (taken + heads > cap) {
+      const left = Math.max(0, cap - taken);
+      throw new SelectionError(
+        "failed-precondition",
+        left === 0
+          ? `${s.choiceLabel} is full. Pick another ${s.groupLabel || "option"}.`
+          : `Only ${left} spot${left === 1 ? "" : "s"} left on ${s.choiceLabel}, not enough for ${heads} of your tickets.`
+      );
+    }
+  }
 }
 
 // Throws if any picked choice with a numeric `capacity` can't take

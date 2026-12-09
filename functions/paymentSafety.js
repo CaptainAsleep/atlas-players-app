@@ -11,7 +11,7 @@
 //
 // Pure helpers only: no Firestore, no Stripe, no email. index.js does I/O.
 
-export const PAYMENT_ISSUE_REASONS = ["amount_mismatch", "bad_metadata", "payment_pending", "async_failed"];
+export const PAYMENT_ISSUE_REASONS = ["amount_mismatch", "bad_metadata", "payment_pending", "async_failed", "missing_draft"];
 
 // "paid" and "no_payment_required" both mean there is nothing left to
 // collect. Only "unpaid" means money is still on its way.
@@ -77,6 +77,7 @@ const REASON_TEXT = {
   bad_metadata: "The checkout was missing the details Atlas needs, so nothing was granted. The player was charged.",
   payment_pending: "The payment hasn't cleared yet (a delayed method such as a bank debit). Nothing is granted until Stripe confirms it. If it clears, Atlas grants it automatically.",
   async_failed: "A delayed payment failed. Nothing was granted and the player was not charged.",
+  missing_draft: "The booking was created, but its saved ticket details (team/role picks, add-ons, answers) were missing, so the booking has none. The player was charged. Set their picks by hand; the app will ask them for their answers.",
 };
 
 const KIND_TEXT = { booking: "Event booking", teamTickets: "Team tickets", skin: "Skin purchase", cardPhoto: "Card photo change", unknown: "Payment" };
@@ -91,7 +92,7 @@ function usd(cents) {
 
 export function renderPaymentIssueAlert(issue) {
   const kindLabel = KIND_TEXT[issue.kind] || KIND_TEXT.unknown;
-  const needsAction = issue.reason === "amount_mismatch" || issue.reason === "bad_metadata";
+  const needsAction = issue.reason === "amount_mismatch" || issue.reason === "bad_metadata" || issue.reason === "missing_draft";
   const subject = `${needsAction ? "Action needed: " : ""}${kindLabel} payment issue (${issue.reason.replace(/_/g, " ")})`;
   const rows = [
     ["What happened", REASON_TEXT[issue.reason]],
