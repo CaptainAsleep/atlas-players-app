@@ -114,11 +114,16 @@ export function renderMovedToEmail({ eventTitle, eventDate, teamRole, code, pass
 }
 
 // To the previous holder, so a ticket never vanishes without a word.
-export function renderMovedFromEmail({ eventTitle, toEmailMasked }) {
+export function renderMovedFromEmail({ eventTitle, toEmailMasked, organizerName = null }) {
   const subject = `Your ${eventTitle} ticket was moved`;
+  const who = organizerName
+    ? `by ${esc(organizerName)}, the event organizer`
+    : "at the request of the ticket holder or event organizer";
   const inner =
-    p(`The ticket to <strong>${esc(eventTitle)}</strong> that was on your Atlas account has been moved to another account${toEmailMasked ? ` (${esc(toEmailMasked)})` : ""}, at the request of the ticket holder or event organizer.`) +
-    p("If you didn't expect this, just reply to this email and we'll sort it out.");
+    p(`The ticket to <strong>${esc(eventTitle)}</strong> that was on your Atlas account has been moved to another account${toEmailMasked ? ` (${esc(toEmailMasked)})` : ""}, ${who}.`) +
+    p(organizerName
+      ? `If you didn't expect this, contact ${esc(organizerName)}, or reply to this email and we'll help sort it out.`
+      : "If you didn't expect this, just reply to this email and we'll sort it out.");
   return { subject, html: shell(inner) };
 }
 
@@ -127,4 +132,27 @@ export function maskMoveEmail(email) {
   const [user, domain] = String(email || "").split("@");
   if (!user || !domain) return "";
   return user.length <= 2 ? `${user[0]}*@${domain}` : `${user[0]}***${user[user.length - 1]}@${domain}`;
+}
+
+// Organizer ticket moves (2026-12-08). Who may move a booking on an event:
+// the admin always; otherwise only the event's own organizer (hostOwnerId),
+// whose owners doc is verified by Atlas. Read the verified flag from the
+// owners doc (server-side), never from anything the client sends or copies.
+export const ORGANIZER_MOVES_PER_DAY = 30;
+export function moveAccess({ callerUid, adminUid, eventData, ownerData }) {
+  if (!callerUid) return { ok: false, reason: "Sign in first." };
+  if (callerUid === adminUid) return { ok: true, role: "admin" };
+  if (!eventData?.hostOwnerId || eventData.hostOwnerId !== callerUid) {
+    return { ok: false, reason: "Only this event's organizer can move its tickets." };
+  }
+  if (ownerData?.organizerVerified !== true) {
+    return { ok: false, reason: "Moving tickets is available to verified organizers." };
+  }
+  return { ok: true, role: "organizer" };
+}
+// Daily limit per organizer. counter = { day: "YYYY-MM-DD", count } or null.
+export function nextMoveCount(counter, today, limit = ORGANIZER_MOVES_PER_DAY) {
+  const count = counter && counter.day === today ? (counter.count || 0) : 0;
+  if (count >= limit) return { ok: false, count };
+  return { ok: true, next: { day: today, count: count + 1 } };
 }

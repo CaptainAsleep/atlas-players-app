@@ -82,7 +82,7 @@ import { MAX_TEAM_TICKETS, TeamTicketError, normalizeRecipient, normalizeTeamPur
 import { RENTAL_HOLD_MS, stockOf, maxPerPersonOf, qtyOf, normalizeRentalPicks, countBookedRentals, countHeldRentals, assertRentalStock, samePicks } from "./rentalInventory.js";
 import { GIFT_MONTHLY_CAP, monthStartUtc, capResetLabel, parseExpiresAtMs, cleanGiftNote, callsignVariants, restoredFreeEntryExpiry } from "./voucherGift.js";
 import { reserveBookingCode, writeBookingCode, normalizeBookingCode, bookingCodeDocId, bookingCodeIndexId, renderCheckInCodeBlock } from "./bookingCode.js";
-import { movedBookingId, normalizeMoveEmail, planBookingMove, buildMovedBooking, buildMovedMirror, renderMovedToEmail, renderMovedFromEmail, maskMoveEmail } from "./moveBooking.js";
+import { movedBookingId, normalizeMoveEmail, planBookingMove, buildMovedBooking, buildMovedMirror, renderMovedToEmail, renderMovedFromEmail, maskMoveEmail, moveAccess, nextMoveCount } from "./moveBooking.js";
 import { profileChanged, todayInDetroit, collectProfileCopyUpdates, applyProfileCopyUpdates } from "./profileSync.js";
 import { STAFF_CAP, STAFF_INVITE_COOLDOWN_MS, STAFF_VERIFY_COOLDOWN_MS, normalizeStaffEmail, isValidEmail, cleanStaffName, cleanPermissions, jobsLabel, crewCollectionPath, eventOwnCrewScope, staffWindowFor, staffAccess, computeStaffSummary, sameSummary, assignmentChange } from "./staff.js";
 import { normalizeArea, sameArea, summarizeAreas } from "./playerAreas.js";
@@ -3943,8 +3943,12 @@ async function atlasPasswordLink(email, app = "player") {
   return u.toString();
 }
 
+// Move a ticket to another email. Admin (admin portal > Bookings) or, since
+// 2026-12-08, a verified organizer on their own event (Atlas Major roster).
+// Scope: claude/atlas-organizer-move-ticket-scope.md.
 export const adminMoveBooking = onCall({ invoker: "public", secrets: [resendApiKey] }, async (request) => {
-  if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
+  if (!request.auth?.uid) throw new HttpsError("unauthenticated", "Sign in first.");
+  const callerUid = request.auth.uid;
   const eventId = String(request.data?.eventId || "").trim();
   const fromUid = String(request.data?.fromUid || "").trim();
   const toEmail = normalizeMoveEmail(request.data?.toEmail);
@@ -3962,6 +3966,16 @@ export const adminMoveBooking = onCall({ invoker: "public", secrets: [resendApiK
   if (!eventSnap.exists) throw new HttpsError("not-found", "That event doesn't exist.");
   const eventData = eventSnap.data();
   const booking = bookingSnap.exists ? bookingSnap.data() : null;
+  // Who may move: the admin, or this event's verified organizer. The flag is
+  // read from the organizer's own owners doc, never from the event or client.
+  const callerOwnerSnap = callerUid === ADMIN_UID ? null : await db.collection("owners").doc(callerUid).get();
+  const access = moveAccess({ callerUid, adminUid: ADMIN_UID, eventData, ownerData: callerOwnerSnap?.exists ? callerOwnerSnap.data() : null });
+  if (!access.ok) throw new HttpsError("permission-denied", access.reason);
+  const isOrganizer = access.role === "organizer";
+  if (isOrganizer && !reason) throw new HttpsError("invalid-argument", "Add a reason for the move.");
+  const organizerName = isOrganizer ? (eventData.hostName || callerOwnerSnap.data()?.organizerName || null) : null;
+  const moveCounterRef = isOrganizer ? db.collection("organizerMoveCounts").doc(callerUid) : null;
+  const today = new Date().toISOString().slice(0, 10);
 
   let fromUser = null;
   try { fromUser = await auth.getUser(fromUid); } catch { fromUser = null; }
@@ -4022,9 +4036,15 @@ export const adminMoveBooking = onCall({ invoker: "public", secrets: [resendApiK
   let code;
   try {
     code = await db.runTransaction(async (t) => {
-      const [b, m, tb] = await Promise.all([t.get(fromBookingRef), t.get(fromMirrorRef), t.get(toBookingRef)]);
+      const [b, m, tb, mc] = await Promise.all([t.get(fromBookingRef), t.get(fromMirrorRef), t.get(toBookingRef), moveCounterRef ? t.get(moveCounterRef) : Promise.resolve(null)]);
       const again = planBookingMove({ booking: b.exists ? b.data() : null, fromUid, toUid: targetUid, toAlreadyBooked: tb.exists });
       if (again.blockers.length) throw new HttpsError("failed-precondition", again.blockers[0]);
+      let counterNext = null;
+      if (moveCounterRef) {
+        const n = nextMoveCount(mc?.exists ? mc.data() : null, today);
+        if (!n.ok) throw new HttpsError("resource-exhausted", "You've reached today's limit for moving tickets. Try again tomorrow, or contact Atlas.");
+        counterNext = n.next;
+      }
       const newCode = await reserveBookingCode(t, db, eventId);
       const bd = b.data();
       const mirror = m.exists ? m.data() : {
@@ -4052,8 +4072,9 @@ export const adminMoveBooking = onCall({ invoker: "public", secrets: [resendApiK
       t.set(db.collection("adminActions").doc(), {
         type: "moveBooking", eventId, fromUid, fromEmail: fromUser?.email || null,
         toUid: targetUid, toEmail, createdAccount, reason: reason || null,
-        by: request.auth.uid, at: now,
+        by: request.auth.uid, role: access.role, at: now,
       });
+      if (moveCounterRef) t.set(moveCounterRef, counterNext);
       return newCode;
     });
   } catch (err) {
@@ -4079,14 +4100,37 @@ export const adminMoveBooking = onCall({ invoker: "public", secrets: [resendApiK
   } catch (err) { emails.to = "failed"; console.error("adminMoveBooking: new-owner email failed:", err); }
   if (fromUser?.email) {
     try {
-      const m = renderMovedFromEmail({ eventTitle, toEmailMasked: maskMoveEmail(toEmail) });
+      const m = renderMovedFromEmail({ eventTitle, toEmailMasked: maskMoveEmail(toEmail), organizerName });
       const { error } = await resend.emails.send({ from: ATLAS_EMAIL_FROM, to: fromUser.email, subject: m.subject, html: m.html });
       emails.from = error ? "failed" : "sent";
       if (error) console.error("adminMoveBooking: previous-holder email failed:", error);
     } catch (err) { emails.from = "failed"; console.error("adminMoveBooking: previous-holder email failed:", err); }
   }
-  console.log(`adminMoveBooking: ${eventId} ${fromUid} -> ${targetUid} (${toEmail})${createdAccount ? " [new account]" : ""}`);
+  console.log(`adminMoveBooking (${access.role} ${callerUid}): ${eventId} ${fromUid} -> ${targetUid} (${toEmail})${createdAccount ? " [new account]" : ""}`);
   return { ok: true, toUid: targetUid, createdAccount, passwordLinkSent: !!passwordLink, emails };
+});
+
+// --- Verified organizers (2026-12-08) ------------------------------------------
+// Admin-only. Sets owners/{uid}.organizerVerified (+ when / by whom). Clients
+// can never write these keys (firestore.rules). Minimal version: the flag
+// unlocks organizer ticket moves; the badge, "Major" label gating and copying
+// hostVerified onto events come later (organizer verification scope).
+export const adminSetOrganizerVerified = onCall({ invoker: "public" }, async (request) => {
+  if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
+  const uid = String(request.data?.uid || "").trim();
+  const verified = request.data?.verified === true;
+  if (!uid) throw new HttpsError("invalid-argument", "Pick an organizer.");
+  const db = getFirestore();
+  const ref = db.collection("owners").doc(uid);
+  const snap = await ref.get();
+  if (!snap.exists) throw new HttpsError("not-found", "That organizer account doesn't exist.");
+  const now = new Date();
+  await ref.update(verified
+    ? { organizerVerified: true, organizerVerifiedAt: now, organizerVerifiedBy: request.auth.uid }
+    : { organizerVerified: false, organizerVerifiedAt: null, organizerVerifiedBy: null });
+  await db.collection("adminActions").add({ type: verified ? "verifyOrganizer" : "unverifyOrganizer", uid, by: request.auth.uid, at: now });
+  console.log(`adminSetOrganizerVerified: ${uid} -> ${verified}`);
+  return { ok: true, verified, at: verified ? now.toISOString() : null };
 });
 
 // --- Check-in by code (owner app, Manual Check-In) ----------------------------

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { movedBookingId, normalizeMoveEmail, bookingHasChildren, planBookingMove, buildMovedBooking, buildMovedMirror, renderMovedToEmail, renderMovedFromEmail, maskMoveEmail } from "./moveBooking.js";
+import { movedBookingId, normalizeMoveEmail, bookingHasChildren, planBookingMove, buildMovedBooking, buildMovedMirror, renderMovedToEmail, renderMovedFromEmail, maskMoveEmail, moveAccess, nextMoveCount, ORGANIZER_MOVES_PER_DAY } from "./moveBooking.js";
 
 test("movedBookingId", () => assert.equal(movedBookingId("E", "U"), "E_U"));
 
@@ -86,4 +86,28 @@ test("maskMoveEmail", () => {
   assert.equal(maskMoveEmail("terry@gmail.com"), "t***y@gmail.com");
   assert.equal(maskMoveEmail("tj@gmail.com"), "t*@gmail.com");
   assert.equal(maskMoveEmail("bad"), "");
+});
+
+test("moveAccess: admin, verified host, unverified host, other organizer", () => {
+  const ev = { hostOwnerId: "org1" };
+  assert.deepEqual(moveAccess({ callerUid: "adm", adminUid: "adm", eventData: ev, ownerData: null }), { ok: true, role: "admin" });
+  assert.deepEqual(moveAccess({ callerUid: "org1", adminUid: "adm", eventData: ev, ownerData: { organizerVerified: true } }), { ok: true, role: "organizer" });
+  assert.equal(moveAccess({ callerUid: "org1", adminUid: "adm", eventData: ev, ownerData: { organizerVerified: false } }).ok, false);
+  assert.equal(moveAccess({ callerUid: "org1", adminUid: "adm", eventData: ev, ownerData: {} }).ok, false);
+  assert.equal(moveAccess({ callerUid: "org2", adminUid: "adm", eventData: ev, ownerData: { organizerVerified: true } }).ok, false);
+  assert.equal(moveAccess({ callerUid: "org1", adminUid: "adm", eventData: { fieldId: "f1" }, ownerData: { organizerVerified: true } }).ok, false);
+  assert.equal(moveAccess({ callerUid: null, adminUid: "adm", eventData: ev, ownerData: null }).ok, false);
+});
+
+test("nextMoveCount: resets each day and stops at the limit", () => {
+  assert.deepEqual(nextMoveCount(null, "2026-12-08"), { ok: true, next: { day: "2026-12-08", count: 1 } });
+  assert.deepEqual(nextMoveCount({ day: "2026-12-07", count: 30 }, "2026-12-08"), { ok: true, next: { day: "2026-12-08", count: 1 } });
+  assert.equal(nextMoveCount({ day: "2026-12-08", count: ORGANIZER_MOVES_PER_DAY }, "2026-12-08").ok, false);
+  assert.deepEqual(nextMoveCount({ day: "2026-12-08", count: 4 }, "2026-12-08"), { ok: true, next: { day: "2026-12-08", count: 5 } });
+});
+
+test("renderMovedFromEmail names the organizer when one moved it", () => {
+  const c = renderMovedFromEmail({ eventTitle: "Op", toEmailMasked: "t***j@gmail.com", organizerName: "RealSim <LLC>" });
+  assert.match(c.html, /by RealSim &lt;LLC&gt;, the event organizer/);
+  assert.match(c.html, /contact RealSim &lt;LLC&gt;/);
 });

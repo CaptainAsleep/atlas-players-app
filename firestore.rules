@@ -918,7 +918,10 @@ service cloud.firestore {
           "connectOnboardingComplete", "feeModel", "claimedFieldCount",
           // Test organizer flag (2026-11-23): set only by an admin script
           // (Admin SDK). It hides the account's events from players.
-          "testAccount"
+          "testAccount",
+          // Verified organizer (2026-12-08): admin only, via
+          // adminSetOrganizerVerified.
+          "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy"
         ]);
       // Still client-deletable: the owner app's deleteAccount() removes this
       // doc itself. Known leftover: delete + recreate lets an owner pick
@@ -935,7 +938,8 @@ service cloud.firestore {
         (request.auth.uid == ownerId
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
             "stripeConnectAccountId", "payoutsEnabled", "chargesEnabled",
-            "connectOnboardingComplete", "testAccount"
+            "connectOnboardingComplete", "testAccount",
+            "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy"
           ])
           // claimedFieldCount is a denormalized counter (no cap enforced on
           // it anymore, but still kept honest for admin-portal visibility)
