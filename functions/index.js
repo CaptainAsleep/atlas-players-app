@@ -28,6 +28,7 @@ import { DISCOUNT_FLOOR_CENTS, discountKey, discountLabel, checkCodeUsable, appl
 import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit, answersDeleteBefore, renderMissingAnswersEmail } from "./answers.js";
 import { passedFeeCents as computePassedFeeCents } from "./fees.js";
 import { signedInRecently, purgeCutoff, purgeDue, UID_KEYED_COLLECTIONS, UID_FIELD_QUERIES } from "./accountClosure.js";
+import * as accountClosure from "./accountClosure.js";
 import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant } from "./skins.js";
 import { checkoutAction, paymentKindOf, paymentIssueId, paymentIssueDoc, renderPaymentIssueAlert } from "./paymentSafety.js";
 
@@ -1099,6 +1100,7 @@ export const createBookingCheckout = onCall(
     }
     const ownerSnap = await db.collection("owners").doc(ownerId).get();
     const ownerData = ownerSnap.data();
+    if (ownerData?.deactivatedAt) throw new HttpsError("failed-precondition", "This host isn't taking bookings right now.");
     if (!ownerData?.payoutsEnabled || !ownerData?.stripeConnectAccountId) {
       throw new HttpsError("failed-precondition", "This field hasn't finished payment setup yet.");
     }
@@ -4555,6 +4557,119 @@ export const adminSetOrganizerVerified = onCall({ invoker: "public" }, async (re
   return { ok: true, verified, at: verified ? now.toISOString() : null };
 });
 
+// --- Owner / organizer deactivate, reactivate, delete (2026-12-13) ------------
+// Admin-only, called from the admin portal's Owners section. Privacy section 5
+// of the owner and organizer policies sends deactivation requests to support.
+// - Deactivate: stamps owners/{uid}.deactivatedAt, disables the sign-in (one
+//   login for every Atlas app, so a player account on the same email is
+//   blocked too) and stops new bookings (ownerBookingsLive and the checkout
+//   checks). Refused while the account has upcoming events.
+// - Reactivate: undoes all of that.
+// - Delete: unclaims their fields (same as the Field Owner app's Delete
+//   Account), deletes owners/{uid} and everything under it, then deletes the
+//   sign-in, unless the same login also has a player account, which is kept
+//   and signed back in. Needs the account's email typed back. Booking,
+//   payment and waiver records stay, as the policy says.
+function detroitToday() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Detroit", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+}
+async function ownerUpcomingEvents(db, uid) {
+  const fieldIds = (await db.collection("fields").where("ownerId", "==", uid).get()).docs.map((d) => d.id);
+  const snaps = [await db.collection("events").where("hostOwnerId", "==", uid).get()];
+  for (let i = 0; i < fieldIds.length; i += 30) {
+    snaps.push(await db.collection("events").where("fieldId", "in", fieldIds.slice(i, i + 30)).get());
+  }
+  const seen = new Map();
+  snaps.forEach((s) => s.docs.forEach((d) => seen.set(d.id, { id: d.id, ...d.data() })));
+  return accountClosure.upcomingLiveEvents([...seen.values()], detroitToday());
+}
+async function adminOwnerTarget(request) {
+  if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
+  const uid = String(request.data?.uid || "").trim();
+  if (!uid) throw new HttpsError("invalid-argument", "Pick an account.");
+  if (uid === ADMIN_UID) throw new HttpsError("failed-precondition", "That's your own admin account.");
+  const db = getFirestore();
+  const ref = db.collection("owners").doc(uid);
+  const snap = await ref.get();
+  if (!snap.exists) throw new HttpsError("not-found", "That owner account doesn't exist.");
+  return { db, uid, ref, owner: snap.data() || {} };
+}
+async function refuseIfUpcoming(db, uid, verb) {
+  const upcoming = await ownerUpcomingEvents(db, uid);
+  if (upcoming.length > 0) {
+    const n = upcoming.length;
+    throw new HttpsError("failed-precondition", `They have ${n} upcoming event${n === 1 ? "" : "s"}. Cancel ${n === 1 ? "it" : "them"} first (that issues vouchers to anyone who paid), then ${verb}.`, { upcoming: upcoming.map((e) => ({ id: e.id, title: e.title || "", date: e.date || "" })) });
+  }
+}
+
+export const adminDeactivateOwner = onCall({ invoker: "public" }, async (request) => {
+  const { db, uid, ref, owner } = await adminOwnerTarget(request);
+  if (owner.deactivatedAt) return { ok: true, already: true };
+  await refuseIfUpcoming(db, uid, "deactivate");
+  const now = new Date();
+  await ref.update({ deactivatedAt: now, deactivatedBy: request.auth.uid });
+  try {
+    await getAuth().updateUser(uid, { disabled: true });
+    await getAuth().revokeRefreshTokens(uid);
+  } catch (err) {
+    if (err?.code !== "auth/user-not-found") {
+      await ref.update({ deactivatedAt: null, deactivatedBy: null });
+      throw new HttpsError("internal", "Couldn't turn off their sign-in, so nothing changed. Try again.");
+    }
+  }
+  await db.collection("adminActions").add({ type: "deactivateOwner", uid, by: request.auth.uid, at: now });
+  console.log(`adminDeactivateOwner: ${uid}`);
+  return { ok: true, at: now.toISOString() };
+});
+
+export const adminReactivateOwner = onCall({ invoker: "public" }, async (request) => {
+  const { db, uid, ref } = await adminOwnerTarget(request);
+  try {
+    await getAuth().updateUser(uid, { disabled: false });
+  } catch (err) {
+    if (err?.code !== "auth/user-not-found") throw new HttpsError("internal", "Couldn't turn their sign-in back on. Try again.");
+  }
+  await ref.update({ deactivatedAt: null, deactivatedBy: null });
+  const now = new Date();
+  await db.collection("adminActions").add({ type: "reactivateOwner", uid, by: request.auth.uid, at: now });
+  console.log(`adminReactivateOwner: ${uid}`);
+  return { ok: true };
+});
+
+export const adminDeleteOwner = onCall({ invoker: "public", timeoutSeconds: 300 }, async (request) => {
+  const { db, uid, ref, owner } = await adminOwnerTarget(request);
+  let authEmail = null;
+  try { authEmail = (await getAuth().getUser(uid)).email || null; } catch { /* sign-in already gone */ }
+  const email = owner.email || authEmail;
+  if (!email) throw new HttpsError("failed-precondition", "This account has no email on file, so it can't be confirmed here. Delete it in the Firebase console instead.");
+  if (!accountClosure.emailsMatch(request.data?.confirmEmail, email)) {
+    throw new HttpsError("invalid-argument", "The email you typed doesn't match this account.");
+  }
+  await refuseIfUpcoming(db, uid, "delete the account");
+
+  const fields = await db.collection("fields").where("ownerId", "==", uid).get();
+  await commitInChunks(db, fields.docs.map((d) => (b) => b.update(d.ref, accountClosure.FIELD_UNCLAIM)));
+  await db.recursiveDelete(ref);
+
+  const hasPlayer = (await db.collection("users").doc(uid).get()).exists;
+  let signIn = "deleted";
+  try {
+    if (hasPlayer) {
+      await getAuth().updateUser(uid, { disabled: false });
+      signIn = "kept_for_player";
+    } else {
+      await getAuth().deleteUser(uid);
+    }
+  } catch (err) {
+    if (err?.code === "auth/user-not-found") signIn = "already_gone";
+    else signIn = "failed";
+  }
+  const now = new Date();
+  await db.collection("adminActions").add({ type: "deleteOwner", uid, by: request.auth.uid, at: now, fieldsReleased: fields.size, signIn });
+  console.log(`adminDeleteOwner: ${uid} fields=${fields.size} signIn=${signIn}`);
+  return { ok: true, fieldsReleased: fields.size, signIn };
+});
+
 // --- Check-in by code (owner app, Manual Check-In) ----------------------------
 // The field owner types the code a player (or a dropped-off child) gives at
 // the gate. confirm:false only looks it up and returns the party so the owner
@@ -6512,6 +6627,7 @@ export const createTeamTicketCheckout = onCall(
     assertSalesOpen(eventData, fieldData);
     if (!ownerId) throw new HttpsError("failed-precondition", "This field isn't set up to accept payments yet.");
     const ownerData = (await db.collection("owners").doc(ownerId).get()).data();
+    if (ownerData?.deactivatedAt) throw new HttpsError("failed-precondition", "This host isn't taking bookings right now.");
     if (!ownerData?.payoutsEnabled || !ownerData?.stripeConnectAccountId) {
       throw new HttpsError("failed-precondition", "This field hasn't finished payment setup yet.");
     }
@@ -7788,7 +7904,7 @@ export const grantAlmostFamousOnCheckIn = onDocumentWritten("events/{eventId}/bo
 // firestore.rules refuses client writes to bookingsLive/bookingsLiveAt, so an
 // owner can't flip it on themselves. Backfill: scripts/backfill-field-bookings-live.mjs.
 function ownerBookingsLive(ownerData) {
-  return !!(ownerData?.payoutsEnabled && ownerData?.stripeConnectAccountId);
+  return !!(ownerData?.payoutsEnabled && ownerData?.stripeConnectAccountId && !ownerData?.deactivatedAt);
 }
 
 function bookingsLiveUpdate(isLive) {
@@ -9460,6 +9576,7 @@ async function guestAvailability(db, eventData) {
   if (!isMajorEvent(eventData) || eventData.guestCheckout !== true) return { ok: false, reason: "not_available" };
   const owner = (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {};
   if (owner.organizerVerified !== true) return { ok: false, reason: "not_available" };
+  if (owner.deactivatedAt) return { ok: false, reason: "not_available" };
   if (!owner.payoutsEnabled || !owner.stripeConnectAccountId) return { ok: false, reason: "not_available" };
   return { ok: true, owner };
 }

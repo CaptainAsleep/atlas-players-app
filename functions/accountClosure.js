@@ -53,3 +53,27 @@ export const UID_FIELD_QUERIES = [
   ["cardCollections", "collectorUid"],
   ["cardCollections", "ownerId"],
 ];
+
+// --- Owner / organizer accounts (admin portal, 2026-12-13) -----------------
+// The owner and Majors apps have no Deactivate button; Privacy section 5
+// sends those requests to support, and Michael handles them in the admin
+// portal (adminDeactivateOwner / adminReactivateOwner / adminDeleteOwner).
+
+// Same fields the Field Owner app's own Delete Account clears on each field.
+export const FIELD_UNCLAIM = { ownerId: null, claimed: false, ownerEmailDomain: null, claimPending: false, claimRequestedBy: null };
+
+// Events still to come that people may hold tickets for. events: [{ id,
+// ...data }]; todayStr: "YYYY-MM-DD" (Detroit).
+export function upcomingLiveEvents(events, todayStr) {
+  return events.filter((e) => !e.draft && !e.deleted && !e.canceled && (e.endDate || e.date || "") >= todayStr);
+}
+
+// Deactivated long enough that the policy says to delete it.
+export function ownerDeletionDue(deactivatedAtMs, nowMs) {
+  return Number.isFinite(deactivatedAtMs) && deactivatedAtMs <= purgeCutoff(nowMs).getTime();
+}
+
+export function emailsMatch(a, b) {
+  const x = String(a || "").trim().toLowerCase();
+  return !!x && x === String(b || "").trim().toLowerCase();
+}
