@@ -46,7 +46,7 @@ function useWide(px) {
   return w;
 }
 
-function Field({ label, value, onChange, type = "text", placeholder, invalid, id, inputMode, autoComplete }) {
+function Field({ label, value, onChange, type = "text", placeholder, invalid, id, inputMode, autoComplete, hint }) {
   const { T, body } = useTheme();
   return (
     <label className="block" id={id}>
@@ -54,6 +54,7 @@ function Field({ label, value, onChange, type = "text", placeholder, invalid, id
       <input value={value} onChange={(e) => onChange(e.target.value)} type={type} placeholder={placeholder} inputMode={inputMode} autoComplete={autoComplete}
         className="w-full mt-1 px-3 py-2 text-[14px] outline-none"
         style={{ ...body, color: T.ash, background: T.panelAlt, border: `1px solid ${invalid ? T.accent : T.line}`, borderRadius: 6 }} />
+      {hint && <span className="block text-[12px] mt-1" style={{ ...body, color: T.accent }}>{hint}</span>}
     </label>
   );
 }
@@ -89,6 +90,8 @@ export default function GuestCheckout({ appCheckReady }) {
   const params = new URLSearchParams(window.location.search);
   const eventId = params.get("e") || "";
   const paidId = params.get("paid");
+  // Back from Stripe's "back" link (cancel_url): nothing was charged.
+  const cancelled = params.get("cancelled") === "1";
   const wide = useWide(1024);
 
   const [ev, setEv] = useState(null);
@@ -200,6 +203,10 @@ export default function GuestCheckout({ appCheckReady }) {
   // Duplicate adult emails (each adult needs their own).
   const adultEmails = [buyer.email.trim().toLowerCase(), ...views.filter((v) => v.kind === "adult" && !v.isBuyer).map((v) => v.email.trim().toLowerCase())].filter(Boolean);
   const dupEmail = new Set(adultEmails).size !== adultEmails.length;
+  // Which emails are repeated, so both fields can say so.
+  const emailCounts = adultEmails.reduce((m, e) => m.set(e, (m.get(e) || 0) + 1), new Map());
+  const isDupEmail = (e) => (emailCounts.get(String(e || "").trim().toLowerCase()) || 0) > 1;
+  const DUP_EMAIL_HINT = "Each adult needs their own email. If this ticket is yours, choose \"Me\" instead.";
   const buyerPlaying = views.some((v) => v.isBuyer);
   const guardianNeeded = views.some((v) => v.kind === "child" && v.needsGuardian && (v.parentKey === "buyer" ? !buyerPlaying : false));
   const fullFaceNeeded = views.some((v) => v.fullFace);
@@ -361,13 +368,18 @@ export default function GuestCheckout({ appCheckReady }) {
 
   const buyerCard = (
     <div className="p-4 flex flex-col gap-3" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+      {cancelled && (
+        <div className="p-3 text-[13px]" style={{ ...body, color: T.ash, background: T.panelAlt, border: `1px solid ${T.line}`, borderRadius: 6 }}>
+          Payment cancelled. You weren't charged and no tickets were booked. If your order is still open in another tab, you can finish it there.
+        </div>
+      )}
       <div className="text-[15px] font-semibold" style={{ ...display, color: T.ash }}>Your details</div>
       <p className="text-[12px] -mt-2" style={{ color: T.ashFaint }}>You pay for this order. Your confirmation goes to this email.</p>
       <div className="grid grid-cols-2 gap-2">
         <Field id="g-buyer-first" label="First name" value={buyer.firstName} onChange={(v) => setBuyer((b) => ({ ...b, firstName: v }))} autoComplete="given-name" />
         <Field id="g-buyer-last" label="Last name" value={buyer.lastName} onChange={(v) => setBuyer((b) => ({ ...b, lastName: v }))} autoComplete="family-name" />
       </div>
-      <Field id="g-buyer-email" label="Email" type="email" inputMode="email" autoComplete="email" value={buyer.email} onChange={(v) => setBuyer((b) => ({ ...b, email: v }))} invalid={dupEmail} />
+      <Field id="g-buyer-email" label="Email" type="email" inputMode="email" autoComplete="email" value={buyer.email} onChange={(v) => setBuyer((b) => ({ ...b, email: v }))} invalid={isDupEmail(buyer.email)} hint={isDupEmail(buyer.email) ? "Another ticket on this order uses this email. Each adult needs their own." : null} />
       <Field id="g-buyer-phone" label="Phone" type="tel" inputMode="tel" autoComplete="tel" value={buyer.phone} onChange={(v) => setBuyer((b) => ({ ...b, phone: v }))} placeholder="10-digit number" />
     </div>
   );
@@ -393,7 +405,7 @@ export default function GuestCheckout({ appCheckReady }) {
         )}
         {!v.isBuyer && v.kind === "adult" && (
           <>
-            <Field id={dom("email")} label="Their email (their ticket goes on their own Atlas account)" type="email" inputMode="email" value={v.email} onChange={(x) => upd(v.key, (t) => ({ ...t, email: x }))} />
+            <Field id={dom("email")} label="Their email (their ticket goes on their own Atlas account)" type="email" inputMode="email" value={v.email} onChange={(x) => upd(v.key, (t) => ({ ...t, email: x }))} invalid={isDupEmail(v.email)} hint={isDupEmail(v.email) ? DUP_EMAIL_HINT : null} />
             <Field id={dom("phone")} label="Their phone" type="tel" inputMode="tel" value={v.phone} onChange={(x) => upd(v.key, (t) => ({ ...t, phone: x }))} placeholder="10-digit number" />
           </>
         )}
