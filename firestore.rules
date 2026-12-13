@@ -936,7 +936,9 @@ service cloud.firestore {
           "testAccount",
           // Verified organizer (2026-12-08): admin only, via
           // adminSetOrganizerVerified.
-          "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy"
+          "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy",
+          // Deactivated by an admin (2026-12-13, adminDeactivateOwner).
+          "deactivatedAt", "deactivatedBy"
         ]);
       // Still client-deletable: the owner app's deleteAccount() removes this
       // doc itself. Known leftover: delete + recreate lets an owner pick
@@ -954,7 +956,8 @@ service cloud.firestore {
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
             "stripeConnectAccountId", "payoutsEnabled", "chargesEnabled",
             "connectOnboardingComplete", "testAccount",
-            "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy"
+            "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy",
+            "deactivatedAt", "deactivatedBy"
           ])
           // claimedFieldCount is a denormalized counter (no cap enforced on
           // it anymore, but still kept honest for admin-portal visibility)
