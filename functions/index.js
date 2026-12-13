@@ -24,11 +24,11 @@ import { TicketError, readTicketRequest, attendeeShape, roleKeysOf, resolveTicke
 import { RegistrationError, checkTicketAnswers, registrationHasRequired } from "./registration.js";
 import { renderGuestButtonEmail } from "./guestButton.js";
 import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placeholderCallsign, renderGuestConfirmationEmail, renderGuestReminderEmail, guestReminderDue, dayNumber, accountProfileWrites, BUYER_KEY, normEmail, formatPhone } from "./guest.js";
+import * as ownerAccounts from "./ownerAccounts.js";
 import { DISCOUNT_FLOOR_CENTS, discountKey, discountLabel, checkCodeUsable, applyDiscount } from "./discounts.js";
 import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit, answersDeleteBefore, renderMissingAnswersEmail } from "./answers.js";
 import { passedFeeCents as computePassedFeeCents } from "./fees.js";
 import { signedInRecently, purgeCutoff, purgeDue, UID_KEYED_COLLECTIONS, UID_FIELD_QUERIES } from "./accountClosure.js";
-import * as accountClosure from "./accountClosure.js";
 import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant } from "./skins.js";
 import { checkoutAction, paymentKindOf, paymentIssueId, paymentIssueDoc, renderPaymentIssueAlert } from "./paymentSafety.js";
 
@@ -4570,9 +4570,6 @@ export const adminSetOrganizerVerified = onCall({ invoker: "public" }, async (re
 //   sign-in, unless the same login also has a player account, which is kept
 //   and signed back in. Needs the account's email typed back. Booking,
 //   payment and waiver records stay, as the policy says.
-function detroitToday() {
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Detroit", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-}
 async function ownerUpcomingEvents(db, uid) {
   const fieldIds = (await db.collection("fields").where("ownerId", "==", uid).get()).docs.map((d) => d.id);
   const snaps = [await db.collection("events").where("hostOwnerId", "==", uid).get()];
@@ -4581,7 +4578,7 @@ async function ownerUpcomingEvents(db, uid) {
   }
   const seen = new Map();
   snaps.forEach((s) => s.docs.forEach((d) => seen.set(d.id, { id: d.id, ...d.data() })));
-  return accountClosure.upcomingLiveEvents([...seen.values()], detroitToday());
+  return ownerAccounts.upcomingLiveEvents([...seen.values()], ownerAccounts.detroitToday());
 }
 async function adminOwnerTarget(request) {
   if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
@@ -4642,13 +4639,13 @@ export const adminDeleteOwner = onCall({ invoker: "public", timeoutSeconds: 300 
   try { authEmail = (await getAuth().getUser(uid)).email || null; } catch { /* sign-in already gone */ }
   const email = owner.email || authEmail;
   if (!email) throw new HttpsError("failed-precondition", "This account has no email on file, so it can't be confirmed here. Delete it in the Firebase console instead.");
-  if (!accountClosure.emailsMatch(request.data?.confirmEmail, email)) {
+  if (!ownerAccounts.emailsMatch(request.data?.confirmEmail, email)) {
     throw new HttpsError("invalid-argument", "The email you typed doesn't match this account.");
   }
   await refuseIfUpcoming(db, uid, "delete the account");
 
   const fields = await db.collection("fields").where("ownerId", "==", uid).get();
-  await commitInChunks(db, fields.docs.map((d) => (b) => b.update(d.ref, accountClosure.FIELD_UNCLAIM)));
+  await commitInChunks(db, fields.docs.map((d) => (b) => b.update(d.ref, ownerAccounts.FIELD_UNCLAIM)));
   await db.recursiveDelete(ref);
 
   const hasPlayer = (await db.collection("users").doc(uid).get()).exists;
