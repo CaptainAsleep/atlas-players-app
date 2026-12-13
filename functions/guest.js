@@ -140,6 +140,13 @@ export function readGuestRequest(data, ctx) {
   }
   if (tickets.some((t) => t.fullFace) && !acks.fullFaceAck) throw new GuestError("Please confirm the full face protection requirement.");
   if (ctx.hasRules && data?.rulesAgreed !== true) throw new GuestError("Tick \"I have read and agree to the event rules\" to continue.");
+  // Legal review 2026-12-13: the buyer agrees to the Terms of Use and Privacy
+  // Policy (all sales final) on the page; keep the version they saw.
+  if (data?.termsAgreed !== true) throw new GuestError("Tick \"I agree to the Atlas Terms of Use and Privacy Policy\" to continue.");
+  const termsVersion = typeof data?.termsVersion === "string" && /^\d{4}-\d{2}-\d{2}$/.test(data.termsVersion) ? data.termsVersion : null;
+  if (!termsVersion) throw new GuestError("This page is out of date. Reload it and try again.");
+  acks.termsAgreed = true;
+  acks.termsVersion = termsVersion;
   return { buyer, tickets, groups, acks };
 }
 

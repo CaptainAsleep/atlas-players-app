@@ -16,6 +16,7 @@ import { prunePicks, roleKeysFor, missingGroupsFor, ticketEntryCents, picksLabel
   copyableQuestionIds, effectiveAnswers, ticketQuestionState, pickedChoice, activeGroupsFor, applyDiscount } from "../lib/ticketCheckout";
 import { readYouthRules, childYouthStatus } from "../lib/youthRules";
 import { currentPriceText } from "../lib/eventClose";
+import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY } from "../legalText";
 
 const MAX_TICKETS = 5;
 const fmt = (c) => (c % 100 === 0 ? `$${c / 100}` : `$${(c / 100).toFixed(2)}`);
@@ -121,6 +122,11 @@ export default function GuestCheckout({ appCheckReady }) {
   const [fullFaceAck, setFullFaceAck] = useState(false);
   const [rulesAgreed, setRulesAgreed] = useState(false);
   const [showRules, setShowRules] = useState(false);
+  // Legal review 2026-12-13: guest buyers agree to the Terms and Privacy
+  // Policy (including no refunds) the same way app users do. The server
+  // refuses an order without it and keeps the version they agreed to.
+  const [termsAgreed, setTermsAgreed] = useState(false);
+  const [showLegal, setShowLegal] = useState(null); // null | "terms" | "privacy"
   const [codeInput, setCodeInput] = useState("");
   const [code, setCode] = useState(null);
   const [codeBusy, setCodeBusy] = useState(false);
@@ -246,6 +252,7 @@ export default function GuestCheckout({ appCheckReady }) {
     ...(guardianNeeded && !guardianOnSite ? [{ ticketKey: null, domId: "g-guardian", label: "Guardian on site" }] : []),
     ...(fullFaceNeeded && !fullFaceAck ? [{ ticketKey: null, domId: "g-fullface", label: "Full face protection" }] : []),
     ...(rules.length && !rulesAgreed ? [{ ticketKey: null, domId: "g-rules", label: "Agree to the event rules" }] : []),
+    ...(!termsAgreed ? [{ ticketKey: null, domId: "g-terms", label: "Agree to the Terms of Use" }] : []),
   ];
   const goTo = (n) => {
     if (n.ticketKey) setOpenKey(n.ticketKey);
@@ -301,6 +308,7 @@ export default function GuestCheckout({ appCheckReady }) {
           answers: v.answers,
         })),
         guardianOnSite, fullFaceAck, rulesAgreed,
+        termsAgreed, termsVersion: CURRENT_TERMS_VERSION,
         discountCode: disc?.discountCents > 0 ? code.key : null,
       });
       setCheckoutUrl(res.data.url);
@@ -536,6 +544,20 @@ export default function GuestCheckout({ appCheckReady }) {
           )}
         </div>
       )}
+      <div className="flex flex-col gap-2">
+        <Tick id="g-terms" on={termsAgreed} onClick={() => setTermsAgreed((x) => !x)}>
+          I agree to the Atlas Terms of Use and Privacy Policy{views.length > 1 ? " for everyone on this order" : ""}. All sales are final: Atlas doesn't give refunds. If the host cancels, paid tickets become a voucher for that host's future events.
+        </Tick>
+        <div className="flex gap-4 px-1">
+          <button onClick={() => setShowLegal((x) => (x === "terms" ? null : "terms"))} className="text-[12px] font-semibold text-left" style={{ color: T.accent }}>{showLegal === "terms" ? "Hide the Terms" : "Read the Terms"}</button>
+          <button onClick={() => setShowLegal((x) => (x === "privacy" ? null : "privacy"))} className="text-[12px] font-semibold text-left" style={{ color: T.accent }}>{showLegal === "privacy" ? "Hide the Privacy Policy" : "Read the Privacy Policy"}</button>
+        </div>
+        {showLegal && (
+          <div className="text-[12px] px-3 py-2 overflow-y-auto" style={{ color: T.ashDim, background: T.panel, borderRadius: T.rCard, maxHeight: 320, whiteSpace: "pre-wrap" }}>
+            {showLegal === "terms" ? TERMS_OF_USE : PRIVACY_POLICY}
+          </div>
+        )}
+      </div>
     </>
   );
 
