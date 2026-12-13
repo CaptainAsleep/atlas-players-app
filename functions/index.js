@@ -9418,6 +9418,9 @@ export const createGuestCheckout = onCall({ secrets: [stripeSecretKey], invoker:
       isMajor: "true",
       bookingFeeCents: String(fees.bookingFeeCents),
       expectedTotalCents: String(money.totals.amountTotalCents),
+      // Lasting record of the Terms version the buyer agreed to (the
+      // guestCheckouts doc is deleted 6 months after the event).
+      termsVersion: req.acks.termsVersion,
     },
     success_url: `${back}&paid=${guestRef.id}`,
     cancel_url: `${back}&cancelled=1`,
