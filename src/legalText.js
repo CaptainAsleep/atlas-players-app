@@ -15,13 +15,14 @@
 //   - legal-notice address (a registered agent or virtual mailbox, not a home address)
 //   - county for court disputes
 //   - how long waiver signatures are kept
-// And make the code match the text:
-//   - Privacy 5 (Deactivate / Delete my account, 12-month purge, 30-day delete):
-//     today deleteAccount leaves child profiles, vouchers and bookings behind,
-//     and there is no Deactivate option or purge job.
-//   - Privacy 6 (parent consent before a child's profile goes public or gets a
-//     card photo): the card consent still says "I'm 18 or older".
-//   - support@airsoftatlas.app must exist and forward to Michael.
+// Code that matches the text (branch legal-gaps-2027, 2026-12-13):
+//   - Privacy 5: Deactivate / Delete my account (functions/accountClosure.js,
+//     deactivateMyAccount, deleteMyAccount, purgeDeactivatedAccounts).
+//   - Privacy 6: parent consent before a child goes public or gets a card
+//     photo (src/ChildConsent.jsx, setChildConsent).
+//   - Terms 7: guest checkout buyers agree to these Terms (no refunds).
+// Still to do outside the code: support@airsoftatlas.app must exist and
+// forward to Michael (a Forward Email alias).
 // Lawyer questions kept out of the user-facing text:
 //   - Terms 7: voucher-only when the host cancels. Card networks usually side
 //     with the player when an event never happened, and Atlas is the merchant

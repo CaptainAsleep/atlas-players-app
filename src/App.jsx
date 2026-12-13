@@ -53,7 +53,8 @@ import { hasPackingList } from "./lib/packingList";
 import { PackingListPreview, PackingListCard } from "./PackingList";
 import { FONTS } from "./theme";
 import { httpsCallable } from "firebase/functions";
-import { functions as firebaseFunctions, reconnectFirestore } from "./lib/firebase";
+import { auth as firebaseAuth, functions as firebaseFunctions, reconnectFirestore } from "./lib/firebase";
+import { ChildConsentBox, giveChildConsent, useChildConsent } from "./ChildConsent";
 import { ThemeProvider, useTheme } from "./hooks/useTheme";
 // Paid skins (2026-11-09) — scope: project doc claude/atlas-skins-scope.md.
 import { AppearanceScreen, SkinPreviewChrome, SkinPurchaseSheet, SkinAddonPanel, EMPTY_SKIN_PICK, skinPickRequest, SkinsLaunchAnnouncement } from "./Skins";
@@ -9136,6 +9137,21 @@ function ChildPublicProfileCard({ dep, publicId }) {
   const [error, setError] = useState("");
   const isPublic = !!publicId;
   const name = dep.callsign || "Your child";
+  // Parent consent (legal review 2026-12-13): asked before a child goes
+  // public, and of parents whose child was public before it was asked.
+  const consent = useChildConsent(firebaseAuth.currentUser?.uid, dep.id);
+  const [consentTicked, setConsentTicked] = useState(false);
+  const needsConsent = !consent.loading && !consent.given;
+  const confirmConsent = async () => {
+    setBusy(true); setError("");
+    try {
+      await giveChildConsent(dep.id);
+    } catch (err) {
+      console.error("setChildConsent failed:", err);
+      setError(err?.message || "Couldn't save your consent. Try again.");
+    }
+    setBusy(false);
+  };
 
   useEffect(() => {
     if (!publicId) {
@@ -9152,6 +9168,7 @@ function ChildPublicProfileCard({ dep, publicId }) {
   const apply = async (on) => {
     setBusy(true); setError("");
     try {
+      if (on && needsConsent) await giveChildConsent(dep.id);
       await setChildProfilePublic(dep.id, on);
       setConfirm(null);
     } catch (err) {
@@ -9188,13 +9205,27 @@ function ChildPublicProfileCard({ dep, publicId }) {
           <p className="text-[12px] mb-3" style={{ ...body, color: T.ashDim }}>
             {name} will appear to everyone on Atlas like any player, in player search and on team rosters: <span style={{ color: T.ash }}>callsign, avatar icon, team and patches</span>. Their name, age, birthdate, games and your link to them stay private. You'll add {name} to teams from each team's page.
           </p>
+          {needsConsent && (
+            <div className="mb-3"><ChildConsentBox name={name} ticked={consentTicked} onToggle={() => setConsentTicked((x) => !x)} /></div>
+          )}
           <div className="flex gap-2">
             <button onClick={() => setConfirm(null)} disabled={busy} className="flex-1 py-2.5 text-[12px] font-medium" style={secondary}>Cancel</button>
-            <button onClick={() => apply(true)} disabled={busy} className="flex-1 py-2.5 text-[13px] font-semibold" style={{ ...primary, opacity: busy ? 0.6 : 1 }}>
+            <button onClick={() => apply(true)} disabled={busy || consent.loading || (needsConsent && !consentTicked)} className="flex-1 py-2.5 text-[13px] font-semibold" style={{ ...primary, opacity: busy || consent.loading || (needsConsent && !consentTicked) ? 0.6 : 1 }}>
               {busy ? "…" : `Make ${name} Public`}
             </button>
           </div>
         </>
+      )}
+      {isPublic && confirm !== "off" && needsConsent && (
+        <div className="mb-3 p-3" style={{ background: T.panelAlt, borderRadius: T.rCard }}>
+          <p className="text-[12px] mb-2" style={{ ...body, color: T.ash }}>
+            Atlas now asks parents to confirm consent for a public child profile. Confirm below to keep {name} public, or make {name} private. Until you confirm, {name}'s card can't be shared.
+          </p>
+          <ChildConsentBox name={name} ticked={consentTicked} onToggle={() => setConsentTicked((x) => !x)} />
+          <button onClick={confirmConsent} disabled={busy || !consentTicked} className="w-full mt-3 py-2.5 text-[13px] font-semibold" style={{ ...primary, opacity: busy || !consentTicked ? 0.6 : 1 }}>
+            {busy ? "…" : "Confirm consent"}
+          </button>
+        </div>
       )}
       {isPublic && confirm !== "off" && (
         <>

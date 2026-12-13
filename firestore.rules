@@ -1514,6 +1514,14 @@ service cloud.firestore {
       match /history/{entryId} {
         allow read, write: if false;
       }
+      // Parent consent per child (2026-12-13), written only by setChildConsent.
+      match /children/{dependentId} {
+        allow read: if request.auth != null && request.auth.uid == uid;
+        allow write: if false;
+        match /history/{entryId} {
+          allow read, write: if false;
+        }
+      }
     }
     // Trading + card packs consent (2026-11-09), Legendary-and-up only. Same
     // shape: your own current answer is readable; setCardPackConsent writes.

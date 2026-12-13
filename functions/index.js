@@ -5917,6 +5917,42 @@ async function makeChildPrivate(db, guardianUid, dependentId) {
   return members.size;
 }
 
+// Parent or guardian consent for a child (legal review 2026-12-13, Privacy
+// Policy section 6). Kept per child in cardConsents/{uid}/children/{depId}
+// with an append-only history, like the adult likeness consent. Required
+// before setChildProfilePublic makes a child public and before setCardPhoto
+// saves a child's card photo. Text and hash: src/ChildConsent.jsx and
+// cards.CHILD_CONSENT.
+function childConsentRef(db, uid, dependentId) {
+  return db.collection("cardConsents").doc(uid).collection("children").doc(dependentId);
+}
+async function hasChildConsent(db, uid, dependentId) {
+  return cards.childConsentIsCurrent((await childConsentRef(db, uid, dependentId).get()).data());
+}
+const CHILD_CONSENT_NEEDED = "Please confirm your consent as this child's parent or guardian first.";
+
+export const setChildConsent = onCall(async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  const { dependentId, version, termsHash } = request.data || {};
+  if (!isValidDependentId(dependentId)) throw new HttpsError("invalid-argument", "Missing child profile.");
+  if (cards.childConsentProblem({ version, termsHash })) {
+    throw new HttpsError("failed-precondition", "These terms have been updated. Close and reopen Atlas, then try again.");
+  }
+  const db = getFirestore();
+  const dep = await db.collection("users").doc(uid).collection("dependents").doc(dependentId).get();
+  if (!dep.exists) throw new HttpsError("not-found", "That child profile no longer exists.");
+  if (dep.data().graduatedAt) throw new HttpsError("failed-precondition", `${dep.data().callsign || "This profile"} has moved to their own account.`);
+  const record = {
+    guardianUid: uid, dependentId, choice: "in", version, termsSha256: termsHash,
+    at: FieldValue.serverTimestamp(),
+    userAgent: String(request.rawRequest?.headers?.["user-agent"] || "").slice(0, 300),
+  };
+  const ref = childConsentRef(db, uid, dependentId);
+  await commitInChunks(db, [(b) => b.set(ref, record), (b) => b.set(ref.collection("history").doc(), record)]);
+  return { ok: true };
+});
+
 // { dependentId, public: boolean } → { ok, public, publicId?, removedTeams? }
 export const setChildProfilePublic = onCall(async (request) => {
   if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
@@ -5934,6 +5970,7 @@ export const setChildProfilePublic = onCall(async (request) => {
   if (!depSnap.exists) throw new HttpsError("not-found", "That child profile no longer exists.");
   const dep = depSnap.data();
   if (dep.graduatedAt) throw new HttpsError("failed-precondition", `${dep.callsign || "This profile"} has moved to their own account.`);
+  if (!(await hasChildConsent(db, uid, dependentId))) throw new HttpsError("failed-precondition", CHILD_CONSENT_NEEDED, { needsConsent: true });
 
   const ptrRef = db.collection("users").doc(uid).collection("childPublic").doc(dependentId);
   const publicId = await db.runTransaction(async (t) => {
@@ -7366,7 +7403,7 @@ async function loadCardOwner(db, kind, id) {
       db.collection("childPublicLinks").doc(id).get(),
     ]);
     if (!pub.exists || !link.exists) return null;
-    return { ref: pub.ref, data: pub.data(), guardianUid: link.data().guardianUid };
+    return { ref: pub.ref, data: pub.data(), guardianUid: link.data().guardianUid, dependentId: link.data().dependentId || null };
   }
   const pub = await db.collection("publicProfiles").doc(id).get();
   return pub.exists ? { ref: pub.ref, data: pub.data(), guardianUid: null } : null;
@@ -7390,8 +7427,12 @@ export const issueCardToken = onCall(async (request) => {
   if (!owner) throw new HttpsError("not-found", ownerKind === "child" ? "That child profile isn't public." : "Profile not found.");
   if (ownerKind === "child" && owner.guardianUid !== uid) throw new HttpsError("permission-denied", "That isn't your child's card.");
   // Your own card can only be shown once you've said yes to the current
-  // likeness consent (setCardConsent). Kids' cards: parent consent is a
-  // separate, later step — unchanged here.
+  // likeness consent (setCardConsent). Kids' cards (2026-12-13): only once
+  // the parent has given the current child consent (setChildConsent), which
+  // also covers children made public before it existed.
+  if (ownerKind === "child" && !(owner.dependentId && await hasChildConsent(db, uid, owner.dependentId))) {
+    throw new HttpsError("failed-precondition", CHILD_CONSENT_NEEDED, { needsConsent: true });
+  }
   if (ownerKind === "adult") {
     const consent = await db.collection("cardConsents").doc(uid).get();
     if (!cards.consentIsCurrentIn(consent.exists ? consent.data() : null)) {
@@ -7991,6 +8032,7 @@ export const setCardPhoto = onCall(async (request) => {
   const [pre, preCredits] = await Promise.all([ref.get(), credits.get()]);
   if (!pre.exists) throw new HttpsError("not-found", isChild ? "That child profile no longer exists." : "Profile not found.");
   if (isChild && pre.data().graduatedAt) throw new HttpsError("failed-precondition", `${pre.data().callsign || "This profile"} has moved to their own account.`);
+  if (isChild && !(await hasChildConsent(db, uid, dependentId))) throw new HttpsError("failed-precondition", CHILD_CONSENT_NEEDED, { needsConsent: true });
   // Checked before uploading so nobody waits on an upload just to be asked to pay.
   if (!cardPhotos.cardPhotoPayment(pre.data().cardPhotoChanges, !preCredits.empty)) {
     throw new HttpsError("failed-precondition", NEEDS_PAYMENT_MSG, { needsPayment: true });
