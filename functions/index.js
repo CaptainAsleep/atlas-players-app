@@ -22,6 +22,10 @@ import { getStorage } from "firebase-admin/storage";
 import { SelectionError, resolveSelections, normalizeSelectionGroups, assertCapacity, assertCapacityForTickets, snapshotSelections, selectionPairs } from "./selections.js";
 import { TicketError, readTicketRequest, attendeeShape, roleKeysOf, resolveTicketAddons, ticketFees, ticketLineItems } from "./tickets.js";
 import { RegistrationError, checkTicketAnswers, registrationHasRequired } from "./registration.js";
+import { renderGuestButtonEmail } from "./guestButton.js";
+import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placeholderCallsign, renderGuestConfirmationEmail, renderGuestReminderEmail, guestReminderDue, dayNumber, accountProfileWrites, BUYER_KEY, normEmail, formatPhone } from "./guest.js";
+import { DISCOUNT_FLOOR_CENTS, discountKey, discountLabel, checkCodeUsable, applyDiscount } from "./discounts.js";
+import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit, answersDeleteBefore, renderMissingAnswersEmail } from "./answers.js";
 import { passedFeeCents as computePassedFeeCents } from "./fees.js";
 import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant } from "./skins.js";
 import { checkoutAction, paymentKindOf, paymentIssueId, paymentIssueDoc, renderPaymentIssueAlert } from "./paymentSafety.js";
@@ -75,6 +79,7 @@ const staffVerifyEmailTemplate = readFileSync(path.join(templatesDir, "staff-ver
 const staffNoticeTemplate = readFileSync(path.join(templatesDir, "staff-notice.html"), "utf-8");
 import { isPartyBooking, renderPartyBookingEmail } from "./bookingPartyEmail.js";
 import { hasVenueWaiver, venueSigId } from "./venueWaiver.js";
+import { attendeeWaiverPatch } from "./waiverBackfill.js";
 import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems } from "./packingList.js";
 import { termsOf, sameTerms, normalizeCounter, VenueRequestError, approvalNeeded, describeTerms, changedTermLabels, cleanNote, venueChecksIn, organizerChecksIn } from "./venueRequests.js";
 import { renderPackingBlock, insertPackingBlock, addDaysStr, localDateIn } from "./packingEmail.js";
@@ -833,43 +838,51 @@ function assertRegistrationClient(eventData, ticketReq) {
 
 // Validates a whole per-ticket purchase: who's coming (resolveAttendees, as
 // every path), each ticket's picks and price, add-ons, and answers.
+// Prices and checks a list of tickets: each ticket's picks and price,
+// add-ons (role limits, per-person max) and answers. Shared by the app's
+// per-ticket checkout and guest checkout (Phase C), so they can't drift.
+// app: true skips "guest checkout only" questions (the app already knows).
+function priceTicketList({ eventData, fieldData, tickets, nameOf, app }) {
+  const groups = normalizeSelectionGroups(eventData);
+  const priced = tickets.map((t) => {
+    const r = resolveEntryPrice(eventData, null, t.selections, fieldData);
+    return { ...t, resolved: r.resolved, selections: r.selections, entryPriceCents: r.entryPriceCents, priceTier: r.priceTier, label: r.selectedChoice?.label || "", roleKeys: roleKeysOf(groups, r.selections) };
+  });
+  const addons = resolveTicketAddons(fieldData?.rentals, priced.map((t) => ({ key: t.key, roleKeys: t.roleKeys, addons: t.addons })));
+  const reg = eventData.registration || null;
+  for (const t of priced) {
+    const r = checkTicketAnswers(reg, { app, roleKeys: t.roleKeys, addonIds: (addons.perTicket[t.key] || []).map((a) => a.id), answers: t.answers });
+    if (r.missing.length) {
+      throw new HttpsError("failed-precondition", `${nameOf(t)}: ${r.missing.length} required question${r.missing.length === 1 ? "" : "s"} still need${r.missing.length === 1 ? "s" : ""} an answer.`);
+    }
+    t.cleanAnswers = r.answers;
+    t.addonDetails = addons.perTicket[t.key] || [];
+  }
+  const entries = priced.map((t) => t.entryPriceCents);
+  const uniform = entries.every((e) => e === entries[0]);
+  return {
+    tickets: priced,
+    entries,
+    addons,
+    uniformEntryCents: uniform ? entries[0] : null,
+    ticketsTotalCents: entries.reduce((a, b) => a + b, 0),
+    priceTier: priced[0].priceTier,
+    summaryChoice: priced[0].label ? { label: priced[0].label, priceCents: priced[0].entryPriceCents } : null,
+  };
+}
+
 async function resolveTicketPurchase(db, { uid, eventId, eventData, fieldData, tickets, data, profileData }) {
   const shape = attendeeShape(tickets);
   const attendees = await resolveAttendees(db, { uid, eventId, eventData, fieldData, profileData, dependentIds: shape.dependentIds, guardianPlaying: shape.guardianPlaying, ...readYouthAcks(data) });
-  const groups = normalizeSelectionGroups(eventData);
   const depById = Object.fromEntries(attendees.dependents.map((d) => [d.id, d]));
   const nameOf = (t) => (t.key === "self" ? "Your ticket" : `${depById[t.key]?.callsign || "A child"}'s ticket`);
   try {
-    const priced = tickets.map((t) => {
-      const r = resolveEntryPrice(eventData, null, t.selections, fieldData);
-      return { ...t, resolved: r.resolved, selections: r.selections, entryPriceCents: r.entryPriceCents, priceTier: r.priceTier, label: r.selectedChoice?.label || "", roleKeys: roleKeysOf(groups, r.selections) };
-    });
-    const addons = resolveTicketAddons(fieldData?.rentals, priced.map((t) => ({ key: t.key, roleKeys: t.roleKeys, addons: t.addons })));
-    const reg = eventData.registration || null;
-    for (const t of priced) {
-      const r = checkTicketAnswers(reg, { app: true, roleKeys: t.roleKeys, addonIds: (addons.perTicket[t.key] || []).map((a) => a.id), answers: t.answers });
-      if (r.missing.length) {
-        throw new HttpsError("failed-precondition", `${nameOf(t)}: ${r.missing.length} required question${r.missing.length === 1 ? "" : "s"} still need${r.missing.length === 1 ? "s" : ""} an answer.`);
-      }
-      t.cleanAnswers = r.answers;
-      t.addonDetails = addons.perTicket[t.key] || [];
+    const priced = priceTicketList({ eventData, fieldData, tickets, nameOf, app: true });
+    for (const t of priced.tickets) {
       t.kind = t.key === "self" ? "adult" : "minor";
       t.callsign = t.key === "self" ? null : depById[t.key]?.callsign || "Child";
     }
-    const entries = priced.map((t) => t.entryPriceCents);
-    const uniform = entries.every((e) => e === entries[0]);
-    return {
-      attendees,
-      tickets: priced,
-      entries,
-      addons,
-      uniformEntryCents: uniform ? entries[0] : null,
-      ticketsTotalCents: entries.reduce((a, b) => a + b, 0),
-      priceTier: priced[0].priceTier,
-      // Older readers show one label per booking: the booker's own picks
-      // (or the first ticket's on a child-only booking).
-      summaryChoice: priced[0].label ? { label: priced[0].label, priceCents: priced[0].entryPriceCents } : null,
-    };
+    return { attendees, ...priced };
   } catch (err) {
     throw ticketHttpsError(err);
   }
@@ -941,11 +954,88 @@ function draftBookingFields(draft, eventData, parsedRentals, ticketsTotalMeta) {
   };
 }
 
+// --- Discount codes (Phase B4, 2026-12-09; logic in discounts.js) -----------
+// The code doc lives on the organizer's owners doc; a per-account count of
+// purchases with it in discountRedemptions/{ownerId}_{KEY}_{uid}.
+function todayInEventZone(eventData, fieldData) {
+  const tz = timeZoneForState(eventData.venueState || stateFromCity(fieldData?.city)) || "America/Detroit";
+  return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+}
+function discountRefs(db, ownerId, key, uid) {
+  return {
+    codeRef: db.collection("owners").doc(ownerId).collection("discountCodes").doc(key),
+    redemptionRef: db.collection("discountRedemptions").doc(`${ownerId}_${key}_${uid}`),
+  };
+}
+// Reads and checks a typed code for this buyer and event. Throws a
+// player-facing HttpsError when it can't be used. null when no code typed.
+async function resolveDiscountCode(db, { uid, eventId, eventData, fieldData, code }) {
+  const key = discountKey(code).slice(0, 30);
+  if (!key) return null;
+  if (!eventData.hostOwnerId) throw new HttpsError("failed-precondition", "Codes only work on organizer events.");
+  if (!/^[A-Z0-9_-]+$/.test(key)) throw new HttpsError("failed-precondition", "That code isn't recognized.");
+  const { codeRef, redemptionRef } = discountRefs(db, eventData.hostOwnerId, key, uid);
+  const [codeSnap, redSnap] = await Promise.all([codeRef.get(), uid ? redemptionRef.get() : Promise.resolve(null)]);
+  const d = codeSnap.exists ? codeSnap.data() : null;
+  const check = checkCodeUsable(d, { eventId, today: todayInEventZone(eventData, fieldData), playerUses: redSnap?.exists ? redSnap.data().count || 0 : 0 });
+  if (!check.ok) throw new HttpsError("failed-precondition", check.reason);
+  return { key, display: d.code || key, ownerId: eventData.hostOwnerId, doc: d };
+}
+// Rewrites a per-ticket purchase's prices with the discount applied.
+function discountPurchase(purchase, codeDoc) {
+  const r = applyDiscount({ entries: purchase.entries, addons: purchase.addons.combined, code: codeDoc });
+  if (r.discountCents <= 0) return { discountCents: 0, clamped: r.clamped };
+  purchase.entries = r.entries;
+  purchase.tickets.forEach((t, i) => { t.entryPriceCents = r.entries[i]; });
+  purchase.ticketsTotalCents = r.entries.reduce((s, e) => s + e, 0);
+  purchase.uniformEntryCents = r.entries.every((e) => e === r.entries[0]) ? r.entries[0] : null;
+  const unit = Object.fromEntries(r.addons.map((a) => [a.id, a]));
+  purchase.addons.combined = r.addons;
+  purchase.addons.rentalsCents = r.addons.reduce((s, a) => s + a.priceCents * a.qty, 0);
+  purchase.tickets.forEach((t) => { t.addonDetails = (t.addonDetails || []).map((a) => ({ ...a, priceCents: unit[a.id]?.priceCents ?? a.priceCents, listPriceCents: a.priceCents })); });
+  return { discountCents: r.discountCents, clamped: r.clamped };
+}
+
+// Player app: "Apply" next to the code box. Checks the code for this buyer
+// and event and returns what it does; the app works out the new total with
+// the same math (applyDiscount). Limited per account per day so codes can't
+// be guessed by brute force.
+const DISCOUNT_PREVIEWS_PER_DAY = 40;
+export const previewDiscountCode = onCall({ invoker: "public" }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Sign in first.");
+  const uid = request.auth.uid;
+  const eventId = String(request.data?.eventId || "");
+  const code = String(request.data?.code || "");
+  if (!eventId || !code.trim()) throw new HttpsError("invalid-argument", "Enter a code.");
+  const db = getFirestore();
+  const day = new Date().toISOString().slice(0, 10);
+  const counterRef = db.collection("discountPreviewCounts").doc(`${uid}_${day}`);
+  const n = await db.runTransaction(async (t) => {
+    const s = await t.get(counterRef);
+    const next = (s.exists ? s.data().count || 0 : 0) + 1;
+    t.set(counterRef, { uid, day, count: next });
+    return next;
+  });
+  if (n > DISCOUNT_PREVIEWS_PER_DAY) throw new HttpsError("resource-exhausted", "Too many code tries today. Try again tomorrow.");
+  const eventSnap = await db.collection("events").doc(eventId).get();
+  if (!eventSnap.exists) throw new HttpsError("not-found", "Event not found.");
+  const eventData = eventSnap.data();
+  if (!isMajorEvent(eventData)) return { ok: false, reason: "Codes only work on organizer events." };
+  const { fieldData } = await resolveEventHost(db, eventData);
+  try {
+    const r = await resolveDiscountCode(db, { uid, eventId, eventData, fieldData, code });
+    return { ok: true, key: r.key, code: r.display, kind: r.doc.kind, percentOff: r.doc.percentOff ?? null, amountOffCents: r.doc.amountOffCents ?? null, label: discountLabel(r.doc), floorCents: DISCOUNT_FLOOR_CENTS };
+  } catch (err) {
+    if (err instanceof HttpsError) return { ok: false, reason: err.message };
+    throw err;
+  }
+});
+
 // Stable id for a checkout draft: the same purchase (same tickets, picks,
 // add-ons, answers) always gets the same id, so a repeat tap reuses the same
 // Stripe session (idempotency key), and any change gets a fresh one.
-function checkoutDraftId(uid, eventId, priceTier, tickets) {
-  const canon = JSON.stringify({ uid, eventId, priceTier: priceTier || null, t: tickets.map((t) => [t.key, selectionPairs(t.selections), (t.addonDetails || []).map((a) => [a.id, a.qty]), t.cleanAnswers || {}]) });
+function checkoutDraftId(uid, eventId, priceTier, tickets, discountKeyPart = null) {
+  const canon = JSON.stringify({ uid, eventId, priceTier: priceTier || null, t: tickets.map((t) => [t.key, selectionPairs(t.selections), (t.addonDetails || []).map((a) => [a.id, a.qty]), t.cleanAnswers || {}]), ...(discountKeyPart ? { dk: discountKeyPart } : {}) });
   return `${eventId}_${createHash("sha256").update(canon).digest("hex").slice(0, 24)}`;
 }
 
@@ -1025,6 +1115,12 @@ export const createBookingCheckout = onCall(
     if (ticketReq && !isMajor) throw new HttpsError("invalid-argument", "Per-ticket booking is only for Major events.");
     assertRegistrationClient(eventData, ticketReq);
     const purchase = ticketReq ? await resolveTicketPurchase(db, { uid, eventId, eventData, fieldData, tickets: ticketReq, data: request.data }) : null;
+    // Phase B4: a discount code (per-ticket Major checkouts only). Applied to
+    // the prices before fees, so Atlas's fee is on the discounted price.
+    const discount = purchase && request.data?.discountCode
+      ? await resolveDiscountCode(db, { uid, eventId, eventData, fieldData, code: request.data.discountCode })
+      : null;
+    const discountResult = discount ? discountPurchase(purchase, discount.doc) : { discountCents: 0 };
     const attendees = purchase
       ? purchase.attendees
       : await resolveAttendees(db, { uid, eventId, eventData, fieldData, dependentIds: request.data?.attendeeDependentIds, guardianPlaying: readGuardianPlaying(request.data), ...readYouthAcks(request.data) });
@@ -1161,7 +1257,7 @@ export const createBookingCheckout = onCall(
       },
       quantity: l.quantity,
     }));
-    const draftId = purchase ? checkoutDraftId(uid, eventId, priceTier, purchase.tickets) : null;
+    const draftId = purchase ? checkoutDraftId(uid, eventId, priceTier, purchase.tickets, discountResult.discountCents > 0 ? discount.key : null) : null;
 
     // A deterministic key, not a random one — the whole point is that a
     // second call for the same player + event (impatient re-tap after the
@@ -1252,6 +1348,8 @@ export const createBookingCheckout = onCall(
         // Per-ticket purchases: the tickets' sum (the webhook's total check
         // uses it) and the draft holding each ticket's picks and answers.
         ...(purchase ? { ticketsTotalCents: String(ticketsTotalCents), draftId } : {}),
+        // Discount code (the prices above are already discounted).
+        ...(discountResult.discountCents > 0 ? { discountCode: discount.key, discountDisplay: discount.display.slice(0, 40), discountOwnerId: discount.ownerId, discountCents: String(discountResult.discountCents) } : {}),
         // "prepay" | "day_of" — only on events with a day-of price.
         ...(priceTier ? { priceTier } : {}),
         ...(selectedChoice ? { selectedChoiceLabel: String(selectedChoice.label).slice(0, 450), selectedChoicePriceCents: String(selectedChoice.priceCents) } : {}),
@@ -2536,7 +2634,7 @@ export const bookEventWithVoucher = onCall(
 // live inline in stripeWebhook (moved out 2026-12-06 so the same code runs
 // for checkout.session.async_payment_succeeded too).
 async function handleBookingPaid(db, session) {
-  const { firebaseUid: uid, eventId, fieldId, bookingFeeCents, entryPriceCents, priceTier, selectedChoiceLabel, selectedChoicePriceCents, walkOnNearField, selectedRentals, selections: selectionsMeta, attendeeDependentIds: attendeeIdsMeta, passFeeToPlayer: passFeeMeta, passedFeeCents: passedFeeMeta, guardianPlaying: guardianPlayingMeta, ticketsTotalCents: ticketsTotalMeta, draftId } = session.metadata;
+  const { firebaseUid: uid, eventId, fieldId, bookingFeeCents, entryPriceCents, priceTier, selectedChoiceLabel, selectedChoicePriceCents, walkOnNearField, selectedRentals, selections: selectionsMeta, attendeeDependentIds: attendeeIdsMeta, passFeeToPlayer: passFeeMeta, passedFeeCents: passedFeeMeta, guardianPlaying: guardianPlayingMeta, ticketsTotalCents: ticketsTotalMeta, draftId, discountCode: discountKeyMeta, discountOwnerId: discountOwnerMeta, discountCents: discountCentsMeta, discountDisplay: discountDisplayMeta } = session.metadata;
   if (!uid || !eventId) {
     console.error(`stripeWebhook: booking session ${session.id} has no uid/eventId in metadata — nothing booked.`);
     await recordPaymentIssue(db, session, { kind: "booking", reason: "bad_metadata" });
@@ -2645,12 +2743,17 @@ async function handleBookingPaid(db, session) {
   // guards against two people finishing checkout at nearly the
   // same instant, since it's the one place that actually
   // creates the booking record.
+  // Discount code use (Phase B4): counted here, once the payment is real.
+  // Never refuses a paid booking; a rare extra use past a limit is accepted.
+  const discRefs = discountKeyMeta && discountOwnerMeta ? discountRefs(db, discountOwnerMeta, discountKeyMeta, uid) : null;
   await db.runTransaction(async (t) => {
-    const [eventSnap, existingBooking, profileSnap, priorBookingsSnap] = await Promise.all([
+    const [eventSnap, existingBooking, profileSnap, priorBookingsSnap, discCodeSnap, discRedSnap] = await Promise.all([
       t.get(eventRef),
       t.get(bookingRef),
       t.get(db.collection("users").doc(uid)),
       walkOnNear ? t.get(db.collection("users").doc(uid).collection("bookings").limit(1)) : Promise.resolve(null),
+      discRefs ? t.get(discRefs.codeRef) : Promise.resolve(null),
+      discRefs ? t.get(discRefs.redemptionRef) : Promise.resolve(null),
     ]);
     if (existingBooking.exists) return; // already booked somehow — don't double up
     // Skin add-on reads — before any write in this transaction.
@@ -2728,10 +2831,15 @@ async function handleBookingPaid(db, session) {
       // show one team per booking — the first ticket's picks as `selections`.
       ...(draft ? draftBookingFields(draft, eventData, parsedRentals, ticketsTotalMeta) : {}),
       ...(answersMissing ? { answersMissing: true, ticketsTotalCents: Number(ticketsTotalMeta) || 0 } : {}),
+      ...(discRefs ? { discountCode: discountDisplayMeta || discountKeyMeta, discountKey: discountKeyMeta, discountOwnerId: discountOwnerMeta, discountCents: Number(discountCentsMeta) || 0 } : {}),
       ...walkOnFields,
       ...attendeePublicFields(profileData, dependentSnapshots, webhookGuardianPlaying),
     });
     writeAttendeeDetails(t, bookingRef, uid, profileData, dependentSnapshots, webhookGuardianPlaying);
+    if (discRefs) {
+      if (discCodeSnap?.exists) t.update(discRefs.codeRef, { uses: (discCodeSnap.data().uses || 0) + 1 });
+      t.set(discRefs.redemptionRef, { ownerId: discountOwnerMeta, key: discountKeyMeta, uid, count: (discRedSnap?.exists ? discRedSnap.data().count || 0 : 0) + 1, lastEventId: eventId, lastAt: now });
+    }
     if (draft) {
       writeRegistrations(t, eventRef, { uid, eventId, eventData, tickets: draft.tickets.map((d) => ({ ...d, cleanAnswers: d.answers || {} })), now, source: "checkout" });
       t.delete(db.collection("checkoutDrafts").doc(draftId));
@@ -2766,6 +2874,7 @@ async function routePaidSession(db, session) {
     case "cardPhoto": return handleCardPhotoPaid(db, session);
     case "teamTickets": return handleTeamTicketsPaid(db, session);
     case "booking": return handleBookingPaid(db, session);
+    case "guestBooking": return handleGuestPaid(db, session);
     default: return undefined;
   }
 }
@@ -3586,6 +3695,14 @@ export const sendBookingConfirmationEmail = onDocumentCreated(
   async (event) => {
     const { userId, eventId } = event.params;
     const booking = event.data.data() || {};
+    // Guest checkout (Phase C) sends its own co-branded confirmation.
+    if (booking.source === "guest") return;
+    // Imported from an organizer's old ticket page (Phase C5): the same
+    // co-branded email, with "moved to Atlas" wording and no payment.
+    if (booking.source === "import") {
+      await sendImportedTicketEmail(getFirestore(), userId, eventId).catch((err) => console.error(`imported ticket email ${userId}/${eventId}:`, err?.message || err));
+      return;
+    }
     // Moved here by an admin (adminMoveBooking): that sends its own email,
     // without "your payment" copy, since this player didn't pay.
     if (booking.movedFrom) return;
@@ -4334,7 +4451,8 @@ export const adminMoveBooking = onCall({ invoker: "public", secrets: [resendApiK
   let code;
   try {
     code = await db.runTransaction(async (t) => {
-      const [b, m, tb, mc] = await Promise.all([t.get(fromBookingRef), t.get(fromMirrorRef), t.get(toBookingRef), moveCounterRef ? t.get(moveCounterRef) : Promise.resolve(null)]);
+      const fromRegRef = db.collection("events").doc(eventId).collection("registrations").doc(`${fromUid}_self`);
+      const [b, m, tb, mc, fromReg] = await Promise.all([t.get(fromBookingRef), t.get(fromMirrorRef), t.get(toBookingRef), moveCounterRef ? t.get(moveCounterRef) : Promise.resolve(null), t.get(fromRegRef)]);
       const again = planBookingMove({ booking: b.exists ? b.data() : null, fromUid, toUid: targetUid, toAlreadyBooked: tb.exists });
       if (again.blockers.length) throw new HttpsError("failed-precondition", again.blockers[0]);
       let counterNext = null;
@@ -4360,6 +4478,11 @@ export const adminMoveBooking = onCall({ invoker: "public", secrets: [resendApiK
       t.set(toMirrorRef, buildMovedMirror(mirror, { fromUid, movedAt: now }));
       t.delete(fromBookingRef);
       if (m.exists) t.delete(fromMirrorRef);
+      // Registration answers (Phase B) travel with the ticket.
+      if (fromReg.exists) {
+        t.set(db.collection("events").doc(eventId).collection("registrations").doc(`${targetUid}_self`), { ...fromReg.data(), uid: targetUid, movedFrom: { uid: fromUid, at: now } });
+        t.delete(fromRegRef);
+      }
       t.delete(db.collection("bookingCodes").doc(bookingCodeDocId(eventId, fromUid)));
       writeBookingCode(t, db, { code: newCode, eventId, uid: targetUid, fieldId: eventData.fieldId ?? null, hostOwnerId: eventData.hostOwnerId || null, now });
       t.set(db.collection("movedBookings").doc(movedBookingId(eventId, fromUid)), {
@@ -5411,6 +5534,22 @@ export const syncProfileCopies = onDocumentUpdated("publicProfiles/{uid}", async
   const updates = await collectProfileCopyUpdates(db, uid, fresh.data(), todayInDetroit());
   await applyProfileCopyUpdates(db, updates);
   console.log(`syncProfileCopies: ${uid} -> ${updates.length} copies updated`);
+});
+
+// Waiver signed after booking (Phase C4, 2026-12-10): copy a child's new
+// signature onto their attendeeDetails record, which was booked without one
+// (guest checkout, or a booking made before the waiver existed). Check-in,
+// rosters and the owner apps all read the record. waiverBackfill.js.
+export const onChildWaiverSigned = onDocumentCreated("waiverSignatures/{sigId}", async (event) => {
+  const sig = event.data?.data();
+  if (!sig?.dependentId || !sig.uid || !sig.eventId || sig.guardianAbsent === true) return;
+  const db = getFirestore();
+  const ref = db.collection("events").doc(sig.eventId).collection("bookings").doc(sig.uid).collection("attendeeDetails").doc(sig.dependentId);
+  await db.runTransaction(async (t) => {
+    const snap = await t.get(ref);
+    const patch = attendeeWaiverPatch(event.params.sigId, sig, snap.exists ? snap.data() : null);
+    if (patch) t.update(ref, patch);
+  });
 });
 
 // ===========================================================================
@@ -8849,4 +8988,927 @@ export const sweepCheckoutDrafts = onSchedule({ schedule: "every 24 hours", time
     if (snap.size < 300) break;
   }
   if (removed) console.log(`sweepCheckoutDrafts: removed ${removed} stale draft(s).`);
+  // Guest checkouts never paid (Phase C) and expired rate-limit windows.
+  let guests = 0;
+  for (;;) {
+    const snap = await db.collection("guestCheckouts").where("createdAt", "<", cutoff).limit(300).get();
+    const stale = snap.docs.filter((d) => d.data().status !== "done");
+    if (stale.length) { const b = db.batch(); stale.forEach((d) => b.delete(d.ref)); await b.commit(); guests += stale.length; }
+    if (snap.size < 300) break;
+  }
+  const rl = await db.collection("guestRateLimits").where("expiresAt", "<", new Date()).limit(500).get();
+  if (!rl.empty) { const b = db.batch(); rl.docs.forEach((d) => b.delete(d.ref)); await b.commit(); }
+  if (guests || !rl.empty) console.log(`sweepCheckoutDrafts: removed ${guests} unpaid guest checkout(s), ${rl.size} rate window(s).`);
+  // Paid guest checkouts, 6 months after their event ended (same retention
+  // as registration answers, answersDeleteBefore). The bookings, accounts and
+  // child profiles they created stay; only this purchase record goes.
+  const keepAfter = answersDeleteBefore();
+  let paidGone = 0;
+  for (;;) {
+    const snap = await db.collection("guestCheckouts").where("eventEndDate", "<", keepAfter).limit(300).get();
+    if (snap.empty) break;
+    const b = db.batch();
+    snap.docs.forEach((d) => b.delete(d.ref));
+    await b.commit();
+    paidGone += snap.size;
+    if (snap.size < 300) break;
+  }
+  if (paidGone) console.log(`sweepCheckoutDrafts: removed ${paidGone} guest checkout(s) past retention.`);
+});
+
+// ===========================================================================
+// Registration answers after booking (Phase B3, 2026-12-09). Logic in
+// answers.js. Plan: claude/atlas-phase-b-app-checkout-plan.md.
+// ===========================================================================
+
+// Ticket keys on a booking (older party bookings: child ids from the private
+// attendeeDetails, read only when the booking has children).
+async function bookingTicketKeys(bookingRef, booking) {
+  if (Array.isArray(booking?.attendeePicks) && booking.attendeePicks.length > 0) return ticketKeysForBooking(booking);
+  const hasKids = (booking?.attendees || []).some((a) => a?.kind === "minor");
+  const det = hasKids ? await bookingRef.collection("attendeeDetails").get() : null;
+  return ticketKeysForBooking(booking, det ? det.docs.map((d) => d.id) : []);
+}
+
+function ticketDisplayName(booking, key) {
+  if (key === "self") return "you";
+  const pick = (booking?.attendeePicks || []).find((p) => p?.key === key);
+  return pick?.callsign || "your child";
+}
+
+// A player saves (or edits) one ticket's answers. Until ticket sales close,
+// anything can change except must-ticks that were ticked. After that, only
+// blank questions can be filled (questions added late). Partial saves are
+// fine; the reply says how many required answers are still missing.
+export const saveRegistrationAnswers = onCall({ invoker: "public" }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Sign in first.");
+  const uid = request.auth.uid;
+  const eventId = String(request.data?.eventId || "");
+  const key = String(request.data?.key || "");
+  const raw = request.data?.answers;
+  if (!eventId || !key || !raw || typeof raw !== "object" || Array.isArray(raw)) throw new HttpsError("invalid-argument", "Missing answers.");
+  const db = getFirestore();
+  const eventRef = db.collection("events").doc(eventId);
+  const eventSnap = await eventRef.get();
+  if (!eventSnap.exists) throw new HttpsError("not-found", "Event not found.");
+  const eventData = eventSnap.data();
+  const reg = eventData.registration;
+  if (!reg || typeof reg !== "object") throw new HttpsError("failed-precondition", "This event has no questions to answer.");
+  const bookingRef = eventRef.collection("bookings").doc(uid);
+  const bookingSnap = await bookingRef.get();
+  if (!bookingSnap.exists) throw new HttpsError("not-found", "You don't have a ticket to this event.");
+  const booking = bookingSnap.data();
+  const keys = await bookingTicketKeys(bookingRef, booking);
+  if (!keys.includes(key)) throw new HttpsError("invalid-argument", "That ticket isn't on your booking.");
+  const { fieldData } = await resolveEventHost(db, eventData);
+  try {
+    assertEventStillOpen(eventData, fieldData);
+  } catch {
+    throw new HttpsError("failed-precondition", "This event has ended, so answers can't be changed.");
+  }
+  const salesClosed = isSalesClosed(eventData, eventData.venueState || stateFromCity(fieldData?.city), Date.now());
+  const regRef = eventRef.collection("registrations").doc(`${uid}_${key}`);
+  const prevSnap = await regRef.get();
+  const prev = prevSnap.exists ? prevSnap.data() : null;
+  const merged = mergeAnswerEdit(reg, prev?.answers, raw, { salesClosed });
+  const ctx = ticketContext(booking, key, normalizeSelectionGroups(eventData));
+  let cleaned;
+  try {
+    cleaned = checkTicketAnswers(reg, { ...ctx, answers: merged, app: true });
+  } catch (err) {
+    if (err instanceof RegistrationError) throw new HttpsError("invalid-argument", err.message);
+    throw err;
+  }
+  const changed = !prev || JSON.stringify(prev.answers || {}) !== JSON.stringify(cleaned.answers);
+  const pick = (booking.attendeePicks || []).find((p) => p?.key === key);
+  const now = new Date();
+  if (changed) {
+    await regRef.set({
+      uid, eventId, key,
+      kind: pick?.kind || (key === "self" ? "adult" : "minor"),
+      ...(pick?.callsign ? { callsign: pick.callsign } : {}),
+      answers: cleaned.answers,
+      answeredAt: prev?.answeredAt || now,
+      // "edited [date]" on the roster: only a change to answers that existed.
+      editedAt: prev ? now : null,
+      source: prev?.source || "app",
+      eventEndDate: eventData.endDate || eventData.date || null,
+      // Guest-checkout fields (Phase C) survive an answer edit.
+      ...(prev?.contact ? { contact: prev.contact } : {}),
+      ...(prev?.answeredBy ? { answeredBy: prev.answeredBy, ackedForYou: prev.ackedForYou || null, agreementsConfirmedAt: prev.agreementsConfirmedAt || null } : {}),
+    });
+  }
+  return { saved: changed, missing: cleaned.missing.length, salesClosed };
+});
+
+// Phase C4 (2026-12-10): an adult whose guest ticket was bought by someone
+// else confirms, when signing the waiver, the agreements the buyer ticked
+// for them. { eventId } → { ok }. Only their own ticket; no-op if already done.
+export const confirmMyAgreements = onCall({ invoker: "public" }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Sign in first.");
+  const uid = request.auth.uid;
+  const eventId = String(request.data?.eventId || "");
+  if (!eventId) throw new HttpsError("invalid-argument", "Missing event.");
+  const db = getFirestore();
+  const regRef = db.collection("events").doc(eventId).collection("registrations").doc(`${uid}_self`);
+  await db.runTransaction(async (t) => {
+    const snap = await t.get(regRef);
+    if (!snap.exists || snap.data().uid !== uid || !snap.data().answeredBy || snap.data().agreementsConfirmedAt) return;
+    t.update(regRef, { agreementsConfirmedAt: new Date() });
+  });
+  return { ok: true };
+});
+
+// Organizer: email ticket holders who still owe required answers (after
+// adding questions). { send: false } only counts them, for the "Email the N
+// ticket holders?" prompt; { send: true } emails each account once (a
+// parent for their children's tickets too). At most once per 6 hours.
+const ANSWERS_EMAIL_GAP_MS = 6 * 3600 * 1000;
+export const emailMissingAnswers = onCall({ secrets: [resendApiKey], invoker: "public", timeoutSeconds: 300 }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Sign in first.");
+  const callerUid = request.auth.uid;
+  const eventId = String(request.data?.eventId || "");
+  const send = request.data?.send === true;
+  if (!eventId) throw new HttpsError("invalid-argument", "Missing event.");
+  const db = getFirestore();
+  const eventRef = db.collection("events").doc(eventId);
+  const eventSnap = await eventRef.get();
+  if (!eventSnap.exists) throw new HttpsError("not-found", "Event not found.");
+  const eventData = eventSnap.data();
+  if (eventData.hostOwnerId !== callerUid && callerUid !== ADMIN_UID) throw new HttpsError("permission-denied", "Only this event's organizer can do that.");
+  const reg = eventData.registration;
+  if (!registrationHasRequired(reg)) return { accounts: 0, sent: 0, failed: 0 };
+  const groups = normalizeSelectionGroups(eventData);
+  const [bookingsSnap, regsSnap] = await Promise.all([eventRef.collection("bookings").get(), eventRef.collection("registrations").get()]);
+  const answersById = Object.fromEntries(regsSnap.docs.map((d) => [d.id, d.data().answers || {}]));
+  const targets = [];
+  for (const d of bookingsSnap.docs) {
+    const b = d.data();
+    const keys = await bookingTicketKeys(d.ref, b);
+    const names = keys.filter((k) => missingForTicket(reg, ticketContext(b, k, groups), answersById[`${d.id}_${k}`]).length > 0).map((k) => ticketDisplayName(b, k));
+    if (names.length) targets.push({ uid: d.id, names });
+  }
+  if (!send) return { accounts: targets.length, sent: 0, failed: 0 };
+  const last = eventData.answersEmailAt?.toMillis?.() || 0;
+  if (Date.now() - last < ANSWERS_EMAIL_GAP_MS) throw new HttpsError("resource-exhausted", "An email about missing answers went out in the last 6 hours. Try again later.");
+  if (targets.length === 0) return { accounts: 0, sent: 0, failed: 0 };
+  await eventRef.update({ answersEmailAt: new Date() });
+  const ownerSnap = eventData.hostOwnerId ? await db.collection("owners").doc(eventData.hostOwnerId).get() : null;
+  const organizerName = ownerSnap?.data()?.organizerName || eventData.hostName || null;
+  const resend = new Resend(resendApiKey.value());
+  let sent = 0;
+  let failed = 0;
+  for (const tgt of targets) {
+    try {
+      const email = (await getAuth().getUser(tgt.uid)).email;
+      if (!email) { failed += 1; continue; }
+      const m = renderMissingAnswersEmail({ organizerName, eventTitle: eventData.title || "your event", eventDate: formatEventDateForEmail(eventData.date, eventData.endDate), ticketNames: tgt.names });
+      const { error } = await resend.emails.send({ from: ATLAS_EMAIL_FROM, to: email, subject: m.subject, html: m.html });
+      if (error) { failed += 1; console.error(`emailMissingAnswers: ${tgt.uid}:`, error); } else sent += 1;
+    } catch (err) {
+      failed += 1;
+      console.error(`emailMissingAnswers: ${tgt.uid}:`, err?.message || err);
+    }
+  }
+  console.log(`emailMissingAnswers: ${eventId} by ${callerUid}: ${sent} sent, ${failed} failed of ${targets.length}`);
+  return { accounts: targets.length, sent, failed };
+});
+
+// A booking that goes away (free self-cancel, admin delete) takes its
+// answers with it. A moved booking's answers were already copied to the new
+// account in the same transaction (adminMoveBooking).
+export const onBookingDeletedRegistrations = onDocumentDeleted("events/{eventId}/bookings/{uid}", async (event) => {
+  const db = getFirestore();
+  const { eventId, uid } = event.params;
+  const snap = await db.collection("events").doc(eventId).collection("registrations").where("uid", "==", uid).get();
+  if (snap.empty) return;
+  const batch = db.batch();
+  snap.docs.forEach((d) => batch.delete(d.ref));
+  await batch.commit();
+});
+
+// A canceled booking (deleted, or turned into a voucher, which deletes it)
+// gives its discount code use back (Michael, 2026-12-08). A moved booking
+// keeps its use (the move deletes the old doc too, so check movedBookings).
+export const onBookingDeletedDiscount = onDocumentDeleted("events/{eventId}/bookings/{uid}", async (event) => {
+  const b = event.data?.data();
+  if (!b?.discountKey || !b.discountOwnerId) return;
+  const db = getFirestore();
+  const { eventId, uid } = event.params;
+  if ((await db.collection("movedBookings").doc(movedBookingId(eventId, uid)).get()).exists) return;
+  const buyerUid = b.movedFrom?.uid || uid;
+  const { codeRef, redemptionRef } = discountRefs(db, b.discountOwnerId, b.discountKey, buyerUid);
+  await db.runTransaction(async (t) => {
+    const [c, r] = await Promise.all([t.get(codeRef), t.get(redemptionRef)]);
+    if (c.exists) t.update(codeRef, { uses: Math.max(0, (c.data().uses || 0) - 1) });
+    if (r.exists) t.update(redemptionRef, { count: Math.max(0, (r.data().count || 0) - 1) });
+  });
+});
+
+// Answers are deleted 6 months after the event (Luke, 2026-12-08).
+export const sweepRegistrations = onSchedule({ schedule: "every 24 hours", timeZone: "America/Detroit" }, async () => {
+  const db = getFirestore();
+  const before = answersDeleteBefore();
+  let removed = 0;
+  for (;;) {
+    const snap = await db.collectionGroup("registrations").where("eventEndDate", "<", before).limit(300).get();
+    if (snap.empty) break;
+    const batch = db.batch();
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+    removed += snap.size;
+    if (snap.size < 300) break;
+  }
+  if (removed) console.log(`sweepRegistrations: removed ${removed} answer doc(s) older than ${before}.`);
+});
+
+// ===========================================================================
+// Guest checkout (Phase C, 2026-12-10). Buy a verified organizer's Major
+// from their own website, no app or account. Pure logic in guest.js; the
+// price path is the app's (priceTicketList, ticketFees, applyDiscount).
+// Plan: claude/atlas-phase-c-guest-checkout-plan.md.
+// ===========================================================================
+
+const GUEST_RATE_WINDOW_MS = 3600 * 1000;
+const GUEST_RATE_MAX = 10; // checkouts per hour, per IP and per buyer email
+
+// Is guest checkout open for this event right now? { ok } or { ok:false, reason }.
+async function guestAvailability(db, eventData) {
+  if (!eventData || eventData.canceled || eventData.draft) return { ok: false, reason: "not_available" };
+  if (!isMajorEvent(eventData) || eventData.guestCheckout !== true) return { ok: false, reason: "not_available" };
+  const owner = (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {};
+  if (owner.organizerVerified !== true) return { ok: false, reason: "not_available" };
+  if (!owner.payoutsEnabled || !owner.stripeConnectAccountId) return { ok: false, reason: "not_available" };
+  return { ok: true, owner };
+}
+
+// The guest page asks first (public, read-only): can I sell here?
+export const getGuestCheckoutInfo = onCall({ invoker: "public" }, async (request) => {
+  const eventId = String(request.data?.eventId || "");
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(eventId)) return { available: false };
+  const db = getFirestore();
+  const snap = await db.collection("events").doc(eventId).get();
+  if (!snap.exists) return { available: false };
+  const eventData = snap.data();
+  const a = await guestAvailability(db, eventData);
+  if (!a.ok) return { available: false, title: eventData.title || null };
+  const { fieldData } = await resolveEventHost(db, eventData);
+  let salesClosed = false;
+  try { assertSalesOpen(eventData, fieldData); } catch { salesClosed = true; }
+  return {
+    available: !salesClosed,
+    salesClosed,
+    title: eventData.title || null,
+    organizerName: a.owner.organizerName || eventData.hostName || null,
+    logoUrl: a.owner.organizerLogoUrl || eventData.hostLogoUrl || null,
+    feeModel: majorFeeModel(eventData),
+  };
+});
+
+async function takeGuestRate(db, key) {
+  const ref = db.collection("guestRateLimits").doc(createHash("sha256").update(key).digest("hex").slice(0, 32));
+  return db.runTransaction(async (t) => {
+    const s = await t.get(ref);
+    const r = nextRateCount(s.exists ? s.data() : null, Date.now(), GUEST_RATE_WINDOW_MS, GUEST_RATE_MAX);
+    t.set(ref, { ...r.next, expiresAt: new Date(r.next.windowStart + GUEST_RATE_WINDOW_MS) });
+    return r.ok;
+  });
+}
+
+function guestHttpsError(err) {
+  if (err instanceof GuestError) return new HttpsError("invalid-argument", err.message);
+  return ticketHttpsError(err);
+}
+
+// Starts a guest purchase. reCAPTCHA (App Check) is enforced: only the real
+// page, used by a person, can call this. Nothing is booked and no account is
+// made here; the webhook does that once Stripe confirms the payment.
+export const createGuestCheckout = onCall({ secrets: [stripeSecretKey], invoker: "public", enforceAppCheck: true }, async (request) => {
+  const db = getFirestore();
+  const eventId = String(request.data?.eventId || "");
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(eventId)) throw new HttpsError("invalid-argument", "Missing event.");
+  const ip = String(request.rawRequest?.headers?.["x-forwarded-for"] || request.rawRequest?.ip || "").split(",")[0].trim() || "unknown";
+  const buyerEmail = normEmail(request.data?.buyer?.email);
+  const [ipOk, emailOk] = await Promise.all([takeGuestRate(db, `ip:${ip}`), buyerEmail ? takeGuestRate(db, `email:${buyerEmail}`) : Promise.resolve(true)]);
+  if (!ipOk || !emailOk) throw new HttpsError("resource-exhausted", "Too many checkout attempts. Wait an hour and try again.");
+
+  const eventRef = db.collection("events").doc(eventId);
+  const eventSnap = await eventRef.get();
+  if (!eventSnap.exists) throw new HttpsError("not-found", "Event not found.");
+  const eventData = eventSnap.data();
+  const avail = await guestAvailability(db, eventData);
+  if (!avail.ok) throw new HttpsError("failed-precondition", `Tickets for this event are available in the Atlas app. Open Atlas and search for ${eventData.title || "the event"}.`);
+  const ownerData = avail.owner;
+  const { fieldData } = await resolveEventHost(db, eventData);
+  assertSalesOpen(eventData, fieldData);
+
+  let req;
+  try {
+    req = readGuestRequest(request.data, {
+      eventDate: eventData.date,
+      youth: readYouthRules(eventData),
+      hasRules: Array.isArray(eventData.rules) && eventData.rules.filter(Boolean).length > 0,
+    });
+  } catch (err) {
+    throw guestHttpsError(err);
+  }
+  const nameOf = (t) => `${t.label} (${t.firstName})`;
+  let purchase;
+  try {
+    purchase = priceTicketList({ eventData, fieldData, tickets: req.tickets, nameOf, app: false });
+  } catch (err) {
+    throw guestHttpsError(err);
+  }
+
+  // Adults who already have this event booked in the app: refused here so
+  // nobody pays twice (worded so it doesn't say which email).
+  const accounts = await Promise.all(req.groups.map(async (g) => {
+    try { return (await getAuth().getUserByEmail(g.email)).uid; } catch { return null; }
+  }));
+  const booked = await Promise.all(accounts.map((uid) => (uid ? eventRef.collection("bookings").doc(uid).get() : Promise.resolve(null))));
+  if (booked.some((s) => s?.exists)) throw new HttpsError("already-exists", "Someone on this order already has a ticket to this event. Check the emails, or remove their ticket.");
+
+  // Discount code: "per player" counts the buyer's account (none yet = 0).
+  const buyerUid = accounts[req.groups.findIndex((g) => g.isBuyer)] ?? (await getAuth().getUserByEmail(req.buyer.email).then((u) => u.uid).catch(() => null));
+  const discount = request.data?.discountCode
+    ? await resolveDiscountCode(db, { uid: buyerUid, eventId, eventData, fieldData, code: request.data.discountCode })
+    : null;
+  const discountResult = discount ? discountPurchase(purchase, discount.doc) : { discountCents: 0 };
+
+  // Hard caps per ticket; add-on stock (no hold on this path: a rare
+  // overshoot of a stocked add-on is possible, as with role caps).
+  await assertTicketCapacity(eventRef, eventData, purchase);
+  const catalog = Array.isArray(fieldData.rentals) ? fieldData.rentals : [];
+  if (purchase.addons.combined.some((p) => stockOf(catalog.find((r) => r.id === p.id)) != null)) {
+    const [bSnap, hSnap] = await Promise.all([eventRef.collection("bookings").get(), eventRef.collection("rentalHolds").get()]);
+    const holds = hSnap.docs.map((d) => ({ ...d.data(), uid: d.id, expiresAtMs: d.data().expiresAt?.toMillis?.() ?? 0 }));
+    try {
+      assertRentalStock(catalog, purchase.addons.combined.map((r) => ({ id: r.id, qty: r.qty })), countBookedRentals(bSnap.docs.map((d) => d.data())), countHeldRentals(holds, Date.now(), null));
+    } catch (err) {
+      throw new HttpsError("failed-precondition", err.message);
+    }
+  }
+
+  const rentalsCents = purchase.addons.rentalsCents;
+  if (purchase.ticketsTotalCents + rentalsCents <= 0) throw new HttpsError("failed-precondition", "This event doesn't have a valid price set.");
+  const fees = ticketFees({ entries: purchase.entries, rentalsCents, uncapped: true });
+  const feeModel = majorFeeModel(eventData);
+  const passFee = feeModel === "pass_to_player";
+  const splitFee = feeModel === "split_processing";
+  const money = splitGuestMoney({
+    tickets: purchase.tickets.map((t) => ({ key: t.key, entryPriceCents: t.entryPriceCents, addonsCents: (t.addonDetails || []).reduce((s, a) => s + a.priceCents * a.qty, 0) })),
+    groups: req.groups,
+    feeModel,
+  });
+  if (money.totals.bookingFeeCents !== fees.bookingFeeCents) throw new Error("guest fee split mismatch");
+
+  const venue = eventData.fieldName || fieldData.name || "";
+  const ticketLines = ticketLineItems({ entries: purchase.entries, labels: purchase.tickets.map((t) => t.label ? `${t.firstName} · ${t.label}` : t.firstName), perTicketFees: fees.perTicketFees, passFee })
+    .map((l) => ({
+      price_data: { currency: "usd", product_data: { name: eventData.title, description: `Entry to ${eventData.title} at ${venue}${l.label ? ` — ${l.label}` : ""}` }, unit_amount: l.unitCents },
+      quantity: l.quantity,
+    }));
+  const lineItems = [
+    ...ticketLines,
+    ...purchase.addons.combined.filter((r) => r.priceCents > 0).map((r) => ({ price_data: { currency: "usd", product_data: { name: `Add-on: ${r.name}` }, unit_amount: r.priceCents }, quantity: r.qty })),
+    ...(splitFee && fees.splitPassedCents > 0 ? [{ price_data: { currency: "usd", product_data: { name: "Processing fee", description: "Covers card payment processing for your tickets." }, unit_amount: fees.splitPassedCents }, quantity: 1 }] : []),
+  ];
+
+  // Everything the webhook needs, saved before the session exists.
+  const guestRef = db.collection("guestCheckouts").doc();
+  await guestRef.set({
+    status: "open",
+    eventId,
+    hostOwnerId: eventData.hostOwnerId,
+    buyer: req.buyer,
+    groups: req.groups,
+    acks: req.acks,
+    tickets: purchase.tickets.map((t) => ({
+      key: t.key, kind: t.kind, isBuyer: t.isBuyer, firstName: t.firstName, lastName: t.lastName,
+      email: t.email || null, phone: t.phone || null, dob: t.dob, parentKey: t.parentKey || null,
+      needsGuardian: t.needsGuardian === true, fullFace: t.fullFace === true,
+      selections: selectionPairs(t.selections), label: t.label || "",
+      addons: (t.addonDetails || []).map((a) => ({ id: a.id, name: a.name, priceCents: a.priceCents, qty: a.qty })),
+      answers: t.cleanAnswers || {}, entryPriceCents: t.entryPriceCents,
+    })),
+    money,
+    priceTier: purchase.priceTier || null,
+    discount: discountResult.discountCents > 0 ? { key: discount.key, display: discount.display, ownerId: discount.ownerId, cents: discountResult.discountCents } : null,
+    createdAt: new Date(),
+    // For the cleanup: paid guest checkouts hold names, emails, phones and
+    // birthdates, so they're deleted 6 months after the event, like answers.
+    eventEndDate: eventData.endDate || eventData.date || null,
+  });
+
+  const stripe = new Stripe(stripeSecretKey.value());
+  const back = `https://playerapp.airsoftatlas.app/book/?e=${encodeURIComponent(eventId)}`;
+  const sessionParams = {
+    mode: "payment",
+    customer_email: req.buyer.email,
+    line_items: lineItems,
+    payment_intent_data: {
+      application_fee_amount: fees.bookingFeeCents,
+      transfer_data: { destination: ownerData.stripeConnectAccountId },
+    },
+    metadata: {
+      kind: "guestBooking",
+      eventId,
+      guestCheckoutId: guestRef.id,
+      hostOwnerId: eventData.hostOwnerId,
+      isMajor: "true",
+      bookingFeeCents: String(fees.bookingFeeCents),
+      expectedTotalCents: String(money.totals.amountTotalCents),
+    },
+    success_url: `${back}&paid=${guestRef.id}`,
+    cancel_url: `${back}&cancelled=1`,
+  };
+  clampExpiryToSalesCutoff(sessionParams, eventData, fieldData);
+  let session;
+  try {
+    session = await stripe.checkout.sessions.create(sessionParams, { idempotencyKey: `guest-checkout:${guestRef.id}` });
+  } catch (err) {
+    console.error("createGuestCheckout: Stripe session failed:", err?.message || err);
+    throw new HttpsError("internal", "Couldn't start checkout. Try again.");
+  }
+  await guestRef.update({ sessionId: session.id });
+  return { url: session.url, guestCheckoutId: guestRef.id, totalCents: money.totals.amountTotalCents };
+});
+
+// Guest page: check a discount code before paying (per-player limit by the
+// buyer's email). Same protections as checkout.
+export const previewGuestDiscountCode = onCall({ invoker: "public", enforceAppCheck: true }, async (request) => {
+  const db = getFirestore();
+  const ip = String(request.rawRequest?.headers?.["x-forwarded-for"] || request.rawRequest?.ip || "").split(",")[0].trim() || "unknown";
+  if (!(await takeGuestRate(db, `code:${ip}`))) throw new HttpsError("resource-exhausted", "Too many code tries. Wait an hour and try again.");
+  const eventId = String(request.data?.eventId || "");
+  const code = String(request.data?.code || "");
+  if (!eventId || !code.trim()) throw new HttpsError("invalid-argument", "Enter a code.");
+  const snap = await db.collection("events").doc(eventId).get();
+  if (!snap.exists) throw new HttpsError("not-found", "Event not found.");
+  const eventData = snap.data();
+  if (!(await guestAvailability(db, eventData)).ok) return { ok: false, reason: "Codes aren't available here." };
+  const { fieldData } = await resolveEventHost(db, eventData);
+  const email = normEmail(request.data?.email);
+  const uid = email ? await getAuth().getUserByEmail(email).then((u) => u.uid).catch(() => null) : null;
+  try {
+    const r = await resolveDiscountCode(db, { uid, eventId, eventData, fieldData, code });
+    return { ok: true, key: r.key, code: r.display, kind: r.doc.kind, percentOff: r.doc.percentOff ?? null, amountOffCents: r.doc.amountOffCents ?? null, label: discountLabel(r.doc), floorCents: DISCOUNT_FLOOR_CENTS };
+  } catch (err) {
+    if (err instanceof HttpsError) return { ok: false, reason: err.message };
+    throw err;
+  }
+});
+
+// Webhook: a paid guest purchase becomes one normal booking per adult.
+async function handleGuestPaid(db, session) {
+  const m = session.metadata || {};
+  const guestRef = db.collection("guestCheckouts").doc(String(m.guestCheckoutId || "-"));
+  const gSnap = await guestRef.get();
+  if (!gSnap.exists || gSnap.data().eventId !== m.eventId) {
+    console.error(`stripeWebhook: guest session ${session.id} has no matching guest checkout.`);
+    await recordPaymentIssue(db, session, { kind: "booking", reason: "bad_metadata", note: "Guest checkout record missing." });
+    return;
+  }
+  const g = gSnap.data();
+  if (g.status === "done") return;
+  if (g.money.totals.amountTotalCents !== session.amount_total) {
+    console.error(`stripeWebhook: guest ${guestRef.id} amount mismatch — expected ${g.money.totals.amountTotalCents}, Stripe charged ${session.amount_total}. NOTHING booked.`);
+    await recordPaymentIssue(db, session, { kind: "booking", reason: "amount_mismatch", expectedCents: g.money.totals.amountTotalCents });
+    return;
+  }
+  const eventId = g.eventId;
+  const eventRef = db.collection("events").doc(eventId);
+  const tByKey = Object.fromEntries(g.tickets.map((t) => [t.key, t]));
+  const auth = getAuth();
+  // Accounts first (outside any transaction), saved so a replay reuses them.
+  const resolved = { ...(g.resolved || {}) };
+  for (const grp of g.groups) {
+    if (resolved[grp.id]) continue;
+    let uid = null;
+    let created = false;
+    try {
+      uid = (await auth.getUserByEmail(grp.email)).uid;
+    } catch {
+      uid = (await auth.createUser({ email: grp.email, emailVerified: false, displayName: `${grp.firstName} ${grp.lastName}` })).uid;
+      created = true;
+    }
+    resolved[grp.id] = { uid, created };
+  }
+  await guestRef.update({ resolved });
+
+  const now = new Date();
+  const results = [];
+  for (const grp of g.groups) {
+    const { uid, created } = resolved[grp.id];
+    const bookingRef = eventRef.collection("bookings").doc(uid);
+    const mirrorRef = db.collection("users").doc(uid).collection("bookings").doc(eventId);
+    const own = grp.ownKey ? tByKey[grp.ownKey] : null;
+    const kids = grp.childKeys.map((k) => tByKey[k]);
+    const share = g.money.groups[grp.id];
+    const disc = grp.isBuyer && g.discount ? g.discount : null;
+    const discRefs = disc ? discountRefs(db, disc.ownerId, disc.key, uid) : null;
+    const out = await db.runTransaction(async (t) => {
+      const userRef = db.collection("users").doc(uid);
+      const pubRef = db.collection("publicProfiles").doc(uid);
+      const [eventSnap, existing, depsSnap, discCodeSnap, discRedSnap, userSnap, pubSnap] = await Promise.all([
+        t.get(eventRef),
+        t.get(bookingRef),
+        kids.length ? t.get(db.collection("users").doc(uid).collection("dependents")) : Promise.resolve(null),
+        discRefs ? t.get(discRefs.codeRef) : Promise.resolve(null),
+        discRefs ? t.get(discRefs.redemptionRef) : Promise.resolve(null),
+        t.get(userRef),
+        t.get(pubRef),
+      ]);
+      if (existing.exists) return { skipped: true, mine: existing.data().guestCheckoutId === guestRef.id };
+      const eventData = eventSnap.data() || {};
+      const code = await reserveBookingCode(t, db, eventId);
+      // Children: reuse a matching child profile (same name + birthday), else make one.
+      const existingDeps = depsSnap ? depsSnap.docs.map((d) => ({ id: d.id, ...d.data() })) : [];
+      const kidIds = {};
+      for (const k of kids) {
+        const fullName = `${k.firstName} ${k.lastName}`;
+        const match = existingDeps.find((d) => !d.graduatedAt && d.dob === k.dob && String(d.fullName || "").trim().toLowerCase() === fullName.toLowerCase());
+        if (match) { kidIds[k.key] = match.id; continue; }
+        const id = `g${guestRef.id.slice(0, 12)}${k.key}`;
+        t.set(db.collection("users").doc(uid).collection("dependents").doc(id), { fullName, callsign: k.firstName, dob: k.dob, avatar: "shield", createdAt: now, source: "guest" });
+        kidIds[k.key] = id;
+      }
+      const keyOf = (tk) => (tk.key === grp.ownKey ? "self" : kidIds[tk.key]);
+      const groupTickets = [own, ...kids].filter(Boolean);
+      const attendeePicks = groupTickets.map((tk) => ({
+        key: keyOf(tk),
+        kind: tk.kind === "child" ? "minor" : "adult",
+        ...(tk.kind === "child" ? { callsign: tk.firstName } : {}),
+        selections: snapshotSelections(eventData, tk.selections),
+        addons: tk.addons,
+        entryPriceCents: tk.entryPriceCents,
+      }));
+      // The guest form's name and phone carry into the Atlas account: a new
+      // account gets its profile now (onboarding prefilled, real name on the
+      // waiver); an existing one only gets blanks filled. The public callsign
+      // is a placeholder ("Terry T.") until the player picks their own.
+      const callsign = userSnap.exists && userSnap.data().callsign ? userSnap.data().callsign : placeholderCallsign(grp.firstName, grp.lastName);
+      const acct = accountProfileWrites(userSnap.exists ? userSnap.data() : null, pubSnap.exists, { email: grp.email, firstName: grp.firstName, lastName: grp.lastName, phone: formatPhone(grp.phone), callsign, now });
+      if (acct.user) t.set(userRef, acct.user, { merge: true });
+      if (acct.pub) t.set(pubRef, acct.pub);
+      const guardianPlaying = !!own;
+      const dependents = kids.map((k) => ({ id: kidIds[k.key], callsign: k.firstName, needsGuardian: k.needsGuardian, fullFace: k.fullFace }));
+      const publicParty = attendeePublicFields({ callsign }, dependents, guardianPlaying);
+      const firstSel = attendeePicks[0]?.selections || [];
+      const addons = groupTickets.flatMap((tk) => tk.addons);
+      t.set(bookingRef, {
+        uid,
+        fieldId: eventData.fieldId || null,
+        hostOwnerId: eventData.hostOwnerId,
+        teamId: null,
+        callsign,
+        avatarUrl: userSnap.exists ? userSnap.data().avatarUrl || null : null,
+        bookedAt: now,
+        paid: true,
+        source: "guest",
+        guestCheckoutId: guestRef.id,
+        purchasedBy: grp.isBuyer ? null : { name: `${g.buyer.firstName} ${g.buyer.lastName}`, email: g.buyer.email },
+        stripeCheckoutSessionId: session.id,
+        amountPaidCents: share.amountPaidCents,
+        bookingFeeCents: share.bookingFeeCents,
+        ...(eventData.feeModel === "split_processing" ? { feeModel: "split_processing", passedFeeCents: share.passedFeeCents } : {}),
+        ticketsTotalCents: share.ticketsTotalCents,
+        priceTier: g.priceTier || null,
+        selectedRentals: addons,
+        attendeePicks,
+        ...(firstSel.length ? { selections: firstSel } : {}),
+        ...(disc ? { discountCode: disc.display, discountKey: disc.key, discountOwnerId: disc.ownerId, discountCents: disc.cents } : {}),
+        ...publicParty,
+      });
+      // Children's private details (no waiver yet: guest buyers sign in the app after).
+      for (const k of kids) {
+        t.set(bookingRef.collection("attendeeDetails").doc(kidIds[k.key]), {
+          kind: "minor", dependentId: kidIds[k.key], fullName: `${k.firstName} ${k.lastName}`, callsign: k.firstName, dob: k.dob, avatar: "shield", avatarUrl: null,
+          guardianUid: uid, guardianName: `${grp.firstName} ${grp.lastName}`, guardianPhone: formatPhone(grp.phone),
+          waiverSignatureId: null, waiverVersion: null, guardianNoticeVersion: null,
+          guardianPlaying, needsGuardianOnSite: k.needsGuardian === true, fullFaceRequired: k.fullFace === true, source: "guest",
+        });
+      }
+      t.set(mirrorRef, {
+        eventId, fieldId: eventData.fieldId || null, hostOwnerId: eventData.hostOwnerId,
+        eventTitle: eventData.title || null, fieldName: eventData.fieldName || null,
+        date: eventData.date || null, endDate: eventData.endDate || null,
+        bookedAt: now, paid: true, source: "guest",
+        ...publicParty,
+      });
+      writeBookingCode(t, db, { code, eventId, uid, fieldId: eventData.fieldId || null, hostOwnerId: eventData.hostOwnerId || null, now });
+      // Answers, one doc per ticket; the adult's own doc also keeps the
+      // contact details typed on the guest page (private, like the answers).
+      writeRegistrations(t, eventRef, {
+        uid, eventId, eventData, now, source: "guest",
+        tickets: groupTickets.map((tk) => ({ key: keyOf(tk), kind: tk.kind === "child" ? "minor" : "adult", callsign: tk.kind === "child" ? tk.firstName : null, cleanAnswers: tk.answers })),
+      });
+      if (own) {
+        // Another adult in the purchase: the buyer filled in their answers and
+        // ticked their agreements, so the app asks them to confirm those
+        // themselves when they sign the waiver (confirmMyAgreements).
+        const answeredBy = !grp.isBuyer && g.buyer ? `${g.buyer.firstName || ""} ${g.buyer.lastName || ""}`.trim() || null : null;
+        const ackedForYou = answeredBy ? {
+          guardianOnSite: kids.some((k) => k.needsGuardian) && g.acks?.guardianOnSite === true,
+          fullFace: kids.some((k) => k.fullFace) && g.acks?.fullFaceAck === true,
+        } : null;
+        t.set(eventRef.collection("registrations").doc(`${uid}_self`), {
+          contact: { fullName: `${own.firstName} ${own.lastName}`, email: grp.email, phone: grp.phone, dob: own.dob },
+          ...(answeredBy ? { answeredBy, ackedForYou, agreementsConfirmedAt: null } : {}),
+        }, { merge: true });
+      }
+      t.update(eventRef, { bookedCount: (eventData.bookedCount || 0) + groupTickets.length });
+      if (discRefs) {
+        if (discCodeSnap?.exists) t.update(discRefs.codeRef, { uses: (discCodeSnap.data().uses || 0) + 1 });
+        t.set(discRefs.redemptionRef, { ownerId: disc.ownerId, key: disc.key, uid, count: (discRedSnap?.exists ? discRedSnap.data().count || 0 : 0) + 1, lastEventId: eventId, lastAt: now });
+      }
+      return { skipped: false, code };
+    });
+    if (out.skipped && !out.mine) {
+      await recordPaymentIssue(db, session, { kind: "booking", reason: "bad_metadata", note: `Guest ${guestRef.id}: ${grp.email} already had a booking for this event; their part of the payment needs a refund or a move.` });
+    }
+    results.push({ grp, uid, created, code: out.code || null, skipped: out.skipped });
+  }
+  await guestRef.update({ status: "done", doneAt: now });
+
+  // Emails (after the bookings exist). A failure is logged, never undoes anything.
+  const eventData = (await eventRef.get()).data() || {};
+  const owner = (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {};
+  const resend = new Resend(resendApiKey.value());
+  const linkList = [];
+  const host = eventData.hostLinks || {};
+  const evLinks = eventData.links || {};
+  for (const [k, label] of [["website", "Website"], ["discord", "Discord"]]) {
+    const u = evLinks[k] || host[k];
+    if (typeof u === "string" && /^https?:\/\//.test(u)) linkList.push({ label, url: u });
+  }
+  for (const r of results) {
+    if (r.skipped) continue;
+    try {
+      const passwordLink = r.created ? await atlasPasswordLink(r.grp.email).catch(() => null) : null;
+      const people = [r.grp.ownKey, ...r.grp.childKeys].filter(Boolean).map((k) => {
+        const tk = tByKey[k];
+        return { name: `${tk.firstName} ${tk.lastName}`, kind: tk.kind, picks: snapshotSelections(eventData, tk.selections).map((s) => s.choiceLabel).join(" · "), addons: tk.addons.map((a) => a.name).join(", ") };
+      });
+      const mail = renderGuestConfirmationEmail({
+        organizerName: owner.organizerName || eventData.hostName,
+        logoUrl: owner.organizerLogoUrl || eventData.hostLogoUrl || null,
+        eventTitle: eventData.title || "your event",
+        eventDate: formatEventDateForEmail(eventData.date, eventData.endDate),
+        venue: eventData.venueName || eventData.fieldName || null,
+        recipientFirstName: r.grp.firstName,
+        buyerName: r.grp.isBuyer ? null : `${g.buyer.firstName} ${g.buyer.lastName}`,
+        people, code: r.code,
+        amountPaidCents: r.grp.isBuyer ? g.money.totals.amountTotalCents : null,
+        passwordLink, links: linkList,
+      });
+      const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: r.grp.email, subject: mail.subject, html: mail.html });
+      if (error) console.error(`guest email ${r.grp.email}:`, error);
+    } catch (err) {
+      console.error(`guest email ${r.grp.email}:`, err?.message || err);
+    }
+  }
+}
+
+// Phase C5: confirmation for a ticket imported by a script (bought on the
+// organizer's old ticket page). New accounts (never signed in) get a
+// set-password link. Fired by sendBookingConfirmationEmail.
+async function sendImportedTicketEmail(db, uid, eventId) {
+  const eventRef = db.collection("events").doc(eventId);
+  const [eSnap, bSnap, user] = await Promise.all([eventRef.get(), eventRef.collection("bookings").doc(uid).get(), getAuth().getUser(uid)]);
+  const eventData = eSnap.data() || {};
+  const b = bSnap.data();
+  if (!b || !user.email) return;
+  const owner = eventData.hostOwnerId ? (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {} : {};
+  const codeSnap = await db.collection("bookingCodes").doc(bookingCodeDocId(eventId, uid)).get();
+  const linkList = [];
+  const host = eventData.hostLinks || {};
+  const evLinks = eventData.links || {};
+  for (const [k, label] of [["website", "Website"], ["discord", "Discord"]]) {
+    const u = evLinks[k] || host[k];
+    if (typeof u === "string" && /^https?:\/\//.test(u)) linkList.push({ label, url: u });
+  }
+  const passwordLink = !user.metadata?.lastSignInTime ? await atlasPasswordLink(user.email).catch(() => null) : null;
+  const holder = b.importedHolderName || b.callsign || "";
+  const mail = renderGuestConfirmationEmail({
+    organizerName: owner.organizerName || eventData.hostName,
+    logoUrl: owner.organizerLogoUrl || eventData.hostLogoUrl || null,
+    eventTitle: eventData.title || "your event",
+    eventDate: formatEventDateForEmail(eventData.date, eventData.endDate),
+    venue: eventData.venueName || eventData.fieldName || null,
+    recipientFirstName: b.importedBuyerSharedEmail ? (b.purchasedBy?.name || "").split(" ")[0] : holder.split(" ")[0],
+    people: [{ name: holder, kind: "adult", picks: (b.selections || []).map((s) => s.choiceLabel).filter(Boolean).join(" · ") }],
+    code: codeSnap.data()?.code || null,
+    passwordLink, links: linkList, imported: true,
+    sharedEmailName: b.importedBuyerSharedEmail ? holder : null,
+  });
+  // "Is this X's own email?": replies go to the organizer's email on file
+  // (Michael, 2026-12-10). An adult's ticket they move themselves (Atlas
+  // Major move tool, verified organizers); an under-18 holder needs Atlas,
+  // since the move tool can't turn a ticket into a child profile.
+  let replyTo = null;
+  if (b.importedBuyerSharedEmail) {
+    const orgEmail = owner.email || (eventData.hostOwnerId ? (await getAuth().getUser(eventData.hostOwnerId).catch(() => null))?.email : null) || null;
+    replyTo = orgEmail ? [orgEmail] : [PLAYER_FEEDBACK_TO];
+  }
+  const resend = new Resend(resendApiKey.value());
+  const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: user.email, subject: mail.subject, html: mail.html, ...(replyTo ? { replyTo } : {}) });
+  if (error) throw new Error(error.message || String(error));
+}
+
+// Guest reminders (Phase C4, 2026-12-10; scope section 9): daily, for each
+// paid guest checkout, each adult with something left to do (never signed
+// in, waiver unsigned for them or a child, required answers missing) gets
+// "Finish setting up" on the days guestReminderDue picks. Sends are recorded
+// on the guest checkout (reminders.{uid}.{kind}) before sending, so a retry
+// never emails twice. Never-signed-in accounts get a fresh set-password link.
+async function guestTodoFor(db, eventRef, eventData, uid) {
+  const bookingRef = eventRef.collection("bookings").doc(uid);
+  const bSnap = await bookingRef.get();
+  if (!bSnap.exists) return null;
+  const b = bSnap.data();
+  const user = await getAuth().getUser(uid).catch(() => null);
+  if (!user?.email) return null;
+  const keys = await bookingTicketKeys(bookingRef, b);
+  const kidIds = keys.filter((k) => k !== "self");
+  const sigIds = [];
+  if (eventData.waiver) sigIds.push(`${uid}_${eventRef.id}`, ...kidIds.map((k) => `${uid}_${eventRef.id}_${k}`));
+  if (hasVenueWaiver(eventData)) sigIds.push(venueSigId(uid, eventRef.id), ...kidIds.map((k) => venueSigId(uid, eventRef.id, k)));
+  const sigSnaps = sigIds.length ? await db.getAll(...sigIds.map((id) => db.collection("waiverSignatures").doc(id))) : [];
+  const waiver = sigSnaps.some((s) => !s.exists);
+  let answers = false;
+  if (registrationHasRequired(eventData.registration)) {
+    const groups = normalizeSelectionGroups(eventData);
+    const regSnaps = await db.getAll(...keys.map((k) => eventRef.collection("registrations").doc(`${uid}_${k}`)));
+    answers = keys.some((k, i) => missingForTicket(eventData.registration, ticketContext(b, k, groups), regSnaps[i].exists ? regSnaps[i].data().answers : {}).length > 0);
+  }
+  const setUp = !user.metadata?.lastSignInTime;
+  return { email: user.email, todo: { setUp, waiver, answers }, any: setUp || waiver || answers };
+}
+
+// Organizer roster (Phase C4): who still has setup left. Per booking:
+// notActivated (account never signed in), waiverUnsigned (booker or a child),
+// answersMissing; email only for guest bookings (the organizer already has
+// it on their registration). { eventId } → { rows }.
+export const rosterSetupStatus = onCall({ invoker: "public", timeoutSeconds: 120 }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Sign in first.");
+  const callerUid = request.auth.uid;
+  const eventId = String(request.data?.eventId || "");
+  if (!eventId) throw new HttpsError("invalid-argument", "Missing event.");
+  const db = getFirestore();
+  const eventRef = db.collection("events").doc(eventId);
+  const eventSnap = await eventRef.get();
+  if (!eventSnap.exists) throw new HttpsError("not-found", "Event not found.");
+  const eventData = eventSnap.data();
+  if (eventData.hostOwnerId !== callerUid && callerUid !== ADMIN_UID) throw new HttpsError("permission-denied", "Only this event's organizer can do that.");
+  const [bookingsSnap, regsSnap, sigsSnap] = await Promise.all([
+    eventRef.collection("bookings").get(),
+    eventRef.collection("registrations").get(),
+    db.collection("waiverSignatures").where("eventId", "==", eventId).get(),
+  ]);
+  const sigIds = new Set(sigsSnap.docs.map((d) => d.id));
+  const regs = Object.fromEntries(regsSnap.docs.map((d) => [d.id, d.data()]));
+  const uids = bookingsSnap.docs.map((d) => d.id);
+  const users = new Map();
+  for (let i = 0; i < uids.length; i += 100) {
+    const r = await getAuth().getUsers(uids.slice(i, i + 100).map((uid) => ({ uid })));
+    r.users.forEach((u) => users.set(u.uid, u));
+  }
+  const needRequired = registrationHasRequired(eventData.registration);
+  const groups = normalizeSelectionGroups(eventData);
+  const venue = hasVenueWaiver(eventData);
+  const rows = [];
+  for (const d of bookingsSnap.docs) {
+    const b = d.data();
+    const uid = d.id;
+    const keys = await bookingTicketKeys(d.ref, b);
+    const kids = keys.filter((k) => k !== "self");
+    const need = [];
+    if (eventData.waiver) need.push(`${uid}_${eventId}`, ...kids.map((k) => `${uid}_${eventId}_${k}`));
+    if (venue) need.push(venueSigId(uid, eventId), ...kids.map((k) => venueSigId(uid, eventId, k)));
+    const waiverUnsigned = b.paperWaiver !== true && need.some((id) => !sigIds.has(id));
+    const answersMissing = needRequired && keys.some((k) => missingForTicket(eventData.registration, ticketContext(b, k, groups), regs[`${uid}_${k}`]?.answers || {}).length > 0);
+    const u = users.get(uid);
+    rows.push({
+      uid,
+      notActivated: !!u && !u.metadata?.lastSignInTime,
+      waiverUnsigned, answersMissing,
+      email: b.source === "guest" ? (regs[`${uid}_self`]?.contact?.email || u?.email || null) : null,
+    });
+  }
+  return { rows };
+});
+
+export const sendGuestReminders = onSchedule(
+  { schedule: "0 10 * * *", timeZone: "America/Chicago", secrets: [resendApiKey], timeoutSeconds: 540 },
+  async () => {
+    const db = getFirestore();
+    const snap = await db.collection("guestCheckouts").where("status", "==", "done").get();
+    const events = new Map();
+    const resend = new Resend(resendApiKey.value());
+    let sent = 0;
+    for (const gDoc of snap.docs) {
+      const g = gDoc.data();
+      if (!events.has(g.eventId)) {
+        const e = await db.collection("events").doc(g.eventId).get();
+        const ed = e.exists ? e.data() : null;
+        const owner = ed?.hostOwnerId ? (await db.collection("owners").doc(ed.hostOwnerId).get()).data() || {} : {};
+        events.set(g.eventId, ed ? { ed, owner, tz: timeZoneForState(ed.venueState) || "America/Chicago" } : null);
+      }
+      const ev = events.get(g.eventId);
+      if (!ev || ev.ed.canceled || ev.ed.deleted || ev.ed.draft) continue;
+      const fmt = (ms) => new Intl.DateTimeFormat("en-CA", { timeZone: ev.tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
+      const doneMs = g.doneAt?.toMillis?.() || g.createdAt?.toMillis?.() || null;
+      const purchaseDay = doneMs ? dayNumber(fmt(doneMs)) : null;
+      const eventDay = dayNumber(ev.ed.date);
+      const today = dayNumber(fmt(Date.now()));
+      if (eventDay == null || today >= eventDay) continue;
+      for (const grp of g.groups || []) {
+        const uid = g.resolved?.[grp.id]?.uid;
+        if (!uid) continue;
+        const sentFor = g.reminders?.[uid] || {};
+        const kind = guestReminderDue({ purchaseDay, eventDay, today, sent: sentFor });
+        if (!kind) continue;
+        try {
+          const eventRef = db.collection("events").doc(g.eventId);
+          const t = await guestTodoFor(db, eventRef, ev.ed, uid);
+          // Nothing left to do: mark it handled so it isn't re-checked today.
+          const claimed = await db.runTransaction(async (tx) => {
+            const s = await tx.get(gDoc.ref);
+            if (s.data()?.reminders?.[uid]?.[kind]) return false;
+            tx.update(gDoc.ref, { [`reminders.${uid}.${kind}`]: t?.any ? new Date() : "nothing-left" });
+            return true;
+          });
+          if (!claimed || !t?.any) continue;
+          const passwordLink = t.todo.setUp ? await atlasPasswordLink(t.email).catch(() => null) : null;
+          const m = renderGuestReminderEmail({
+            organizerName: ev.owner.organizerName || ev.ed.hostName,
+            logoUrl: ev.owner.organizerLogoUrl || ev.ed.hostLogoUrl || null,
+            eventTitle: ev.ed.title || "your event",
+            eventDate: formatEventDateForEmail(ev.ed.date, ev.ed.endDate),
+            recipientFirstName: grp.firstName,
+            todo: t.todo, passwordLink, kind,
+          });
+          const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: t.email, subject: m.subject, html: m.html });
+          if (error) console.error(`guest reminder ${uid} ${g.eventId}:`, error); else sent += 1;
+        } catch (err) {
+          console.error(`guest reminder ${uid} ${g.eventId}:`, err?.message || err);
+        }
+      }
+    }
+    console.log(`sendGuestReminders: ${sent} sent`);
+  }
+);
+
+// The organizer's website button (Phase C): emailed the first time an event
+// with guest checkout is live (published, verified organizer), and on request
+// from the event page in Atlas Major.
+async function sendGuestButtonEmail(db, eventId, eventData) {
+  const owner = (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {};
+  const email = (await getAuth().getUser(eventData.hostOwnerId)).email;
+  if (!email) throw new Error("organizer has no email");
+  const m = renderGuestButtonEmail({ eventTitle: eventData.title || "your event", organizerName: owner.organizerName || eventData.hostName || null, style: eventData.guestButtonStyle, text: eventData.guestButtonText, eventId });
+  const resend = new Resend(resendApiKey.value());
+  const { error } = await resend.emails.send({ from: ATLAS_EMAIL_FROM, to: email, subject: m.subject, html: m.html });
+  if (error) throw new Error(error.message || String(error));
+}
+
+export const onGuestCheckoutLive = onDocumentWritten({ document: "events/{eventId}", secrets: [resendApiKey] }, async (event) => {
+  const after = event.data?.after?.data();
+  if (!after || !isMajorEvent(after) || after.guestCheckout !== true || after.draft || after.canceled || after.deleted || after.guestButtonEmailedAt) return;
+  const db = getFirestore();
+  const a = await guestAvailability(db, after);
+  if (!a.ok) return;
+  const ref = db.collection("events").doc(event.params.eventId);
+  // Claim the send first so a retry or a second write can't email twice.
+  const claimed = await db.runTransaction(async (t) => {
+    const s = await t.get(ref);
+    if (s.data()?.guestButtonEmailedAt) return false;
+    t.update(ref, { guestButtonEmailedAt: new Date() });
+    return true;
+  });
+  if (!claimed) return;
+  try {
+    await sendGuestButtonEmail(db, event.params.eventId, after);
+  } catch (err) {
+    console.error(`onGuestCheckoutLive ${event.params.eventId}: email failed:`, err?.message || err);
+  }
+});
+
+export const resendGuestButtonEmail = onCall({ secrets: [resendApiKey], invoker: "public" }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Sign in first.");
+  const eventId = String(request.data?.eventId || "");
+  const db = getFirestore();
+  const snap = await db.collection("events").doc(eventId).get();
+  if (!snap.exists) throw new HttpsError("not-found", "Event not found.");
+  const eventData = snap.data();
+  if (eventData.hostOwnerId !== request.auth.uid && request.auth.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Only this event's organizer can do that.");
+  if (!(await guestAvailability(db, eventData)).ok) throw new HttpsError("failed-precondition", "Guest checkout isn't live for this event yet (it needs to be published, with guest checkout on).");
+  try {
+    await sendGuestButtonEmail(db, eventId, eventData);
+  } catch (err) {
+    console.error("resendGuestButtonEmail:", err?.message || err);
+    throw new HttpsError("internal", "Couldn't send the email. Try again.");
+  }
+  return { ok: true };
 });

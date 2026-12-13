@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
@@ -38,6 +39,10 @@ export default defineConfig({
         // data still needs a real connection. Full offline mode (queued
         // actions, offline QR check-in, etc.) is separate, bigger work.
         globPatterns: ["**/*.{js,css,html,png,svg,woff2}"],
+        // The service worker answers every page load with the app shell
+        // (index.html). The guest checkout page must load as itself, even
+        // for someone who has the app installed.
+        navigateFallbackDenylist: [/^\/book\//],
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -58,4 +63,14 @@ export default defineConfig({
     }),
   ],
   base: "/",
+  // Two pages: the app (index.html) and the guest checkout (book/index.html,
+  // Phase C), a small separate entry that shares the app's components.
+  build: {
+    rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL("./index.html", import.meta.url)),
+        book: fileURLToPath(new URL("./book/index.html", import.meta.url)),
+      },
+    },
+  },
 });

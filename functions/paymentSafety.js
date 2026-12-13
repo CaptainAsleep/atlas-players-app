@@ -22,7 +22,7 @@ export function isPaymentCleared(session) {
 // Which product a checkout session paid for, from its metadata.
 export function paymentKindOf(session) {
   const m = session?.metadata || {};
-  if (m.kind === "skin" || m.kind === "cardPhoto" || m.kind === "teamTickets") return m.kind;
+  if (m.kind === "skin" || m.kind === "cardPhoto" || m.kind === "teamTickets" || m.kind === "guestBooking") return m.kind;
   if (m.eventId) return "booking";
   return "unknown";
 }

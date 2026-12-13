@@ -46,7 +46,7 @@ const snotSniper = { showIf: { kind: "role", roleKeys: ["snot_sniper"] } };
 const snotSupport = { showIf: { kind: "role", roleKeys: ["snot_tl", "snot_rto", "snot_spotter"] } };
 
 const registration = {
-  emergencyContact: false,
+  emergencyContact: true, // every ticket must give one (Michael, 2026-12-10)
   teamAffiliation: true,
   sections: [
     { id: "obm_understand", title: "Event Understandings", questions: [

@@ -14,6 +14,8 @@ const firebaseConfig = {
 };
 
 const app = initializeApp(firebaseConfig);
+// The guest checkout page (src/guest) adds App Check (reCAPTCHA) to it.
+export { app };
 export const db = getFirestore(app);
 export const auth = getAuth(app);
 export const storage = getStorage(app);

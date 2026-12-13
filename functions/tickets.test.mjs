@@ -78,3 +78,11 @@ test("add-ons: free and role-limited, per ticket and combined", () => {
   assert.throws(() => resolveTicketAddons(CATALOG, [{ key: "self", roleKeys: [], addons: [{ id: "old0", qty: 1 }] }]), TicketError);
   assert.throws(() => resolveTicketAddons(CATALOG, [{ key: "self", roleKeys: ["rif"], addons: [{ id: "nods", qty: 2 }] }]), /at most 1/);
 });
+
+test("a $0 last ticket carries no fee and no Stripe line", () => {
+  const f = ticketFees({ entries: [15000, 0], rentalsCents: 0, uncapped: true });
+  assert.deepEqual(f.perTicketFees, [655, 0]);
+  assert.equal(f.bookingFeeCents, 655);
+  const lines = ticketLineItems({ entries: [15000, 0], labels: ["A", "B"], perTicketFees: f.perTicketFees, passFee: true });
+  assert.deepEqual(lines, [{ unitCents: 15655, quantity: 1, label: "A" }]);
+});

@@ -22,6 +22,11 @@ import { useFriends, useIncomingRequests, useOutgoingRequestUids, useFriendActio
 import { useFeed } from "./hooks/useFeed";
 import { ReactionIcon, REACTION_KINDS, REACTION_LABELS } from "./ReactionIcons";
 import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY, EULA } from "./legalText";
+import { TicketCard, questionDomId } from "./TicketCheckout";
+import { MyAnswersCard } from "./MyAnswers";
+import { fetchMyAnswers, confirmMyAgreements } from "./hooks/useRegistrations";
+import { registrationHasRequired } from "./lib/registration";
+import { applyDiscount, bookingTicketKeys, ticketCtxFromBooking, missingForTicket, SELF_KEY, prunePicks, roleKeysFor, missingGroupsFor, ticketEntryCents, picksLabel, pruneAddons, addonsCents, playerFeeCents, copyableQuestionIds, effectiveAnswers, ticketQuestionState, pickedChoice, activeGroupsFor } from "./lib/ticketCheckout";
 // Accepted the current terms or a later version. Versions are ISO dates, so
 // string order is date order. A plain !== would re-prompt players who accepted
 // the briefly-live 2026-12-02 version after it was rolled back to 2026-08-26.
@@ -2587,6 +2592,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   // One pick per group applies to the whole party. Absent on every
   // field-owner event, which keeps using the single Price Options group
   // above untouched.
+  // Phase B2 (2026-12-09): Majors book per ticket — you and each child
+  // profile get their own team/role, add-ons and answers (TicketCard). The
+  // shared one-pick-for-the-party UI below stays for field events.
+  const ticketMode = !!ev.isMajor;
   const selectionGroups = (Array.isArray(ev.selectionGroups) ? ev.selectionGroups : [])
     .filter((g) => g && g.id && Array.isArray(g.choices) && g.choices.length > 0);
   const [groupPicks, setGroupPicks] = useState({}); // { groupId: choiceId }
@@ -2624,7 +2633,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ev.id, selectionGroups.length]);
   const entryPriceCents = basePriceCents + (selectedChoice?.priceCents || 0) + groupPicksCents;
-  const choiceMissing = (!!priceOptions?.required && !selectedChoice) || !!missingGroup;
+  const choiceMissing = !ticketMode && ((!!priceOptions?.required && !selectedChoice) || !!missingGroup);
   // Booking-bar price label. basePriceCents/entryPriceCents already treat
   // any non-numeric ev.price (blank, or owner text with no digits) as $0 —
   // but $0 is ambiguous on its own: it could mean "genuinely free" or "no
@@ -2677,7 +2686,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   // read it synchronously, before any awaits — needed to decide whether
   // to pre-open a blank tab for Stripe Checkout at click time (see
   // handlePrimaryAction/handleSign).
-  const isPaidEvent = entryPriceCents + rentalsCents > 0;
+  const isPaidSingle = entryPriceCents + rentalsCents > 0;
   const [showPatchViewer, setShowPatchViewer] = useState(false);
   const [scrolledToEnd, setScrolledToEnd] = useState(false);
   const [agreed, setAgreed] = useState(false);
@@ -2785,6 +2794,14 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
       if (!alive) return;
       const tally = {};
       docs.forEach((b) => {
+        // Per-ticket bookings (Phase B) count each ticket's own picks.
+        if (Array.isArray(b.attendeePicks) && b.attendeePicks.length > 0) {
+          b.attendeePicks.forEach((tk) => (Array.isArray(tk?.selections) ? tk.selections : []).forEach((x) => {
+            const k = `${x.groupId}:${x.choiceId}`;
+            tally[k] = (tally[k] || 0) + 1;
+          }));
+          return;
+        }
         const heads = Math.max(1, Number(b.attendeeCount) || 1);
         (Array.isArray(b.selections) ? b.selections : []).forEach((x) => {
           const k = `${x.groupId}:${x.choiceId}`;
@@ -2825,6 +2842,127 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     const part = (c) => (ev.feeModel === "split_processing" ? (c > 0 ? Math.min(Math.round(c * 0.029) + 30, fee(c)) : 0) : fee(c));
     return Math.max(0, attendeeCount - 1) * (entryPriceCents > 0 ? part(entryPriceCents) : 0) + part(entryPriceCents + rentalsCents);
   })();
+  // ---- Per-ticket checkout (Majors, Phase B2) -----------------------------
+  const regForm = ticketMode && ev.registration && typeof ev.registration === "object" ? ev.registration : null;
+  const ticketList = !ticketMode ? [] : [
+    ...(guardianPlaying ? [{ key: SELF_KEY, name: profile?.callsign ? `You (${profile.callsign})` : "You", tag: "Adult" }] : []),
+    ...selectedDependents.map((d) => ({ key: d.id, name: d.callsign || d.fullName || "Child", tag: "Child" })),
+  ];
+  const [ticketData, setTicketData] = useState({}); // key -> { picks, addons, answers, copy }
+  const [openTicketKey, setOpenTicketKey] = useState(undefined); // undefined = first ticket with something left
+  const [rulesAgreed, setRulesAgreed] = useState(false);
+  const updTicket = (key, fn) => setTicketData((prev) => ({ ...prev, [key]: fn(prev[key] || { picks: {}, addons: {}, answers: {}, copy: false }) }));
+  const copyIds = useMemo(() => copyableQuestionIds(regForm), [regForm]);
+  const ticketViews = (() => {
+    // Pass 1: picks (a required team with one choice is picked for you).
+    const base = ticketList.map((t) => {
+      const d = ticketData[t.key] || {};
+      const p0 = { ...(d.picks || {}) };
+      selectionGroups.forEach((g) => { if (g.kind === "team" && g.required && g.choices.length === 1 && !p0[g.id]) p0[g.id] = g.choices[0].id; });
+      const picks = prunePicks(selectionGroups, p0);
+      const roleKeys = roleKeysFor(selectionGroups, picks);
+      return { ...t, d, picks, roleKeys, addons: pruneAddons(rentalCatalog, roleKeys, d.addons) };
+    });
+    const buyerAnswers = base[0]?.d.answers || {};
+    // Pass 2: answers, what's still needed, prices.
+    return base.map((v, i) => {
+      const copying = i > 0 && !!v.d.copy && copyIds.size > 0;
+      const answers = copying ? effectiveAnswers(regForm, v.d.answers, buyerAnswers, true) : (v.d.answers || {});
+      const qs = ticketQuestionState(regForm, { roleKeys: v.roleKeys, addonIds: Object.keys(v.addons), answers });
+      const roleGroup = activeGroupsFor(selectionGroups, v.picks).find((g) => g.kind === "role");
+      return {
+        ...v, index: i, copying, answers, ...qs,
+        missingGroups: missingGroupsFor(selectionGroups, v.picks),
+        entryCents: ticketEntryCents(basePriceCents, selectionGroups, v.picks),
+        addonCents: addonsCents(rentalCatalog, v.addons),
+        summary: picksLabel(selectionGroups, v.picks),
+        roleLabel: roleGroup ? pickedChoice(roleGroup, v.picks)?.label || "" : "",
+      };
+    });
+  })();
+  // Discount code (Phase B4): checked by previewDiscountCode, applied here
+  // with the server's own math (applyDiscount) so the total matches Stripe.
+  const [codeInput, setCodeInput] = useState("");
+  const [appliedCode, setAppliedCode] = useState(null); // previewDiscountCode result
+  const [codeBusy, setCodeBusy] = useState(false);
+  const [codeError, setCodeError] = useState("");
+  const addonsCombined = (() => {
+    const m = new Map();
+    ticketViews.forEach((v) => Object.entries(v.addons).forEach(([id, qty]) => {
+      const item = rentalCatalog.find((r) => r.id === id);
+      if (!item) return;
+      const priceCents = item.priceCents > 0 ? item.priceCents : 0;
+      const cur = m.get(id) || { id, name: item.name, priceCents, qty: 0 };
+      cur.qty += qty;
+      m.set(id, cur);
+    }));
+    return [...m.values()];
+  })();
+  const discountApplied = ticketMode && appliedCode
+    ? applyDiscount({ entries: ticketViews.map((v) => v.entryCents), addons: addonsCombined, code: appliedCode })
+    : null;
+  const orderDiscountCents = discountApplied?.discountCents || 0;
+  const orderEntries = discountApplied ? discountApplied.entries : ticketViews.map((v) => v.entryCents);
+  const orderTicketsCents = orderEntries.reduce((s, e) => s + e, 0);
+  const orderAddonsCents = discountApplied
+    ? discountApplied.addons.reduce((s, a) => s + a.priceCents * a.qty, 0)
+    : ticketViews.reduce((s, v) => s + v.addonCents, 0);
+  const orderFeeCents = playerFeeCents({ feeModel: ev.feeModel, entries: orderEntries, rentalsCents: orderAddonsCents });
+  const applyCode = async () => {
+    const code = codeInput.trim();
+    if (!code) return;
+    setCodeBusy(true);
+    setCodeError("");
+    try {
+      const res = await httpsCallable(firebaseFunctions, "previewDiscountCode")({ eventId: ev.id, code });
+      if (res.data?.ok) { setAppliedCode(res.data); setCodeInput(""); } else setCodeError(res.data?.reason || "That code isn't recognized.");
+    } catch (err) {
+      setCodeError(err.message || "Couldn't check that code — try again.");
+    } finally {
+      setCodeBusy(false);
+    }
+  };
+  // Everything still needed, in order: each ticket's picks and answers, then the rules box.
+  const checkoutNeeds = !ticketMode ? [] : [
+    ...ticketViews.flatMap((v) => [
+      ...v.missingGroups.map((g) => ({ ticketKey: v.key, domId: questionDomId(v.key, `g_${g.id}`) })),
+      ...v.missing.map((m) => ({ ticketKey: v.key, domId: questionDomId(v.key, m.id) })),
+    ]),
+    ...(majorRules.length > 0 && !rulesAgreed ? [{ ticketKey: null, domId: "checkout-rules-agree" }] : []),
+  ];
+  const openKey = openTicketKey !== undefined ? openTicketKey : (ticketViews.find((v) => v.missingGroups.length + v.missing.length > 0)?.key ?? null);
+  const goToNeed = (need) => {
+    if (need.ticketKey) setOpenTicketKey(need.ticketKey);
+    setTimeout(() => document.getElementById(need.domId)?.scrollIntoView({ behavior: "smooth", block: "center" }), 60);
+  };
+  // Seats left on a choice for one ticket, after the other tickets in this purchase.
+  const choiceLeftFor = (key) => (g, c) => {
+    const left = seatsLeft(g, c);
+    if (left === Infinity) return Infinity;
+    return left - ticketViews.filter((v) => v.key !== key && v.picks[g.id] === c.id).length;
+  };
+  // Stock left on an add-on for one ticket (null = unlimited).
+  const addonBooked = useMemo(() => {
+    const out = {};
+    (whosGoing || []).forEach((b) => (b.selectedRentals || []).forEach((r) => {
+      if (r?.id) out[r.id] = (out[r.id] || 0) + (Number.isInteger(r.qty) && r.qty > 0 ? r.qty : 1);
+    }));
+    return out;
+  }, [whosGoing]);
+  const addonLeftFor = (key) => (item) => {
+    const stock = Number.isInteger(item.quantity) && item.quantity >= 0 ? item.quantity : null;
+    if (stock == null) return null;
+    const others = ticketViews.reduce((s, v) => s + (v.key !== key ? v.addons[item.id] || 0 : 0), 0);
+    return Math.max(0, stock - (addonBooked[item.id] || 0) - others);
+  };
+  const ticketPayload = () => ticketViews.map((v) => ({
+    key: v.key,
+    selections: v.picks,
+    addons: Object.entries(v.addons).map(([id, qty]) => ({ id, qty })),
+    answers: v.answers,
+  }));
+  const isPaidEvent = ticketMode ? orderTicketsCents + orderAddonsCents > 0 : isPaidSingle;
+
   const toggleDependent = (id) =>
     setSelectedDependentIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : (guardianPlaying ? 1 : 0) + prev.length < MAX_ATTENDEES_PER_BOOKING ? [...prev, id] : prev
@@ -2838,9 +2976,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
       ? attendeeCount === 1 && entryPriceCents > 0
       : entryPriceCents > 0 && v.amountCents >= entryPriceCents * attendeeCount;
   const voucherExpiryMs = (v) => (v.expiresAt?.toDate ? v.expiresAt.toDate().getTime() : Infinity);
-  const coveringVouchers = (fieldVouchers || []).filter(voucherCovers).sort((a, b) => voucherExpiryMs(a) - voucherExpiryMs(b));
-  const bestFieldVoucher = coveringVouchers[0] || (fieldVouchers && fieldVouchers.length > 0
-    ? [...fieldVouchers].sort((a, b) => (b.kind === "freeEntry" ? 1 : 0) - (a.kind === "freeEntry" ? 1 : 0) || b.amountCents - a.amountCents)[0]
+  const voucherPool = ticketMode ? [] : (fieldVouchers || []);
+  const coveringVouchers = voucherPool.filter(voucherCovers).sort((a, b) => voucherExpiryMs(a) - voucherExpiryMs(b));
+  const bestFieldVoucher = coveringVouchers[0] || (voucherPool.length > 0
+    ? [...voucherPool].sort((a, b) => (b.kind === "freeEntry" ? 1 : 0) - (a.kind === "freeEntry" ? 1 : 0) || b.amountCents - a.amountCents)[0]
     : null);
   const voucherCoversCost = !!bestFieldVoucher && voucherCovers(bestFieldVoucher);
   const bestVoucherIsFreeEntry = bestFieldVoucher?.kind === "freeEntry";
@@ -2882,6 +3021,54 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     ev.waiver && (!signature || selectedDependents.some((d) => !signedDependentIds.includes(d.id))) ? "event" : null,
   ].filter(Boolean);
   const waiverBlocking = pendingWaiverKinds.length > 0;
+  // Signing after booking (Phase C4, 2026-12-10): a guest-checkout ticket,
+  // or any booking made before a waiver was signed, still needs the
+  // booker's signature and one per booked child before the player can play.
+  // Booked children come from the booking's tickets (attendeePicks), or its
+  // attendeeDetails for older bookings.
+  const [bookedKidIds, setBookedKidIds] = useState([]);
+  const [signingAfterBooking, setSigningAfterBooking] = useState(false);
+  // A guest ticket bought by another adult: their answers and agreements
+  // were filled in by the buyer (registrations {uid}_self .answeredBy).
+  const [answeredForMe, setAnsweredForMe] = useState(null);
+  useEffect(() => {
+    if (!myBooking || (myBooking.source !== "guest" && myBooking.source !== "import") || !user?.uid) { setAnsweredForMe(null); return; }
+    let live = true;
+    fetchMyAnswers(ev.id, user.uid)
+      .then(({ regs }) => {
+        const r = regs?.[SELF_KEY];
+        if (!live) return;
+        if (!r?.answeredBy || r.agreementsConfirmedAt) { setAnsweredForMe(null); return; }
+        const agrees = [];
+        for (const s of Array.isArray(ev.registration?.sections) ? ev.registration.sections : []) {
+          for (const q of s.questions || []) if (q?.type === "agree" && r.answers?.[q.id] === true) agrees.push(q.label || "Agreement");
+        }
+        if (r.ackedForYou?.guardianOnSite) agrees.push("I'll be on site with my child for the whole event.");
+        if (r.ackedForYou?.fullFace) agrees.push("My child will wear full face protection.");
+        setAnsweredForMe(agrees.length ? { by: r.answeredBy, agrees } : null);
+      })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [!!myBooking, myBooking?.source, user?.uid, ev.id]);
+  const myBookingPickKeys = Array.isArray(myBooking?.attendeePicks) ? myBooking.attendeePicks.map((pk) => pk?.key).join(",") : "";
+  useEffect(() => {
+    if (!myBooking || !user?.uid || !(ev.waiver || hasVenueWaiver(ev))) { setBookedKidIds([]); return; }
+    if (myBookingPickKeys) { setBookedKidIds(myBookingPickKeys.split(",").filter((k) => k && k !== SELF_KEY)); return; }
+    if ((myBooking.attendeeCount || 1) <= 1 && myBooking.guardianPlaying !== false) { setBookedKidIds([]); return; }
+    let live = true;
+    fetchMyAnswers(ev.id, user.uid)
+      .then(({ booking, detailIds }) => { if (live) setBookedKidIds(bookingTicketKeys(booking, detailIds).filter((k) => k !== SELF_KEY)); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [!!myBooking, myBookingPickKeys, myBooking?.attendeeCount, myBooking?.guardianPlaying, user?.uid, ev.id, !!ev.waiver]);
+  const bookedDependents = dependents.filter((d) => bookedKidIds.includes(d.id));
+  const pendingAfterKinds = myBooking ? [
+    venueWaiverOn && (!venueSignature || bookedDependents.some((d) => !signedVenueDependentIds.includes(d.id))) ? "venue" : null,
+    ev.waiver && (!signature || bookedDependents.some((d) => !signedDependentIds.includes(d.id))) ? "event" : null,
+  ].filter(Boolean) : [];
+  const needsWaiverAfterBooking = !!myBooking && !ev.canceled && !bookingClosed && pendingAfterKinds.length > 0;
+  // Who the open waiver sheet is signing for.
+  const sheetDependents = signingAfterBooking ? bookedDependents : selectedDependents;
   // Snapshot of the steps when the sheet opened, so a step's own signature
   // landing mid-flow can't renumber "Step 1 of 2".
   const [waiverQueue, setWaiverQueue] = useState([]);
@@ -2890,8 +3077,18 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   const venueDisplayName = ev.venueWaiver?.venueName || ev.venueName || "Venue";
   const currentWaiver = currentWaiverKind === "venue" ? ev.venueWaiver : currentWaiverKind === "event" ? ev.waiver : null;
   const openWaiverSheet = () => {
+    setSigningAfterBooking(false);
     setWaiverQueue(pendingWaiverKinds);
     setWaiverStepTotal(pendingWaiverKinds.length);
+    setScrolledToEnd(false);
+    setAgreed(false);
+    setSignError("");
+    setShowWaiver(true);
+  };
+  const openWaiverAfterBooking = () => {
+    setSigningAfterBooking(true);
+    setWaiverQueue(pendingAfterKinds);
+    setWaiverStepTotal(pendingAfterKinds.length);
     setScrolledToEnd(false);
     setAgreed(false);
     setSignError("");
@@ -2954,7 +3151,9 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     try {
       await ensureAbsentAcks();
       if (isPaidEvent) {
-        const url = await createBookingCheckout(ev.id, selectedChoiceId, location, selectedRentalPicks, attendeeDependentIds, sentGroupPicks, guardianPlaying, skinAddonOn ? skinPickRequest(skinPick) : null, youthAcks);
+        const url = ticketMode
+          ? await createBookingCheckout(ev.id, null, location, [], attendeeDependentIds, null, guardianPlaying, skinAddonOn ? skinPickRequest(skinPick) : null, youthAcks, ticketPayload(), orderDiscountCents > 0 ? appliedCode.key : null)
+          : await createBookingCheckout(ev.id, selectedChoiceId, location, selectedRentalPicks, attendeeDependentIds, sentGroupPicks, guardianPlaying, skinAddonOn ? skinPickRequest(skinPick) : null, youthAcks);
         // Two-tap checkout (2026-10-14). This used to pre-open a blank tab
         // at tap time and point it at Stripe once the URL came back. On
         // some phones, opening that tab backgrounded Atlas and paused it
@@ -2968,7 +3167,8 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
         setCheckoutOpenedInfo(true);
         setBookingBusy(false);
       } else {
-        await bookEvent(user.uid, profile, ev, selectedChoice, location, attendeeDependentIds, sentGroupPicks, guardianPlaying, youthAcks);
+        if (ticketMode) await bookEvent(user.uid, profile, ev, null, location, attendeeDependentIds, null, guardianPlaying, youthAcks, ticketPayload());
+        else await bookEvent(user.uid, profile, ev, selectedChoice, location, attendeeDependentIds, sentGroupPicks, guardianPlaying, youthAcks);
         setBookingBusy(false);
       }
     } catch (err) {
@@ -2986,6 +3186,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
       const knownFriendlyCode = ["failed-precondition", "already-exists", "not-found", "invalid-argument", "unauthenticated"].includes(errCode);
       console.error("booking failed:", err.code || err.message || err);
       if (hasCappedChoice) setSeatsRefresh((n) => n + 1); // a choice may have just filled up
+      if (appliedCode && /code/i.test(err.message || "")) setAppliedCode(null);
       setBookingError(
         knownFriendlyCode && err.message
           ? err.message
@@ -3036,6 +3237,11 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     if (choiceMissing) return; // button is already disabled for this case — just a defensive no-op
     if (nobodySelected) {
       setBookingError("Pick who's attending — tick yourself, a child, or both.");
+      return;
+    }
+    if (checkoutNeeds.length > 0) {
+      setBookingError("");
+      goToNeed(checkoutNeeds[0]);
       return;
     }
     if (selectedDependents.length > 0 && !hasGuardianPhone) {
@@ -3115,7 +3321,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
         hostOwnerId: ev.hostOwnerId ?? null,
         signedName: legalName.trim(),
         waiverVersion: currentWaiver.version,
-        dependents: selectedDependents.map((d) => ({ id: d.id, fullName: d.fullName })),
+        dependents: sheetDependents.map((d) => ({ id: d.id, fullName: d.fullName })),
         kind: currentWaiverKind,
         venueName: currentWaiverKind === "venue" ? venueDisplayName : null,
       });
@@ -3128,6 +3334,14 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
         return;
       }
       setShowWaiver(false);
+      // Already booked: signing is all there is to do.
+      if (signingAfterBooking) {
+        setSigningAfterBooking(false);
+        if (answeredForMe) {
+          confirmMyAgreements(ev.id).then(() => setAnsweredForMe(null)).catch((err) => console.error("confirmMyAgreements:", err));
+        }
+        return;
+      }
       // Signing is step one of booking now, not a standalone action —
       // proceed straight into the real booking (or voucher redemption,
       // whichever this signature was actually for) the moment the
@@ -3387,7 +3601,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             </button>
           )}
 
-          {activeGroups.length > 0 && !myBooking && !salesClosed && !ev.canceled && activeGroups.map((g) => (
+          {!ticketMode && activeGroups.length > 0 && !myBooking && !salesClosed && !ev.canceled && activeGroups.map((g) => (
             <div key={g.id} className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, outline: missingGroup?.id === g.id ? `1.5px solid ${T.accent}` : "none", outlineOffset: -1 }}>
               <Eyebrow>{groupTitle(g)}{g.required ? "" : " (optional)"}</Eyebrow>
               <div className="flex flex-wrap gap-2">
@@ -3498,7 +3712,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                   );
                 })}
               </div>
-              {attendeeCount > 1 && (
+              {attendeeCount > 1 && !ticketMode && (
                 <p className="text-[12px] mt-3" style={{ ...body, color: T.ashDim }}>
                   {attendeeCount} tickets{entryPriceCents > 0 ? ` · ${fmtCents(entryPriceCents * attendeeCount)}` : ""}. Processing fees, if any, are added once at checkout. Children's tickets are the same price.
                 </p>
@@ -3558,6 +3772,108 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                 </button>
               )}
             </div>
+          )}
+
+          {ticketMode && user && !myBooking && !salesClosed && !ev.canceled && !checkoutOpenedInfo && ticketViews.map((v) => (
+            <TicketCard
+              key={v.key}
+              index={v.index}
+              ticket={v}
+              open={openKey === v.key}
+              onOpen={() => setOpenTicketKey(v.key)}
+              onClose={() => setOpenTicketKey(null)}
+              groups={activeGroupsFor(selectionGroups, v.picks)}
+              groupTitle={groupTitle}
+              picks={v.picks}
+              onPick={(g, choiceId) => updTicket(v.key, (d) => {
+                const next = { ...(d.picks || {}), ...v.picks };
+                if (choiceId) next[g.id] = choiceId; else delete next[g.id];
+                return { ...d, picks: prunePicks(selectionGroups, next) };
+              })}
+              choiceLeft={choiceLeftFor(v.key)}
+              catalog={rentalCatalog}
+              addons={v.addons}
+              onAddonQty={(id, qty) => updTicket(v.key, (d) => {
+                const next = { ...(d.addons || {}) };
+                if (qty > 0) next[id] = qty; else delete next[id];
+                return { ...d, addons: next };
+              })}
+              addonLeft={addonLeftFor(v.key)}
+              roleKeys={v.roleKeys}
+              roleLabel={v.roleLabel}
+              reg={regForm}
+              showing={v.showing}
+              answers={v.answers}
+              onAnswer={(id, value) => updTicket(v.key, (d) => {
+                const next = { ...(d.answers || {}) };
+                if (value === undefined) delete next[id]; else next[id] = value;
+                return { ...d, answers: next };
+              })}
+              copy={v.index > 0 && regForm && copyIds.size > 0 ? {
+                on: v.copying,
+                from: ticketViews[0].key === SELF_KEY ? "yours" : ticketViews[0].name,
+                ids: copyIds,
+                count: v.showing.filter((s) => copyIds.has(s.question.id)).length,
+                // Turning it off keeps the copied answers, now editable here.
+                onToggle: () => updTicket(v.key, (d) => (d.copy ? { ...d, copy: false, answers: { ...v.answers } } : { ...d, copy: true })),
+              } : null}
+              missingGroups={v.missingGroups}
+              missing={v.missing}
+              entryCents={v.entryCents}
+              summary={v.summary}
+              disabled={bookingBusy}
+            />
+          ))}
+
+          {ticketMode && user && !myBooking && !salesClosed && !ev.canceled && !checkoutOpenedInfo && ticketViews.length > 0 && orderTicketsCents + orderAddonsCents + orderDiscountCents > 0 && (
+            <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+              <Eyebrow>Discount code</Eyebrow>
+              {appliedCode ? (
+                <div className="flex items-center gap-3">
+                  <Check size={16} color={T.good} />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[13px] font-semibold" style={{ ...body, color: T.ash }}>{appliedCode.code} · {appliedCode.label}</div>
+                    <div className="text-[11px]" style={{ ...body, color: T.ashDim }}>
+                      {orderDiscountCents > 0 ? `−${fmtCents(orderDiscountCents)}` : "No discount on this order"}
+                      {discountApplied?.clamped ? " · orders can't go below $1.50" : ""}
+                    </div>
+                  </div>
+                  <button onClick={() => setAppliedCode(null)} disabled={bookingBusy} className="text-[12px] font-semibold" style={{ ...body, color: T.accent }}>Remove</button>
+                </div>
+              ) : (
+                <>
+                  <div className="flex gap-2">
+                    <input value={codeInput} onChange={(e) => { setCodeInput(e.target.value.toUpperCase()); setCodeError(""); }}
+                      onKeyDown={(e) => { if (e.key === "Enter") applyCode(); }}
+                      placeholder="Enter code" autoCapitalize="characters" autoCorrect="off" spellCheck={false} maxLength={30}
+                      className="flex-1 min-w-0 px-3 py-2 text-[13px] outline-none"
+                      style={{ ...body, color: T.ash, background: T.panelAlt, border: `1px solid ${codeError ? T.alert : T.line}`, borderRadius: 6 }} />
+                    <button onClick={applyCode} disabled={codeBusy || !codeInput.trim()} className="px-4 text-[13px] font-semibold"
+                      style={{ ...body, color: T.inverse, background: T.cta, borderRadius: 999, opacity: codeBusy || !codeInput.trim() ? 0.5 : 1 }}>
+                      {codeBusy ? "…" : "Apply"}
+                    </button>
+                  </div>
+                  {codeError && <p className="text-[12px] mt-2" style={{ ...body, color: T.alert }}>{codeError}</p>}
+                </>
+              )}
+            </div>
+          )}
+
+          {ticketMode && user && !myBooking && !salesClosed && !ev.canceled && !checkoutOpenedInfo && ticketViews.length > 0 && majorRules.length > 0 && (
+            <button id="checkout-rules-agree" onClick={() => setRulesAgreed((x) => !x)} disabled={bookingBusy}
+              className="w-full p-4 flex items-start gap-3 text-left"
+              style={{ background: rulesAgreed ? T.tintGood : T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+              <div className="w-5 h-5 mt-0.5 flex items-center justify-center flex-shrink-0" style={{ borderRadius: 5, border: `1.5px solid ${rulesAgreed ? T.good : T.line}`, background: rulesAgreed ? T.good : "transparent" }}>
+                {rulesAgreed && <Check size={13} color={T.inverse} strokeWidth={3} />}
+              </div>
+              <div className="text-[13px] font-medium" style={{ ...body, color: T.ash }}>
+                I have read and agree to the event rules{ticketViews.length > 1 ? " for everyone on this booking" : ""}.
+              </div>
+            </button>
+          )}
+
+          {ev.isMajor && myBooking && user && !ev.canceled && (
+            <MyAnswersCard ev={ev} user={user} dependents={dependents} salesClosed={salesCutPassed} eventOver={bookingClosed} organizerName={ev.hostName} />
           )}
 
           {myBooking && myBookingCode && !isPast && !ev.canceled && (
@@ -3635,7 +3951,30 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             )
           )}
 
-          {(ev.waiver || venueWaiverOn) && (
+          {needsWaiverAfterBooking && (
+            <div className="p-3" style={{ background: T.panel, border: `1px solid ${T.alert}`, borderRadius: 6 }}>
+              <div className="flex items-center gap-2 mb-1">
+                <FileSignature size={15} color={T.alert} />
+                <div className="text-[13px] font-semibold" style={{ ...display, color: T.ash }}>
+                  {pendingAfterKinds.length > 1 ? "Sign your waivers — required to play" : "Sign your waiver — required to play"}
+                </div>
+              </div>
+              <p className="text-[12px] mb-2" style={{ ...body, color: T.ashDim }}>
+                {bookedDependents.length > 0
+                  ? `You're booked. Sign for yourself and for ${bookedDependents.map((d) => d.callsign || d.fullName).join(" and ")} before the event, or check-in will be held up.`
+                  : "You're booked. Sign before the event, or check-in will be held up."}
+              </p>
+              <button
+                onClick={openWaiverAfterBooking}
+                className="w-full py-2.5 text-[13px] font-semibold"
+                style={{ ...display, background: T.cta, color: T.inverse, borderRadius: T.rPill }}
+              >
+                {pendingAfterKinds.length > 1 ? "Sign Waivers" : "Sign Waiver"}
+              </button>
+            </div>
+          )}
+
+          {(ev.waiver || venueWaiverOn) && !needsWaiverAfterBooking && (
             (!venueWaiverOn || venueSignature) && (!ev.waiver || signature) ? (
               <div className="p-3 flex items-center gap-2" style={{ background: "rgba(52,211,153,0.08)", border: `1px solid ${T.good}`, borderRadius: 6 }}>
                 <Check size={15} color={T.good} />
@@ -3698,7 +4037,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             field={ev.isMajor ? { rentals: ev.rentals } : field}
             rentalsOnly={!!ev.isMajor}
             rentalPick={{
-              options: rentalOptions.length > 0 && !myBooking && !salesClosed && !ev.canceled && !usingVoucher ? rentalOptions : [],
+              options: !ticketMode && rentalOptions.length > 0 && !myBooking && !salesClosed && !ev.canceled && !usingVoucher ? rentalOptions : [],
               quantities: rentalQty,
               caps: rentalCaps,
               onSetQty: setRentalCount,
@@ -3733,6 +4072,20 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             </>
           ) : (
             <>
+              {ticketMode && !myBooking && ticketViews.length > 0 ? (
+                <>
+                  <div className="text-[10px]" style={{ ...body, color: T.ashFaint }}>Total</div>
+                  <div className="text-[18px] font-semibold" style={{ ...mono, color: T.ash }}>
+                    {orderTicketsCents + orderAddonsCents + orderFeeCents > 0 ? fmtCents(orderTicketsCents + orderAddonsCents + orderFeeCents) : "Free"}
+                  </div>
+                  <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>
+                    {ticketViews.length} {ticketViews.length === 1 ? "ticket" : "tickets"}{orderFeeCents > 0 ? ` · includes ${fmtCents(orderFeeCents)} processing fee` : ""}{orderDiscountCents > 0 ? ` · ${fmtCents(orderDiscountCents)} off` : ""}
+                  </div>
+                  {checkoutNeeds.length > 0 && (
+                    <div className="text-[10px]" style={{ ...mono, color: T.accent }}>{checkoutNeeds.length} {checkoutNeeds.length === 1 ? "answer" : "answers"} left</div>
+                  )}
+                </>
+              ) : (<>
               <div className="text-[10px]" style={{ ...body, color: T.ashFaint }}>Entry Cost</div>
               <div className="text-[18px] font-semibold" style={{ ...mono, color: usingVoucher ? T.good : T.ash }}>
                 {usingVoucher ? "$0 (voucher)" : attendeeCount > 1 && entryPriceCents > 0 && !choiceMissing ? fmtCents(entryPriceCents * attendeeCount) : priceDisplayText}
@@ -3751,6 +4104,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               {typeof ev.maxCapacity === "number" && (
                 <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>{ev.bookedCount || 0} / {ev.maxCapacity} reserved</div>
               )}
+              </>)}
             </>
           )}
         </div>
@@ -3841,7 +4195,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             className="px-6 py-3 font-semibold text-[13px] transition-transform duration-100 active:scale-95"
             style={{ ...display, background: usingVoucher ? T.good : T.cta, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowMd, opacity: bookingBusy || choiceMissing || nobodySelected ? 0.6 : 1 }}
           >
-            {bookingBusy ? "…" : choiceMissing ? `Choose ${missingGroup ? missingGroup.label : priceOptions.label}` : nobodySelected ? "Pick Who's Attending" : waiverBlocking ? (pendingWaiverKinds.length > 1 ? "Sign Waivers to Reserve" : "Sign Waiver to Reserve") : usingVoucher ? "Redeem Voucher" : "Reserve This Event"}
+            {bookingBusy ? "…" : choiceMissing ? `Choose ${missingGroup ? missingGroup.label : priceOptions.label}` : nobodySelected ? "Pick Who's Attending" : checkoutNeeds.length > 0 ? "Finish Answers" : waiverBlocking ? (pendingWaiverKinds.length > 1 ? "Sign Waivers to Reserve" : "Sign Waiver to Reserve") : usingVoucher ? "Redeem Voucher" : "Reserve This Event"}
           </button>
         )}
       </div>
@@ -3881,7 +4235,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             <div className="sticky top-0 px-5 pt-4 pb-3 flex items-center justify-between" style={{ background: T.void, borderBottom: `1px solid ${T.line}` }}>
               <div>
                 <h2 className="text-[16px] font-semibold" style={{ ...display, color: T.ash }}>
-                  {venueWaiverOn ? (currentWaiverKind === "venue" ? "Venue Waiver" : "Event Waiver") : "Sign to Reserve"}
+                  {venueWaiverOn ? (currentWaiverKind === "venue" ? "Venue Waiver" : "Event Waiver") : signingAfterBooking ? "Sign Your Waiver" : "Sign to Reserve"}
                 </h2>
                 <p className="text-[11px]" style={{ ...body, color: T.ashFaint }}>
                   {waiverStepTotal > 1 ? `Step ${waiverStepTotal - waiverQueue.length + 1} of ${waiverStepTotal} · ` : ""}
@@ -3911,17 +4265,28 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               )}
               {scrolledToEnd && (
                 <>
-                  {selectedDependents.length > 0 && (
+                  {signingAfterBooking && answeredForMe && waiverQueue.length === 1 && (
                     <div className="p-3 mb-3 text-[12px] leading-relaxed" style={{ ...body, color: T.ashDim, background: T.panelAlt, borderRadius: 4, border: `1px solid ${T.line}` }}>
                       <div className="text-[10px] font-semibold uppercase mb-1" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.04em" }}>
-                        Signing for {selectedDependents.map((d) => d.callsign || d.fullName).join(", ")}
+                        Agreed for you by {answeredForMe.by}
+                      </div>
+                      {answeredForMe.by} bought your ticket and agreed to these for you. Signing confirms you agree to them yourself:
+                      <ul className="mt-1.5 pl-4" style={{ listStyle: "disc" }}>
+                        {answeredForMe.agrees.map((a, i) => <li key={i}>{a}</li>)}
+                      </ul>
+                    </div>
+                  )}
+                  {sheetDependents.length > 0 && (
+                    <div className="p-3 mb-3 text-[12px] leading-relaxed" style={{ ...body, color: T.ashDim, background: T.panelAlt, borderRadius: 4, border: `1px solid ${T.line}` }}>
+                      <div className="text-[10px] font-semibold uppercase mb-1" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.04em" }}>
+                        Signing for {sheetDependents.map((d) => d.callsign || d.fullName).join(", ")}
                       </div>
                       {GUARDIAN_NOTICE_TEXT}
                     </div>
                   )}
                   <label className="flex items-start gap-2 mb-3 text-[12px]" style={{ ...body, color: T.ashDim }}>
                     <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} className="mt-0.5" />
-                    {selectedDependents.length > 0 ? "I have read and agree to the terms above, and to the guardian notice." : "I have read and agree to the terms above."}
+                    {sheetDependents.length > 0 ? "I have read and agree to the terms above, and to the guardian notice." : signingAfterBooking && answeredForMe && waiverQueue.length === 1 ? "I have read and agree to the terms and agreements above." : "I have read and agree to the terms above."}
                   </label>
                   <div className="mb-3">
                     <div className="text-[10px] font-semibold uppercase mb-1" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.04em" }}>Signing As</div>
@@ -3942,7 +4307,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                     className="w-full py-3 text-[13px] font-semibold"
                     style={{ ...display, background: T.cta, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowMd, opacity: !agreed || !legalName.trim() || signing ? 0.5 : 1 }}
                   >
-                    {waiverQueue.length > 1 ? (signing ? "Signing…" : "Sign & Continue") : (signing ? "Signing & Reserving…" : "Sign & Reserve")}
+                    {waiverQueue.length > 1 ? (signing ? "Signing…" : "Sign & Continue") : signingAfterBooking ? (signing ? "Signing…" : "Sign Waiver") : (signing ? "Signing & Reserving…" : "Sign & Reserve")}
                   </button>
                 </>
               )}
@@ -10976,6 +11341,29 @@ function PatchUnlockedOverlay({ unseenPatches, user, markPatchSeen }) {
   );
 }
 
+// "RealSim has new questions for Operation Black Mire" (Phase B3). Shown
+// once per app open; Later hides it until the next open. The booking's
+// "Your answers" card keeps showing what's left either way.
+function NewQuestionsPrompt({ ev, count, onAnswer, onLater }) {
+  const { T, display, body } = useTheme();
+  return (
+    <div className="fixed inset-0 flex items-center justify-center px-6" style={{ background: "rgba(0,0,0,0.5)", zIndex: 1600 }}>
+      <div className="w-full max-w-sm p-5" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowFloat }}>
+        <div className="text-[16px] font-semibold mb-2" style={{ ...display, color: T.ash }}>
+          {ev.hostName || "The organizer"} has new questions for {ev.title}
+        </div>
+        <p className="text-[13px] mb-4" style={{ ...body, color: T.ashDim }}>
+          {count} {count === 1 ? "answer is" : "answers are"} still needed on your booking. It only takes a minute.
+        </p>
+        <div className="flex gap-2">
+          <button onClick={onLater} className="flex-1 py-3 text-[13px] font-medium" style={{ ...body, border: `1px solid ${T.line}`, color: T.ashDim, borderRadius: T.rPill }}>Later</button>
+          <button onClick={onAnswer} className="flex-1 py-3 text-[13px] font-semibold" style={{ ...display, background: T.cta, color: T.inverse, borderRadius: T.rPill }}>Answer now</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function AppShell() {
   const { T, display, body, mono } = useTheme();
   const { needRefresh, refreshNow } = useSWUpdate();
@@ -11296,6 +11684,31 @@ function AppShell() {
     [myBookings, favorites, activeEventId, eventDeepLinkId, upcomingEventIds]
   );
   const myHistoryEventsReady = useRequestEvents(myNeededEventIds) && !eventsLoading;
+  // Phase B3 (2026-12-09): once per app open, if an upcoming Major you're
+  // booked on has required questions you haven't answered (the organizer
+  // added some, or a draft went missing), ask: Answer now / Later.
+  const [answersPrompt, setAnswersPrompt] = useState(null); // { ev, count }
+  const answersPromptChecked = useRef(false);
+  useEffect(() => {
+    if (answersPromptChecked.current || !user || myBookingsLoading || !myHistoryEventsReady) return;
+    answersPromptChecked.current = true;
+    const today = localDateStr();
+    const candidates = myBookings
+      .map((b) => events.find((e) => e.id === b.eventId))
+      .filter((e) => e && e.isMajor && !e.canceled && (e.endDate || e.date) >= today && registrationHasRequired(e.registration));
+    if (candidates.length === 0) return;
+    (async () => {
+      for (const ev of candidates) {
+        const { booking, regs, detailIds } = await fetchMyAnswers(ev.id, user.uid);
+        if (!booking) continue;
+        const groups = (Array.isArray(ev.selectionGroups) ? ev.selectionGroups : []).filter((g) => g && g.id && Array.isArray(g.choices));
+        const count = bookingTicketKeys(booking, detailIds)
+          .reduce((s, k) => s + missingForTicket(ev.registration, ticketCtxFromBooking(booking, k, groups), regs[k]?.answers).length, 0);
+        if (count > 0) { setAnswersPrompt({ ev, count }); return; }
+      }
+    })().catch((err) => console.error("answers prompt check failed:", err.code || err.message || err));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, myBookingsLoading, myHistoryEventsReady]);
   const { bookEvent, cancelBooking, createBookingCheckout } = useBookingActions();
   const { vouchers: myVouchers } = useMyVouchers(user?.uid);
 
@@ -12142,6 +12555,14 @@ function AppShell() {
         />
       )}
       {needRefresh && <UpdateAvailableToast onRefresh={refreshNow} />}
+      {user && profile && !installGate && answersPrompt && screen !== "event" && (
+        <NewQuestionsPrompt
+          ev={answersPrompt.ev}
+          count={answersPrompt.count}
+          onAnswer={() => { const ev = answersPrompt.ev; setAnswersPrompt(null); openEvent(ev); }}
+          onLater={() => setAnswersPrompt(null)}
+        />
+      )}
       {user && profile && !installGate && skinsIntroReady && !skinsIntroHidden && !skinsIntroSeen && screen === "home"
         && hasAcceptedTerms(profile) && profile.completedOnboarding !== false
         && unseenForOverlay.length === 0 && !noticeToShow && !(graduateToken && !graduatePromptHidden)

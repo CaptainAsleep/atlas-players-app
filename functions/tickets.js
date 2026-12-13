@@ -115,7 +115,12 @@ export function ticketFees({ entries, rentalsCents = 0, uncapped = false }) {
   const n = entries.length;
   if (n === 0) throw new TicketError("No tickets.");
   const last = n - 1;
-  const perTicketFees = entries.map((e, i) => (i === last ? computeStandardFee(e + rentalsCents, uncapped) : e > 0 ? computeStandardFee(e, uncapped) : 0));
+  // No fee on a $0 ticket, the last one included (a free last ticket with no
+  // add-ons used to get $1.30; equal-price purchases never hit this).
+  const perTicketFees = entries.map((e, i) => {
+    const c = i === last ? e + rentalsCents : e;
+    return c > 0 ? computeStandardFee(c, uncapped) : 0;
+  });
   const processing = entries.map((e, i) => (i === last ? cardProcessingCents(e + rentalsCents, uncapped) : e > 0 ? cardProcessingCents(e, uncapped) : 0));
   return {
     perTicketFees,
@@ -140,5 +145,9 @@ export function ticketLineItems({ entries, labels, perTicketFees, passFee }) {
     g.quantity += 1;
     grouped.set(k, g);
   }
-  return [...grouped.values(), { unitCents: unit(n - 1), quantity: 1, label: labels[n - 1] || "" }];
+  const lines = [...grouped.values()];
+  // A $0 last ticket (free role, no add-ons) isn't a Stripe line when other
+  // lines carry the charge; Stripe needs at least one line, so a lone one stays.
+  if (unit(n - 1) > 0 || lines.length === 0) lines.push({ unitCents: unit(n - 1), quantity: 1, label: labels[n - 1] || "" });
+  return lines;
 }

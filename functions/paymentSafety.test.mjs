@@ -11,6 +11,7 @@ test("isPaymentCleared: only unpaid holds things back", () => {
 });
 
 test("paymentKindOf", () => {
+  assert.equal(paymentKindOf({ metadata: { kind: "guestBooking", eventId: "e1" } }), "guestBooking");
   assert.equal(paymentKindOf(s()), "booking");
   assert.equal(paymentKindOf(s({ metadata: { kind: "teamTickets", eventId: "E" } })), "teamTickets");
   assert.equal(paymentKindOf(s({ metadata: { kind: "skin" } })), "skin");

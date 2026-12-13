@@ -1368,6 +1368,24 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Discount codes (Phase B4): per-account use counts and the daily
+    // "try a code" limit. Server-only.
+    match /discountRedemptions/{id} {
+      allow read, write: if false;
+    }
+    match /discountPreviewCounts/{id} {
+      allow read, write: if false;
+    }
+
+    // Guest checkout (Phase C): saved purchases and rate-limit windows.
+    // Server-only.
+    match /guestCheckouts/{id} {
+      allow read, write: if false;
+    }
+    match /guestRateLimits/{id} {
+      allow read, write: if false;
+    }
+
     match /paymentIssues/{issueId} {
       allow read: if isAdmin();
       allow write: if false;

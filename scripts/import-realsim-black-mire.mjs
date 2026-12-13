@@ -1,14 +1,25 @@
 // Grandfathered Squarespace buyers -> Atlas, for RealSim's Operation Black Mire.
 //
 //   node scripts/import-realsim-black-mire.mjs [path/to/OBM_sold_tickets_for_Atlas.xlsx]
+//   node scripts/import-realsim-black-mire.mjs [xlsx] --write [--map email=UID ...] [--new email ...]
 //
-// DRY RUN ONLY. Reads Luke's sold-tickets spreadsheet and reports, per
-// attendee, what the real import WOULD do: which emails already have an
-// Atlas account, which team/role each ticket maps to, shared or bad emails,
-// duplicates, and whether the team/role caps can take everyone.
-// Makes no writes to Firestore or Firebase Auth. The --write mode is
-// deliberately not built yet: it waits for the final list at cutover and
-// for the admin move-booking tool (see claude/atlas-guest-checkout-scope.md §12).
+// Without --write: a dry run. Reads Luke's sold-tickets spreadsheet and
+// reports, per attendee, what the import WOULD do: which emails already have
+// an Atlas account, which team/role each ticket maps to, shared or bad
+// emails, duplicates, and whether the team/role caps can take everyone.
+//
+// --write (Phase C5, cutover, 2026-12-10): for each ticket, finds or creates
+// the account and writes a $0 "paid outside Atlas" booking (source "import")
+// with team/role, a check-in code, and the questionnaire answers as the
+// ticket's registration. Creating the booking emails the player
+// (sendBookingConfirmationEmail -> sendImportedTicketEmail): "moved to
+// Atlas", a set-password link for new accounts, and "Is this X's own email?"
+// when the buyer used their email for someone else's ticket.
+// Refuses to write while the dry run reports any problem, a cap would be
+// exceeded, or a name match is unresolved. Resolve name matches with
+//   --map their@email=EXISTING_UID   (put the ticket on that account)
+//   --new their@email                (they're a different person: new account)
+// Safe to re-run: a ticket whose account already has a booking is skipped.
 //
 // Default spreadsheet path: Atlas/RealSim Docs/OBM_sold_tickets_for_Atlas.xlsx
 // Requires scripts/serviceAccountKey.json like the other scripts.
@@ -23,10 +34,10 @@ import { normalizeSelectionGroups, takenSeats } from "../functions/selections.js
 const EVENT_ID = "KnMEwjytfSxaeTl6QTyC"; // Operation Black Mire
 const DEFAULT_XLSX = new URL("../../RealSim Docs/OBM_sold_tickets_for_Atlas.xlsx", import.meta.url);
 
-if (process.argv.includes("--write")) {
-  console.error("--write isn't built yet. This script is dry-run only for now.");
-  process.exit(1);
-}
+const WRITE = process.argv.includes("--write");
+const argPairs = (flag) => process.argv.flatMap((a, i) => (a === flag && process.argv[i + 1] ? [process.argv[i + 1]] : []));
+const MAP = Object.fromEntries(argPairs("--map").map((s) => { const i = s.lastIndexOf("="); return [s.slice(0, i).trim().toLowerCase(), s.slice(i + 1).trim()]; }));
+const NEW = new Set(argPairs("--new").map((s) => s.trim().toLowerCase()));
 
 // ---------- minimal .xlsx reader (no dependencies) ----------
 function unzip(buf) {
@@ -89,7 +100,7 @@ function readSheet(path) {
 }
 
 // ---------- main ----------
-const xlsxPath = process.argv[2] || DEFAULT_XLSX;
+const xlsxPath = process.argv[2] && !process.argv[2].startsWith("--") ? process.argv[2] : DEFAULT_XLSX;
 const tickets = readSheet(xlsxPath);
 const REQUIRED = ["Order", "Attendee Name", "Attendee Email", "Team", "Role", "Payment Status"];
 const ANSWER_COLS = ["Team or Group Affiliation", "No Refunds / No Weather Cancel", "Read & Agree to CONOP",
@@ -162,7 +173,8 @@ for (const t of tickets) { const e = norm(t["Attendee Email"]); emailCount[e] = 
 const plan = [];
 const problems = [];
 const simulated = [...existingBookings];
-let withAccount = 0, withoutAccount = 0, alreadyBooked = 0, nameMatches = 0;
+let withAccount = 0, withoutAccount = 0, alreadyBooked = 0, nameMatches = 0, unresolved = 0;
+const writes = []; // what --write does, per ticket
 
 for (const t of tickets) {
   const who = `#${t["Order"]} ${t["Attendee Name"]} <${t["Attendee Email"]}>`;
@@ -187,7 +199,11 @@ for (const t of tickets) {
   else if (!role) problems.push(`${who}: role "${t["Role"]}" doesn't match any ${team.label} role in Atlas`);
 
   let account = null;
-  try { account = await auth.getUserByEmail(email); } catch { /* no account */ }
+  if (MAP[email]) {
+    try { account = await auth.getUser(MAP[email]); notes.push(`--map: ticket goes on account ${MAP[email]}`); }
+    catch { problems.push(`${who}: --map uid ${MAP[email]} doesn't exist`); }
+  }
+  if (!account) { try { account = await auth.getUserByEmail(email); } catch { /* no account */ } }
   let callsign = null;
   if (account) {
     withAccount++;
@@ -198,11 +214,14 @@ for (const t of tickets) {
     }
   } else {
     withoutAccount++;
-    for (const m of accountsByName(t["Attendee Name"])) {
+    const matches = accountsByName(t["Attendee Name"]);
+    for (const m of matches) {
       nameMatches++;
-      notes.push(`NAME MATCH: existing account "${m.callsign || "-"}" <${m.email || "no email"}>. Confirm it's the same person before import (else a second account is created)`);
+      notes.push(`NAME MATCH: existing account "${m.callsign || "-"}" <${m.email || "no email"}> uid ${m.uid}. Confirm it's the same person: --map ${email}=${m.uid}, or --new ${email}`);
     }
+    if (matches.length && !NEW.has(email)) unresolved++;
   }
+  writes.push({ t, email, account, callsign, team, role, roleGroup, already: !!account && existingBookings.some((b) => b.id === account.uid || b.uid === account.uid) });
 
   const answered = ANSWER_COLS.filter((c) => t[c]).length;
   if (answered < ANSWER_COLS.length) notes.push(`only ${answered}/${ANSWER_COLS.length} questionnaire answers`);
@@ -254,5 +273,97 @@ if (alreadyBooked) console.log(`  ${alreadyBooked} already booked in Atlas (woul
 console.log(`  Price: Atlas lists $${ev.price}; spreadsheet amounts: ${[...new Set(tickets.map((t) => "$" + t["Amount Paid"]))].join(", ")}.`);
 console.log(`  Problems: ${problems.length}${overflow ? " + at least one cap would be exceeded" : ""}`);
 for (const p of problems) console.log(`  !! ${p}`);
-console.log("\nNothing was written.");
+if (!WRITE) {
+  console.log("\nNothing was written. Add --write to import.");
+  process.exit(0);
+}
+
+// ---------- --write ----------
+if (missingCols.length || problems.length || overflow || unresolved) {
+  console.error(`\nNOT WRITING: ${[missingCols.length && "missing columns", problems.length && `${problems.length} problem(s)`, overflow && "a cap would be exceeded", unresolved && `${unresolved} unresolved name match(es)`].filter(Boolean).join(", ")}. Fix the list or resolve them, then run again.`);
+  process.exit(1);
+}
+const { snapshotSelections } = await import("../functions/selections.js");
+const { reserveBookingCode, writeBookingCode } = await import("../functions/bookingCode.js");
+const { placeholderCallsign, accountProfileWrites } = await import("../functions/guest.js");
+const reg = ev.registration || {};
+const allQ = (reg.sections || []).flatMap((s) => s.questions || []);
+const optionId = (qid, label) => allQ.find((q) => q.id === qid)?.options?.find((o) => norm(o.label) === norm(label))?.id || null;
+const ANSWER_MAP = { // spreadsheet column -> question id (seed-black-mire-registration.mjs)
+  "No Refunds / No Weather Cancel": ["obm_refunds", "agree"],
+  "Read & Agree to CONOP": ["obm_conop", "agree"],
+  "Sleep in Field & Night Ops": ["obm_field", "agree"],
+  "Bring 1 Case of Water": ["obm_water", "agree"],
+  "Night Optic Device Survey": ["obm_nods", "option"],
+  "Request Leadership Position": ["obm_lead", "option"],
+};
+console.log("\nWRITING");
+let done = 0, skipped = 0;
+for (const w of writes) {
+  const t = w.t;
+  const name = t["Attendee Name"].trim();
+  const [first, ...rest] = name.split(/\s+/);
+  let uid = w.account?.uid;
+  if (!uid) uid = (await auth.createUser({ email: w.email, emailVerified: false, displayName: name })).uid;
+  const answers = {};
+  for (const [col, [qid, kind]] of Object.entries(ANSWER_MAP)) {
+    if (!allQ.some((q) => q.id === qid) || !t[col]) continue;
+    const v = kind === "agree" ? true : optionId(qid, t[col]);
+    if (v) answers[qid] = v; else console.log(`  ! ${name}: "${t[col]}" isn't an option of ${qid}; left blank`);
+  }
+  const aff = (t["Team or Group Affiliation"] || "").trim();
+  if (reg.teamAffiliation && aff && norm(aff) !== "none") answers._pairup = aff.slice(0, 120);
+  const buyer = (t["Buyer Name"] || "").trim();
+  const buyerEmail = norm(t["Buyer Email"]);
+  const boughtByOther = buyer && norm(buyer) !== norm(name);
+  const now = new Date();
+  const eventRef2 = db.collection("events").doc(EVENT_ID);
+  const res = await db.runTransaction(async (tx) => {
+    const [evSnap, bSnap, profSnap, pubSnap] = await Promise.all([
+      tx.get(eventRef2), tx.get(eventRef2.collection("bookings").doc(uid)), tx.get(db.collection("users").doc(uid)), tx.get(db.collection("publicProfiles").doc(uid)),
+    ]);
+    if (bSnap.exists) return "skipped";
+    const evData = evSnap.data();
+    const code = await reserveBookingCode(tx, db, EVENT_ID);
+    const selections = snapshotSelections(evData, [{ g: teamGroup.id, c: w.team.id }, { g: w.roleGroup.id, c: w.role.id }]);
+    const callsign = profSnap.data()?.callsign || placeholderCallsign(first, rest.join(" ") || first);
+    // The ticket holder's name carries into their Atlas account (blanks only
+    // on an existing account). A shared-email ticket (Terry bought TJ's) is
+    // left alone: whose account it is gets sorted out from the reply.
+    if (!(boughtByOther && buyerEmail === w.email)) {
+      const acct = accountProfileWrites(profSnap.exists ? profSnap.data() : null, pubSnap.exists, { email: w.email, firstName: first, lastName: rest.join(" "), phone: "", callsign, now });
+      if (acct.user) tx.set(db.collection("users").doc(uid), acct.user, { merge: true });
+      if (acct.pub) tx.set(db.collection("publicProfiles").doc(uid), acct.pub);
+    }
+    tx.set(eventRef2.collection("bookings").doc(uid), {
+      uid, fieldId: evData.fieldId || null, hostOwnerId: evData.hostOwnerId, teamId: null,
+      callsign, avatarUrl: profSnap.data()?.avatarUrl || null,
+      bookedAt: now, paid: true, paidExternally: true, source: "import", importedFrom: "squarespace",
+      importedOrder: String(t["Order"] || ""), importedOrderDate: t["Order Date"] || null, importedHolderName: name,
+      ...(boughtByOther ? { purchasedBy: { name: buyer, email: buyerEmail || null } } : {}),
+      ...(boughtByOther && buyerEmail === w.email ? { importedBuyerSharedEmail: true } : {}),
+      amountPaidCents: 0, bookingFeeCents: 0, ticketsTotalCents: 0, entryPriceCents: 0,
+      selectedRentals: [], selections,
+      attendeePicks: [{ key: "self", kind: "adult", selections, addons: [], entryPriceCents: 0 }],
+    });
+    tx.set(db.collection("users").doc(uid).collection("bookings").doc(EVENT_ID), {
+      eventId: EVENT_ID, fieldId: evData.fieldId || null, hostOwnerId: evData.hostOwnerId,
+      eventTitle: evData.title || null, fieldName: evData.fieldName || null,
+      date: evData.date || null, endDate: evData.endDate || null,
+      bookedAt: now, paid: true, paidExternally: true, source: "import", callsign,
+    });
+    writeBookingCode(tx, db, { code, eventId: EVENT_ID, uid, fieldId: evData.fieldId || null, hostOwnerId: evData.hostOwnerId || null, now });
+    tx.set(eventRef2.collection("registrations").doc(`${uid}_self`), {
+      uid, eventId: EVENT_ID, key: "self", kind: "adult", answers, answeredAt: now, editedAt: null, source: "import",
+      eventEndDate: evData.endDate || evData.date || null,
+      contact: { fullName: name, email: w.email },
+      ...(boughtByOther ? { answeredBy: buyer, ackedForYou: null, agreementsConfirmedAt: null } : {}),
+    });
+    tx.update(eventRef2, { bookedCount: (evData.bookedCount || 0) + 1 });
+    return code;
+  });
+  if (res === "skipped") { skipped++; console.log(`  - ${name}: already booked, skipped`); }
+  else { done++; console.log(`  + ${name} <${w.email}>: booked (${w.team.label} / ${w.role.label}), code ${res}${w.account ? "" : ", new account"}`); }
+}
+console.log(`\nDone: ${done} imported, ${skipped} skipped. Confirmation emails go out automatically as each booking is created.`);
 process.exit(0);
