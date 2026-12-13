@@ -1011,6 +1011,35 @@ function FieldsMap({ fields, onOpenField, userLocation }) {
   );
 }
 
+// Normalizes a chrono limits value (a field's or, since 2026-12-13, a Major
+// event's) to a list of { label, value }. Reads both the current list shape
+// and the older fixed { aeg, sniper, dmr } shape; rows with no value drop.
+function chronoList(ch) {
+  if (Array.isArray(ch)) return ch.filter((item) => item?.value);
+  if (ch && typeof ch === "object") {
+    return [
+      { label: "AEG", value: ch.aeg },
+      { label: "Sniper", value: ch.sniper },
+      { label: "DMR", value: ch.dmr },
+    ].filter((item) => item.value);
+  }
+  return [];
+}
+
+function ChronoGrid({ items }) {
+  const { T, body, mono } = useTheme();
+  return (
+    <div className="grid grid-cols-2 gap-3 text-[12px]" style={{ ...body, color: T.ashDim }}>
+      {items.map((ch, i) => (
+        <div key={`${ch.label}-${i}`}>
+          <div style={{ color: T.ashFaint }}>{ch.label || "Limit"}</div>
+          <div style={{ ...mono, color: T.ash }}>{ch.value}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 // Shared location card used on both Field Detail and Event Detail. An event
 // can carry its own venueName/address/lat/lng, which take priority — this is
 // what makes an org-hosted event (like a MilSim West game with no home
@@ -1024,7 +1053,8 @@ function FieldsMap({ fields, onOpenField, userLocation }) {
 // explicit "DEMO DATA" tag — where a field hasn't provided that section yet.
 // rentalsOnly: an organizer (Major) event has no field, so the amenities /
 // rules / chrono cards below (which fall back to DEMO placeholders) don't
-// apply — only its add-ons list is shown.
+// apply — only its add-ons list is shown. A Major's own chrono limits
+// (event.chrono) show on the event page itself, above this.
 function FieldFacts({ field, rentalPick, rentalsOnly = false }) {
   const { T, display, body, mono } = useTheme();
   const hasRealAmenities = Array.isArray(field?.amenities) && field.amenities.length > 0;
@@ -1034,15 +1064,7 @@ function FieldFacts({ field, rentalPick, rentalsOnly = false }) {
   // dmr } shape from before that flexibility existed — normalize to a list
   // here so the rendering below doesn't need to care which shape a given
   // field has.
-  const chronoItems = Array.isArray(field?.chrono)
-    ? field.chrono.filter((ch) => ch?.value)
-    : field?.chrono
-    ? [
-        { label: "AEG", value: field.chrono.aeg },
-        { label: "Sniper", value: field.chrono.sniper },
-        { label: "DMR", value: field.chrono.dmr },
-      ].filter((ch) => ch.value)
-    : [];
+  const chronoItems = chronoList(field?.chrono);
   const hasRealChrono = chronoItems.length > 0;
 
   const demoAmenities = ["Pro Shop", "HPA Fill Station", "Rentals Available", "Food & Drinks", "Restrooms"];
@@ -1103,27 +1125,20 @@ function FieldFacts({ field, rentalPick, rentalsOnly = false }) {
             <span className="text-[9px] font-semibold px-1.5 py-0.5" style={{ ...mono, color: T.ashFaint, border: `1px solid ${T.line}`, borderRadius: T.rPill }}>DEMO DATA</span>
           )}
         </div>
+        {hasRealChrono ? (
+          <ChronoGrid items={chronoItems} />
+        ) : (
         <div className="grid grid-cols-2 gap-3 text-[12px]" style={{ ...body, color: T.ashDim }}>
-          {hasRealChrono ? (
-            chronoItems.map((ch, i) => (
-              <div key={`${ch.label}-${i}`}>
-                <div style={{ color: T.ashFaint }}>{ch.label || "Limit"}</div>
-                <div style={{ ...mono, color: T.ash }}>{ch.value}</div>
-              </div>
-            ))
-          ) : (
-            <>
-              <div>
-                <div style={{ color: T.ashFaint }}>AEG</div>
-                <div style={{ ...mono, color: T.ash }}>400 FPS max (0.20g)</div>
-              </div>
-              <div>
-                <div style={{ color: T.ashFaint }}>Sniper</div>
-                <div style={{ ...mono, color: T.ash }}>500 FPS max (0.20g)</div>
-              </div>
-            </>
-          )}
+          <div>
+            <div style={{ color: T.ashFaint }}>AEG</div>
+            <div style={{ ...mono, color: T.ash }}>400 FPS max (0.20g)</div>
+          </div>
+          <div>
+            <div style={{ color: T.ashFaint }}>Sniper</div>
+            <div style={{ ...mono, color: T.ash }}>500 FPS max (0.20g)</div>
+          </div>
         </div>
+        )}
       </div>
 
       </>
@@ -2490,6 +2505,11 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   // linked to; event rules take priority where they differ.
   const majorRules = ev.isMajor && Array.isArray(ev.rules) ? ev.rules.filter(Boolean) : [];
   const venueRules = ev.isMajor && venueField?.ownerId && Array.isArray(venueField.rules) ? venueField.rules.filter(Boolean) : [];
+  // Major chrono limits (2026-12-13): the organizer's own list for this event
+  // wins outright (two sets of FPS numbers would be confusing at the chrono
+  // station); with none set, a claimed venue field's own limits show instead.
+  const majorChrono = ev.isMajor ? chronoList(ev.chrono) : [];
+  const venueChrono = ev.isMajor && majorChrono.length === 0 && venueField?.ownerId ? chronoList(venueField.chrono) : [];
   // AO map first; otherwise the field's map (a Major's linked venue field).
   const mapSets = buildMapSets({ ev, field: ev.isMajor ? venueField : field, isMajor: !!ev.isMajor });
   const [mapViewerOpen, setMapViewerOpen] = useState(false);
@@ -3552,6 +3572,13 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               <ul className="text-[12px] leading-relaxed pl-4" style={{ ...body, color: T.ashDim, listStyle: "disc" }}>
                 {venueRules.map((r, i) => <li key={i}>{r}</li>)}
               </ul>
+            </div>
+          )}
+
+          {(majorChrono.length > 0 || venueChrono.length > 0) && (
+            <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+              <Eyebrow>{majorChrono.length > 0 ? "Chrono Limits" : `Chrono Limits · ${venueField.name}`}</Eyebrow>
+              <ChronoGrid items={majorChrono.length > 0 ? majorChrono : venueChrono} />
             </div>
           )}
 
