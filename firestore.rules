@@ -280,7 +280,8 @@ service cloud.firestore {
       // the owner's Stripe payout status (syncFieldBookingsLiveOn* Cloud
       // Functions) — players see a "Bookings are now open" banner off it, so
       // no client (owner included) may write them on ANY path below.
-      // Admin SDK writes bypass this.
+      // Admin SDK writes bypass this. playerPaysFee (2026-12-13) is the same
+      // kind of mirror of the owner's fee model, for the all-in price display.
       // Claiming has three paths. All are written defensively with .get(key,
       // default) rather than plain dot-access — none of our existing field
       // docs have an ownerId/ownerEmailDomain key at all yet, and directly
@@ -288,7 +289,7 @@ service cloud.firestore {
       // Firestore treats as a silent deny) instead of safely reading as
       // "unset." .get() sidesteps that entirely.
       allow update: if request.auth != null
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['bookingsLive', 'bookingsLiveAt'])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['bookingsLive', 'bookingsLiveAt', 'playerPaysFee'])
         && (
         // Path 1: instant, verified claim — the field has a known owner
         // domain on file (real fields with a real website), and the

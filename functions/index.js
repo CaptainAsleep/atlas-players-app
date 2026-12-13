@@ -7730,36 +7730,61 @@ function bookingsLiveUpdate(isLive) {
     : { bookingsLive: false };
 }
 
+// Fee model mirror (legal review 2026-12-13). The FTC's fee rule wants the
+// total price, Atlas Fee included, shown up front, so the player app needs
+// to know whether a field passes the fee to players. That lives on
+// owners/{uid}.feeModel, which players can't read, so fields/{fieldId}.
+// playerPaysFee mirrors it here, kept by the same two triggers. Same rule
+// as createBookingCheckout: everything but "absorb" passes the fee. A field
+// without the key yet reads as true in the app (the server's default).
+function ownerPlayerPaysFee(ownerData) {
+  return ownerData?.feeModel !== "absorb";
+}
+
 // Payouts flipped on/off (account.updated webhook, checkPayoutsStatus, or an
-// admin edit) -> update every field this owner holds.
+// admin edit), or the fee model was set -> update every field this owner holds.
 export const syncFieldBookingsLiveOnOwner = onDocumentWritten("owners/{uid}", async (event) => {
   const wasLive = ownerBookingsLive(event.data?.before?.data());
   const isLive = ownerBookingsLive(event.data?.after?.data());
-  if (wasLive === isLive) return;
+  const wasPays = ownerPlayerPaysFee(event.data?.before?.data());
+  const isPays = ownerPlayerPaysFee(event.data?.after?.data());
+  if (wasLive === isLive && wasPays === isPays) return;
   const db = getFirestore();
   const snap = await db.collection("fields").where("ownerId", "==", event.params.uid).get();
-  const stale = snap.docs.filter((d) => !!d.data().bookingsLive !== isLive);
-  if (stale.length === 0) return;
+  const updates = snap.docs.map((d) => {
+    const cur = d.data();
+    return [d.ref, {
+      ...(!!cur.bookingsLive !== isLive ? bookingsLiveUpdate(isLive) : {}),
+      ...(cur.playerPaysFee !== isPays ? { playerPaysFee: isPays } : {}),
+    }];
+  }).filter(([, u]) => Object.keys(u).length > 0);
+  if (updates.length === 0) return;
   const batch = db.batch();
-  stale.forEach((d) => batch.update(d.ref, bookingsLiveUpdate(isLive)));
+  updates.forEach(([ref, u]) => batch.update(ref, u));
   await batch.commit();
 });
 
 // A field changed hands (any claim path — client domain/unverified claim,
 // verifyWebsiteClaim, email-code claim, admin approval — or an unclaim) ->
-// take the new owner's current payout status. Only reacts to ownerId
-// changes, so its own bookingsLive write can't re-trigger it.
+// take the new owner's current payout status and fee model. Only reacts to
+// ownerId changes, so its own write can't re-trigger it.
 export const syncFieldBookingsLiveOnClaim = onDocumentUpdated("fields/{fieldId}", async (event) => {
   const before = event.data?.before?.data() || {};
   const after = event.data?.after?.data() || {};
   if ((before.ownerId || null) === (after.ownerId || null)) return;
   let isLive = false;
+  let isPays = true;
   if (after.ownerId) {
     const ownerSnap = await getFirestore().collection("owners").doc(after.ownerId).get();
     isLive = ownerBookingsLive(ownerSnap.data());
+    isPays = ownerPlayerPaysFee(ownerSnap.data());
   }
-  if (!!after.bookingsLive === isLive) return;
-  await event.data.after.ref.update(bookingsLiveUpdate(isLive));
+  const update = {
+    ...(!!after.bookingsLive !== isLive ? bookingsLiveUpdate(isLive) : {}),
+    ...(after.playerPaysFee !== isPays ? { playerPaysFee: isPays } : {}),
+  };
+  if (Object.keys(update).length === 0) return;
+  await event.data.after.ref.update(update);
 });
 
 // ===========================================================================

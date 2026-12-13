@@ -93,19 +93,51 @@ export function addonsCents(catalog, addons) {
   }, 0);
 }
 
-// ---- Fees (Majors are uncapped) ------------------------------------------
-// Same rule as functions/tickets.js ticketFees: every ticket but the last
+// ---- Fees -------------------------------------------------------------------
+// The one place the player app does Atlas Fee math (legal review 2026-12-13:
+// every screen that shows a price shows the all-in total, fee included).
+// Mirrors functions/fees.js computeStandardFee / cardProcessingCents and
+// functions/index.js computeBookingFeeCents: 3.5% + $1.30 per ticket, capped
+// at $5 on field events, uncapped on Majors. Every ticket but the last
 // carries the fee on its own price (none on $0), the last on its price +
-// all add-ons. Returns what the PLAYER pays of it for the event's model.
+// all add-ons. A fee change (such as the planned $1.50 minimum) is made here
+// and in functions/fees.js, and every price on screen follows.
 
-const stdFee = (c) => Math.round(c * 0.035) + 130;
-const cardFee = (c) => (c > 0 ? Math.min(Math.round(c * 0.029) + 30, stdFee(c)) : 0);
+export const FIELD_FEE_CAP_CENTS = 500;
+export function atlasFeeCents(c, uncapped = true) {
+  const fee = Math.round(c * 0.035) + 130;
+  return uncapped ? fee : Math.min(fee, FIELD_FEE_CAP_CENTS);
+}
+const cardFee = (c, uncapped) => (c > 0 ? Math.min(Math.round(c * 0.029) + 30, atlasFeeCents(c, uncapped)) : 0);
 
-export function playerFeeCents({ feeModel, entries, rentalsCents }) {
+// What the PLAYER pays of the fee for one order. feeModel: "pass_to_player",
+// "split_processing" (Majors) or anything else = absorbed by the host.
+export function playerFeeCents({ feeModel, entries, rentalsCents, uncapped = true }) {
   if (!entries.length || (feeModel !== "pass_to_player" && feeModel !== "split_processing")) return 0;
-  const part = feeModel === "split_processing" ? cardFee : (c) => (c > 0 ? stdFee(c) : 0);
+  const part = feeModel === "split_processing" ? (c) => cardFee(c, uncapped) : (c) => (c > 0 ? atlasFeeCents(c, uncapped) : 0);
   const last = entries.length - 1;
   return entries.reduce((s, e, i) => s + (i === last ? (e + rentalsCents > 0 ? part(e + rentalsCents) : 0) : (e > 0 ? part(e) : 0)), 0);
+}
+
+// Who pays the fee on an event. Majors: the event's own feeModel (unset =
+// absorb, as createBookingCheckout). Field events: the field's server-kept
+// playerPaysFee mirror of the owner's choice (missing = passed, the
+// server's default for owners who never chose).
+export function eventFeeModel(ev, field) {
+  if (ev?.isMajor) return ev.feeModel === "pass_to_player" || ev.feeModel === "split_processing" ? ev.feeModel : "absorb";
+  return field?.playerPaysFee === false ? "absorb" : "pass_to_player";
+}
+
+// All-in price of `count` tickets at `entryCents` each plus `extrasCents`
+// (rentals/add-ons) for an event, and the fee inside it.
+export function allInCents(ev, field, { entryCents, count = 1, extrasCents = 0 }) {
+  const feeCents = playerFeeCents({
+    feeModel: eventFeeModel(ev, field),
+    entries: Array.from({ length: Math.max(1, count) }, () => entryCents),
+    rentalsCents: extrasCents,
+    uncapped: !!ev?.isMajor,
+  });
+  return { totalCents: entryCents * Math.max(1, count) + extrasCents + feeCents, feeCents };
 }
 
 // ---- Questions (per ticket) -----------------------------------------------

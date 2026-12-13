@@ -26,7 +26,7 @@ import { TicketCard, questionDomId } from "./TicketCheckout";
 import { MyAnswersCard } from "./MyAnswers";
 import { fetchMyAnswers, confirmMyAgreements } from "./hooks/useRegistrations";
 import { registrationHasRequired } from "./lib/registration";
-import { applyDiscount, bookingTicketKeys, ticketCtxFromBooking, missingForTicket, SELF_KEY, prunePicks, roleKeysFor, missingGroupsFor, ticketEntryCents, picksLabel, pruneAddons, addonsCents, playerFeeCents, copyableQuestionIds, effectiveAnswers, ticketQuestionState, pickedChoice, activeGroupsFor } from "./lib/ticketCheckout";
+import { applyDiscount, bookingTicketKeys, ticketCtxFromBooking, missingForTicket, SELF_KEY, prunePicks, roleKeysFor, missingGroupsFor, ticketEntryCents, picksLabel, pruneAddons, addonsCents, playerFeeCents, copyableQuestionIds, effectiveAnswers, ticketQuestionState, pickedChoice, activeGroupsFor, allInCents } from "./lib/ticketCheckout";
 // Accepted the current terms or a later version. Versions are ISO dates, so
 // string order is date order. A plain !== would re-prompt players who accepted
 // the briefly-live 2026-12-02 version after it was rolled back to 2026-08-26.
@@ -218,10 +218,24 @@ function eventStateFor(ev, field) {
   return ev?.isMajor ? ev.venueState : (stateFromCity(field?.city) || ev?.venueState || null);
 }
 // "$20 · $25 day of" before game day, "$25" on game day, plain price otherwise.
-function eventPriceLabel(ev, state) {
-  if (!ev?.dayOfPrice || !/\d/.test(String(ev.dayOfPrice))) return displayPrice(ev?.price);
-  if (isDayOfPricing(ev, state)) return displayPrice(ev.dayOfPrice);
-  return `${displayPrice(ev.price)} · ${displayPrice(ev.dayOfPrice)} day of`;
+// Legal review 2026-12-13 (FTC fee rule): a plain dollar price is shown
+// all-in, with the Atlas Fee the player would pay for one ticket included,
+// so a card never shows less than checkout charges. Owner text ("Price
+// varies", ranges) is left as written. `field` is optional: without it a
+// field event is assumed to pass the fee (the server's default).
+function allInPriceText(ev, field, price) {
+  const m = /^\s*\$?\s*(\d+(?:\.\d{1,2})?)\s*$/.exec(String(price || ""));
+  if (!m) return displayPrice(price);
+  const cents = Math.round(parseFloat(m[1]) * 100);
+  if (cents <= 0) return displayPrice(price);
+  const { totalCents, feeCents } = allInCents(ev, field, { entryCents: cents });
+  const text = totalCents % 100 === 0 ? `$${totalCents / 100}` : `$${(totalCents / 100).toFixed(2)}`;
+  return feeCents > 0 ? `${text} incl. fee` : text;
+}
+function eventPriceLabel(ev, state, field) {
+  if (!ev?.dayOfPrice || !/\d/.test(String(ev.dayOfPrice))) return allInPriceText(ev, field, ev?.price);
+  if (isDayOfPricing(ev, state)) return allInPriceText(ev, field, ev.dayOfPrice);
+  return `${allInPriceText(ev, field, ev.price)} · ${allInPriceText(ev, field, ev.dayOfPrice)} day of`;
 }
 // Haversine formula — straight-line distance between two lat/lng points,
 // accurate enough for "how far is this field" without needing a routing API.
@@ -723,7 +737,7 @@ function salesCutoffPassed(ev, state) {
   return cut != null && Date.now() >= cut;
 }
 
-function EventCard({ ev, fallbackImageUrl, distanceMi, claimed, onClick, priceState }) {
+function EventCard({ ev, fallbackImageUrl, distanceMi, claimed, onClick, priceState, field }) {
   const { T, display, body, mono } = useTheme();
   const isToday = ev.date === localDateStr();
   const salesClosedTag = !ev.canceled && salesCutoffPassed(ev, priceState ?? eventStateFor(ev));
@@ -744,7 +758,7 @@ function EventCard({ ev, fallbackImageUrl, distanceMi, claimed, onClick, priceSt
           className="absolute bottom-2.5 left-3 text-[13px] font-semibold px-2.5 py-1.5"
           style={{ ...mono, background: "rgba(21,84,184,0.85)", color: "#fff", borderRadius: T.rPill }}
         >
-          {eventPriceLabel(ev, priceState ?? eventStateFor(ev))}
+          {eventPriceLabel(ev, priceState ?? eventStateFor(ev), field)}
         </div>
         {ev.checkInPatch?.imageUrl && (
           <div
@@ -909,7 +923,7 @@ function CommunitySpotlight({ events, fields, onOpenEvent }) {
                   {interested > 0 && <span className="flex items-center gap-1"><Heart size={11} /> {interested} interested</span>}
                   {booked === 0 && interested === 0 && <span style={{ color: T.ashFaint }}>Coming up soon</span>}
                 </div>
-                <div className="text-[12px] font-semibold" style={{ ...mono, color: T.ash }}>{eventPriceLabel(ev, eventStateFor(ev, fields?.find((f) => f.id === ev.fieldId)))}</div>
+                <div className="text-[12px] font-semibold" style={{ ...mono, color: T.ash }}>{eventPriceLabel(ev, eventStateFor(ev, fields?.find((f) => f.id === ev.fieldId)), fields?.find((f) => f.id === ev.fieldId))}</div>
               </div>
             </button>
           );
@@ -2196,6 +2210,7 @@ function HomeScreen({
               distanceMi={nearbyOnly ? eventDistance(ev) ?? undefined : undefined}
               claimed={!!fields.find((f) => f.id === ev.fieldId)?.ownerId}
               priceState={eventStateFor(ev, fields.find((f) => f.id === ev.fieldId))}
+              field={fields.find((f) => f.id === ev.fieldId)}
               onClick={() => onOpenEvent(ev)}
             />
           ))
@@ -2830,18 +2845,15 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seatsTaken, attendeeCount]);
   const fmtCents = (cents) => (cents % 100 === 0 ? `$${cents / 100}` : `$${(cents / 100).toFixed(2)}`);
-  // Major events that pass all or part of Atlas's fee to the player
-  // (2026-11-24): the booking bar shows the all-in price and the added
-  // part. Same math as functions/index.js computeBookingFeeCents and
-  // functions/fees.js (uncapped on Majors): N-1 tickets at the per-ticket
-  // fee, plus one fee on entry + rentals. Field events are unchanged.
-  const majorFeeShown = ev.isMajor && (ev.feeModel === "pass_to_player" || ev.feeModel === "split_processing");
-  const majorAddedFeeCents = (() => {
-    if (!majorFeeShown || entryPriceCents + rentalsCents <= 0) return 0;
-    const fee = (c) => (c > 0 ? Math.round(c * 0.035) + 130 : 0);
-    const part = (c) => (ev.feeModel === "split_processing" ? (c > 0 ? Math.min(Math.round(c * 0.029) + 30, fee(c)) : 0) : fee(c));
-    return Math.max(0, attendeeCount - 1) * (entryPriceCents > 0 ? part(entryPriceCents) : 0) + part(entryPriceCents + rentalsCents);
-  })();
+  // All-in price (legal review 2026-12-13, FTC fee rule): the booking bar
+  // shows the total with the Atlas Fee the player pays, for Majors that
+  // pass all or part of it (2026-11-24) and, now, field events whose owner
+  // passes it (fields/{id}.playerPaysFee). Fee math lives in
+  // lib/ticketCheckout.js (allInCents), mirroring the server.
+  const allInNow = allInCents(ev, field, { entryCents: entryPriceCents, count: attendeeCount, extrasCents: rentalsCents });
+  const addedFeeCents = entryPriceCents + rentalsCents > 0 ? allInNow.feeCents : 0;
+  const dayOfCents = dayOfPending ? Math.round(parseFloat(String(ev.dayOfPrice).replace(/[^0-9.]/g, "")) * 100) || 0 : 0;
+  const dayOfAllInCents = dayOfCents > 0 ? allInCents(ev, field, { entryCents: dayOfCents + Math.max(0, entryPriceCents - basePriceCents) }).totalCents : 0;
   // ---- Per-ticket checkout (Majors, Phase B2) -----------------------------
   const regForm = ticketMode && ev.registration && typeof ev.registration === "object" ? ev.registration : null;
   const ticketList = !ticketMode ? [] : [
@@ -3714,7 +3726,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </div>
               {attendeeCount > 1 && !ticketMode && (
                 <p className="text-[12px] mt-3" style={{ ...body, color: T.ashDim }}>
-                  {attendeeCount} tickets{entryPriceCents > 0 ? ` · ${fmtCents(entryPriceCents * attendeeCount)}` : ""}. The Atlas Fee, if any, is added once at checkout. Children's tickets are the same price.
+                  {attendeeCount} tickets{entryPriceCents + rentalsCents > 0 ? ` · ${fmtCents(allInNow.totalCents)} total${addedFeeCents > 0 ? `, including the ${fmtCents(addedFeeCents)} Atlas Fee` : ""}` : ""}. Children's tickets are the same price.
                 </p>
               )}
               {!guardianPlaying && selectedDependents.length > 0 && (
@@ -4086,20 +4098,20 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                   )}
                 </>
               ) : (<>
-              <div className="text-[10px]" style={{ ...body, color: T.ashFaint }}>Entry Cost</div>
+              {/* Legal review 2026-12-13: the big number is the all-in total
+                  (entry x tickets + rentals + the Atlas Fee the player pays),
+                  never a lower "before fees" price. */}
+              <div className="text-[10px]" style={{ ...body, color: T.ashFaint }}>{!usingVoucher && !choiceMissing && entryPriceCents + rentalsCents > 0 ? "Total" : "Entry Cost"}</div>
               <div className="text-[18px] font-semibold" style={{ ...mono, color: usingVoucher ? T.good : T.ash }}>
-                {usingVoucher ? "$0 (voucher)" : attendeeCount > 1 && entryPriceCents > 0 && !choiceMissing ? fmtCents(entryPriceCents * attendeeCount) : priceDisplayText}
+                {usingVoucher ? "$0 (voucher)" : choiceMissing ? priceDisplayText : entryPriceCents + rentalsCents > 0 ? fmtCents(allInNow.totalCents) : priceDisplayText}
               </div>
-              {attendeeCount > 1 && !myBooking && (
-                <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>{attendeeCount} tickets</div>
-              )}
-              {majorAddedFeeCents > 0 && !usingVoucher && !myBooking && !choiceMissing && (
+              {!usingVoucher && !choiceMissing && (attendeeCount > 1 || addedFeeCents > 0) && (
                 <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>
-                  {fmtCents(entryPriceCents * attendeeCount + rentalsCents + majorAddedFeeCents)} total · includes {fmtCents(majorAddedFeeCents)} Atlas Fee
+                  {[attendeeCount > 1 ? `${attendeeCount} tickets` : null, addedFeeCents > 0 ? `includes ${fmtCents(addedFeeCents)} Atlas Fee` : null].filter(Boolean).join(" · ")}
                 </div>
               )}
               {dayOfPending && !usingVoucher && !myBooking && (
-                <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>Prepay price · {displayPrice(ev.dayOfPrice)} on game day</div>
+                <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>Prepay price · {dayOfAllInCents > 0 ? `${fmtCents(dayOfAllInCents)}${addedFeeCents > 0 ? " incl. fee" : ""}` : displayPrice(ev.dayOfPrice)} on game day</div>
               )}
               {typeof ev.maxCapacity === "number" && (
                 <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>{ev.bookedCount || 0} / {ev.maxCapacity} reserved</div>
@@ -4675,7 +4687,7 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
                         <span className="text-[10px] font-semibold" style={{ ...mono, color: T.ashDim }}>Patch</span>
                       </div>
                     )}
-                    <div className="text-[13px] font-semibold" style={{ ...mono, color: T.accent }}>{displayPrice(s.price)}</div>
+                    <div className="text-[13px] font-semibold" style={{ ...mono, color: T.accent }}>{allInPriceText(s, field, s.price)}</div>
                   </button>
                 ))}
               </div>
