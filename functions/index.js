@@ -5931,6 +5931,31 @@ async function hasChildConsent(db, uid, dependentId) {
 }
 const CHILD_CONSENT_NEEDED = "Please confirm your consent as this child's parent or guardian first.";
 
+// From Jan 1, 2027 (Michael's call, 2026-12-13): a child who is public
+// without current parent consent is made private. Runs daily so a child
+// whose consent lapses later (a new consent version) is caught too. The
+// guardian can confirm consent and make the child public again any time.
+// Preview who it affects: scripts/report-children-without-consent.mjs.
+export const privatizeChildrenWithoutConsent = onSchedule({ schedule: "every day 00:20", timeZone: "America/Detroit", timeoutSeconds: 540, memory: "512MiB" }, async () => {
+  if (!cards.childConsentDeadlinePassed(Date.now())) return;
+  const db = getFirestore();
+  const links = await db.collection("childPublicLinks").get();
+  let made = 0, failed = 0;
+  for (const l of links.docs) {
+    const { guardianUid, dependentId } = l.data() || {};
+    if (!guardianUid || !dependentId) continue;
+    try {
+      if (await hasChildConsent(db, guardianUid, dependentId)) continue;
+      await makeChildPrivate(db, guardianUid, dependentId);
+      made += 1;
+    } catch (err) {
+      failed += 1;
+      console.error(`privatizeChildrenWithoutConsent ${guardianUid}/${dependentId}:`, err?.message || err);
+    }
+  }
+  console.log(`privatizeChildrenWithoutConsent: ${links.size} public, ${made} made private, ${failed} failed`);
+});
+
 export const setChildConsent = onCall(async (request) => {
   if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
   const uid = request.auth.uid;

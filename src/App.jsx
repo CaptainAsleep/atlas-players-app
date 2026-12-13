@@ -9219,7 +9219,7 @@ function ChildPublicProfileCard({ dep, publicId }) {
       {isPublic && confirm !== "off" && needsConsent && (
         <div className="mb-3 p-3" style={{ background: T.panelAlt, borderRadius: T.rCard }}>
           <p className="text-[12px] mb-2" style={{ ...body, color: T.ash }}>
-            Atlas now asks parents to confirm consent for a public child profile. Confirm below to keep {name} public, or make {name} private. Until you confirm, {name}'s card can't be shared.
+            Atlas now asks parents to confirm consent for a public child profile. Confirm below to keep {name} public. If you haven't confirmed by January 1, 2027, {name}'s profile becomes private, and you can confirm and make it public again any time. Until you confirm, {name}'s card can't be shared.
           </p>
           <ChildConsentBox name={name} ticked={consentTicked} onToggle={() => setConsentTicked((x) => !x)} />
           <button onClick={confirmConsent} disabled={busy || !consentTicked} className="w-full mt-3 py-2.5 text-[13px] font-semibold" style={{ ...primary, opacity: busy || !consentTicked ? 0.6 : 1 }}>

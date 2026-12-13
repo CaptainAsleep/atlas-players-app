@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { CHILD_CONSENT, childConsentProblem, childConsentIsCurrent } from "./cards.js";
+import { CHILD_CONSENT, childConsentProblem, childConsentIsCurrent, childConsentDeadlinePassed, detroitDate } from "./cards.js";
 
 const src = readFileSync(new URL("../src/ChildConsent.jsx", import.meta.url), "utf8");
 
@@ -20,4 +20,13 @@ test("app's child consent words match the server's version and hash", () => {
   assert.equal(childConsentProblem({ version, termsHash: "x" }), "terms");
   assert.equal(childConsentIsCurrent({ choice: "in", version }), true);
   assert.equal(childConsentIsCurrent({ choice: "in", version: "old" }), false);
+});
+
+test("children without consent go private from Jan 1, 2027 Detroit time", () => {
+  // 11:59 PM Dec 31 in Detroit is already Jan 1 in UTC: still before.
+  assert.equal(childConsentDeadlinePassed(Date.parse("2027-01-01T04:59:00Z")), false);
+  assert.equal(childConsentDeadlinePassed(Date.parse("2027-01-01T05:00:00Z")), true);
+  assert.equal(childConsentDeadlinePassed(Date.parse("2026-12-13T12:00:00Z")), false);
+  assert.equal(childConsentDeadlinePassed(Date.parse("2027-06-01T12:00:00Z")), true);
+  assert.equal(detroitDate(Date.parse("2027-07-04T03:30:00Z")), "2027-07-03");
 });
