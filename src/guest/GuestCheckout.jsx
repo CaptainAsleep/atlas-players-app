@@ -590,9 +590,10 @@ export default function GuestCheckout({ appCheckReady }) {
           <div className="fixed bottom-0 left-0 right-0 px-4 py-3 flex items-center gap-3" style={{ background: T.panel, boxShadow: "0 -4px 16px rgba(0,0,0,0.12)", zIndex: 50, paddingBottom: "calc(12px + env(safe-area-inset-bottom, 0px))" }}>
             <div className="flex-1 min-w-0">
               <div className="text-[17px] font-semibold" style={{ ...mono, color: T.ash }}>{fmt(totalCents)}</div>
-              <div className="text-[11px]" style={{ color: needs.length ? T.accent : T.ashFaint }}>
-                {views.length} {views.length === 1 ? "ticket" : "tickets"}{feeCents > 0 ? " · fees included" : ""}{needs.length ? ` · ${needs.length} ${needs.length === 1 ? "answer" : "answers"} left` : ""}
+              <div className="text-[11px]" style={{ color: T.ashFaint }}>
+                {views.length} {views.length === 1 ? "ticket" : "tickets"}{feeCents > 0 ? " · fees included" : ""}
               </div>
+              {needs.length > 0 && <div className="text-[11px]" style={{ color: T.accent }}>{needs.length} {needs.length === 1 ? "answer" : "answers"} left</div>}
             </div>
             {payButton}
           </div>
@@ -609,10 +610,13 @@ function EventAbout({ text }) {
   const [open, setOpen] = useState(false);
   const t = typeof text === "string" ? text.trim() : "";
   if (!t) return null;
-  const long = t.length > 280 || t.split("\n").length > 4;
+  // Collapsed: the first paragraph only, clamped to 4 lines.
+  const first = t.split(/\n\s*\n/)[0].trim();
+  const long = first !== t || first.length > 280 || first.split("\n").length > 4;
+  const shown = long && !open ? first : t;
   return (
     <div className="mt-3">
-      <p className="text-[13px] leading-relaxed" style={{ ...body, color: T.ashDim, whiteSpace: "pre-wrap", ...(long && !open ? { display: "-webkit-box", WebkitLineClamp: 4, WebkitBoxOrient: "vertical", overflow: "hidden" } : {}) }}>{t}</p>
+      <p className="text-[13px] leading-relaxed" style={{ ...body, color: T.ashDim, whiteSpace: "pre-wrap", ...(long && !open ? { display: "-webkit-box", WebkitLineClamp: 4, WebkitBoxOrient: "vertical", overflow: "hidden" } : {}) }}>{shown}</p>
       {long && (
         <button onClick={() => setOpen((v) => !v)} className="text-[12px] font-semibold mt-1" style={{ ...body, color: T.accent }}>{open ? "Show less" : "Read more"}</button>
       )}
