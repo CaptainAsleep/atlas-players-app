@@ -27,6 +27,7 @@ import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placehold
 import { DISCOUNT_FLOOR_CENTS, discountKey, discountLabel, checkCodeUsable, applyDiscount } from "./discounts.js";
 import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit, answersDeleteBefore, renderMissingAnswersEmail } from "./answers.js";
 import { passedFeeCents as computePassedFeeCents } from "./fees.js";
+import { signedInRecently, purgeCutoff, purgeDue, UID_KEYED_COLLECTIONS, UID_FIELD_QUERIES } from "./accountClosure.js";
 import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant } from "./skins.js";
 import { checkoutAction, paymentKindOf, paymentIssueId, paymentIssueDoc, renderPaymentIssueAlert } from "./paymentSafety.js";
 
@@ -8945,6 +8946,135 @@ export const saveHomeArea = onCall(async (request) => {
 // The account's own data goes with it.
 export const onUserDeletedPlayerArea = onDocumentDeleted("users/{uid}", async (event) => {
   await getFirestore().collection("playerAreas").doc(event.params.uid).delete().catch(() => {});
+});
+
+// ===========================================================================
+// Deactivate / Delete my account (legal review 2026-12-13). Privacy Policy
+// section 5 promises both; see functions/accountClosure.js for the rules.
+// Kept on purpose: events/*/bookings (booking records), Stripe payments,
+// waiverSignatures. accountDeletions/{uid} is an admin-only log of each run
+// (no personal details), so a partial failure can be finished by hand.
+// ===========================================================================
+
+async function isOwnerAccount(db, uid) {
+  return (await db.collection("owners").doc(uid).get()).exists;
+}
+
+// Every step runs even if an earlier one fails; failures are logged by
+// step name and the run is marked "partial".
+async function purgePlayerAccount(db, uid, reason) {
+  const logRef = db.collection("accountDeletions").doc(uid);
+  await logRef.set({ reason, startedAt: new Date(), status: "running" });
+  const failed = [];
+  const step = async (name, fn) => {
+    try { await fn(); } catch (err) { failed.push(name); console.error(`purgePlayerAccount ${uid} ${name}:`, err?.message || err); }
+  };
+  const bucket = getStorage().bucket();
+  const userRef = db.collection("users").doc(uid);
+
+  // Child profiles: private first (pulls team rosters, card copies, public
+  // links), then their photos. Deleting the docs below also fires
+  // onChildDependentWritten, which repeats this harmlessly.
+  await step("children", async () => {
+    const deps = await userRef.collection("dependents").get();
+    for (const d of deps.docs) {
+      await makeChildPrivate(db, uid, d.id);
+      const dep = d.data();
+      if (dep.avatarPath) await bucket.file(dep.avatarPath).delete().catch(() => {});
+      if (dep.cardPhotoPath) await bucket.file(dep.cardPhotoPath).delete().catch(() => {});
+    }
+  });
+  await step("teams", async () => {
+    const members = await db.collectionGroup("members").where("uid", "==", uid).get();
+    await commitInChunks(db, members.docs.map((d) => (b) => b.delete(d.ref)));
+  });
+  for (const [col, field] of UID_FIELD_QUERIES) {
+    await step(`${col}.${field}`, async () => {
+      const snap = await db.collection(col).where(field, "==", uid).get();
+      await commitInChunks(db, snap.docs.map((d) => (b) => b.delete(d.ref)));
+    });
+  }
+  for (const col of UID_KEYED_COLLECTIONS) {
+    await step(col, () => db.recursiveDelete(db.collection(col).doc(uid)));
+  }
+  await step("photos", () => bucket.deleteFiles({ prefix: `avatars/${uid}/` }));
+  // Fires onPublicProfileDeletedCardPhoto, which deletes the card photo.
+  await step("publicProfile", () => db.collection("publicProfiles").doc(uid).delete());
+  // users/{uid} and every subcollection (favorites, dependents, vouchers,
+  // the per-player booking copies, feed, skins, patches...).
+  await step("userDoc", () => db.recursiveDelete(userRef));
+  await step("signIn", async () => {
+    await getAuth().deleteUser(uid).catch((err) => { if (err?.code !== "auth/user-not-found") throw err; });
+  });
+  await logRef.set({ finishedAt: new Date(), status: failed.length ? "partial" : "done", failedSteps: failed }, { merge: true });
+  return { ok: failed.length === 0, failedSteps: failed };
+}
+
+// Hide the account and sign out (the app signs out after this returns).
+export const deactivateMyAccount = onCall(async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  const db = getFirestore();
+  const userRef = db.collection("users").doc(uid);
+  if (!(await userRef.get()).exists) throw new HttpsError("not-found", "No player account found.");
+  const kids = await userRef.collection("childPublic").get();
+  for (const k of kids.docs) await makeChildPrivate(db, uid, k.id);
+  const pubRef = db.collection("publicProfiles").doc(uid);
+  await userRef.set({ deactivatedAt: new Date() }, { merge: true });
+  if ((await pubRef.get()).exists) await pubRef.update({ deactivated: true });
+  return { ok: true, childrenMadePrivate: kids.size };
+});
+
+// Signing in again brings the account back (the app calls this when it
+// sees deactivatedAt on the signed-in player's own doc).
+export const reactivateMyAccount = onCall(async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  const db = getFirestore();
+  const userRef = db.collection("users").doc(uid);
+  const snap = await userRef.get();
+  if (!snap.exists || !snap.data().deactivatedAt) return { ok: true, reactivated: false };
+  await userRef.update({ deactivatedAt: FieldValue.delete() });
+  const pubRef = db.collection("publicProfiles").doc(uid);
+  if ((await pubRef.get()).exists) await pubRef.update({ deactivated: FieldValue.delete() });
+  return { ok: true, reactivated: true };
+});
+
+// Delete now. Needs a sign-in in the last 15 minutes (the app re-checks
+// the password, or Google, first; code sign-in users sign in again).
+export const deleteMyAccount = onCall({ timeoutSeconds: 300, memory: "512MiB" }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  if (!signedInRecently(request.auth.token?.auth_time, Date.now())) {
+    throw new HttpsError("failed-precondition", "For your security, sign out, sign back in, and then delete your account.");
+  }
+  const db = getFirestore();
+  if (await isOwnerAccount(db, uid)) {
+    throw new HttpsError("failed-precondition", "This account also runs a field or events on Atlas. Email support@airsoftatlas.app to close it.");
+  }
+  const out = await purgePlayerAccount(db, uid, "requested");
+  if (!out.ok) console.error("deleteMyAccount: partial", uid, out.failedSteps);
+  return { ok: true };
+});
+
+// Daily: delete accounts deactivated 12+ months ago with no sign-in since.
+// Owner/organizer accounts are skipped and logged for a manual look.
+export const purgeDeactivatedAccounts = onSchedule({ schedule: "every day 04:30", timeZone: "America/Detroit", timeoutSeconds: 540, memory: "512MiB" }, async () => {
+  const db = getFirestore();
+  const now = Date.now();
+  const snap = await db.collection("users").where("deactivatedAt", "<=", purgeCutoff(now)).limit(50).get();
+  for (const d of snap.docs) {
+    const uid = d.id;
+    const deactivatedAtMs = d.data().deactivatedAt?.toMillis?.() ?? NaN;
+    const authUser = await getAuth().getUser(uid).catch(() => null);
+    const lastSignInMs = authUser?.metadata?.lastSignInTime ? Date.parse(authUser.metadata.lastSignInTime) : NaN;
+    if (!purgeDue({ deactivatedAtMs, lastSignInMs, nowMs: now })) continue;
+    if (await isOwnerAccount(db, uid)) {
+      await db.collection("accountDeletions").doc(uid).set({ reason: "inactive", status: "skipped_owner", checkedAt: new Date() }, { merge: true });
+      continue;
+    }
+    await purgePlayerAccount(db, uid, "inactive");
+  }
 });
 
 // Owners/Major apps' Analytics > Audience: where players come from, as

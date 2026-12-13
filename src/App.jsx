@@ -9530,7 +9530,7 @@ function ClaimChildProfileModal({ token, user, onClose, onDismiss, sendVerificat
   );
 }
 
-function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAvatar, deleteAccount }) {
+function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAvatar, deleteAccount, deactivateAccount }) {
   const cardBeta = useCardBeta(user?.uid);
   const { T, display, body, mono } = useTheme();
   const initial = (profile?.callsign || user?.email || "?").charAt(0).toUpperCase();
@@ -9551,6 +9551,11 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
   const [deletePassword, setDeletePassword] = useState("");
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  // Deactivate / Delete my account (legal review 2026-12-13, Privacy 5).
+  const [showDeactivate, setShowDeactivate] = useState(false);
+  const [deactivating, setDeactivating] = useState(false);
+  const [deactivateError, setDeactivateError] = useState("");
+  const usesPassword = !!user?.providerData?.some((p) => p.providerId === "password");
 
   const handleAvatarPick = () => fileInputRef.current?.click();
   const handleFileSelected = async (e) => {
@@ -9610,14 +9615,30 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
     }
   };
 
-  const friendlyDeleteError = (code) => {
+  const friendlyDeleteError = (err) => {
+    const code = err?.code;
     if (code === "auth/invalid-credential" || code === "auth/wrong-password") return "Password is incorrect.";
-    if (code === "auth/too-many-requests") return "Too many attempts — wait a bit and try again.";
-    return "Something went wrong — try again.";
+    if (code === "auth/too-many-requests") return "Too many attempts. Wait a bit and try again.";
+    if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") return "Google sign-in was closed. Try again to confirm.";
+    // The server's own messages (sign in again; owner accounts) are written for players.
+    if (code === "functions/failed-precondition" && err.message) return err.message;
+    return "Something went wrong. Try again.";
+  };
+
+  const handleDeactivate = async () => {
+    setDeactivating(true);
+    setDeactivateError("");
+    try {
+      await deactivateAccount();
+    } catch (err) {
+      console.error("deactivate failed:", err);
+      setDeactivateError("Something went wrong. Try again.");
+      setDeactivating(false);
+    }
   };
 
   const handleDelete = async () => {
-    if (!deletePassword) return;
+    if (usesPassword && !deletePassword) return;
     setDeleting(true);
     setDeleteError("");
     try {
@@ -9625,7 +9646,7 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
       // onAuthStateChanged picks up the sign-out automatically once the
       // account is actually gone — no manual navigation needed here.
     } catch (err) {
-      setDeleteError(friendlyDeleteError(err.code));
+      setDeleteError(friendlyDeleteError(err));
       setDeleting(false);
     }
   };
@@ -9714,26 +9735,59 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
           {saving ? "Saving…" : "Save Changes"}
         </button>
 
-        <div className="mt-4">
+        <div className="mt-4 flex flex-col gap-2">
+          {!showDeactivate ? (
+            <button onClick={() => { setShowDeactivate(true); setShowDelete(false); }} className="w-full text-center text-[13px] font-medium py-2" style={{ ...body, color: T.ashDim }}>
+              Deactivate my account
+            </button>
+          ) : (
+            <div className="p-4" style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: 6 }}>
+              <div className="text-[13px] font-semibold mb-1" style={{ ...display, color: T.ash }}>Deactivate your account?</div>
+              <p className="text-[12px] mb-3" style={{ ...body, color: T.ashDim }}>
+                Your profile is hidden from other players, your child profiles are made private, and you're signed out. Your information is kept for 12 months: sign in again any time to come back. If you don't sign in within 12 months, your account is deleted permanently.
+              </p>
+              {deactivateError && <p className="text-[11px] mb-2" style={{ ...body, color: T.alert }}>{deactivateError}</p>}
+              <div className="flex gap-2">
+                <button
+                  onClick={() => { setShowDeactivate(false); setDeactivateError(""); }}
+                  className="flex-1 py-2.5 text-[12px] font-medium"
+                  style={{ ...body, border: `1px solid ${T.line}`, color: T.ashDim, borderRadius: T.rPill }}
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleDeactivate}
+                  disabled={deactivating}
+                  className="flex-1 py-2.5 text-[12px] font-semibold"
+                  style={{ ...display, background: T.ash, color: T.void, borderRadius: T.rPill, boxShadow: T.shadowSm, opacity: deactivating ? 0.5 : 1 }}
+                >
+                  {deactivating ? "Deactivating…" : "Deactivate"}
+                </button>
+              </div>
+            </div>
+          )}
           {!showDelete ? (
-            <button onClick={() => setShowDelete(true)} className="w-full text-center text-[13px] font-medium py-2" style={{ ...body, color: T.alert }}>
-              Delete Account
+            <button onClick={() => { setShowDelete(true); setShowDeactivate(false); }} className="w-full text-center text-[13px] font-medium py-2" style={{ ...body, color: T.alert }}>
+              Delete my account
             </button>
           ) : (
             <div className="p-4" style={{ background: "rgba(188,51,39,0.08)", border: `1px solid ${T.alert}`, borderRadius: 6 }}>
               <div className="text-[13px] font-semibold mb-1" style={{ ...display, color: T.ash }}>Delete your account?</div>
               <p className="text-[12px] mb-3" style={{ ...body, color: T.ashDim }}>
-                This permanently deletes your profile, favorites, and photo. This can't be undone. Enter your password to confirm.
+                This permanently deletes your account, your child profiles, your friends and team memberships, your cards and your photos. Unused vouchers are lost. This can't be undone. Atlas keeps booking and payment records and signed waivers, as the Privacy Policy explains.{" "}
+                {usesPassword ? "Enter your password to confirm." : "You'll be asked to confirm it's you."}
               </p>
-              <input
-                value={deletePassword}
-                onChange={(e) => setDeletePassword(e.target.value)}
-                type="password"
-                autoComplete="current-password"
-                placeholder="Current password"
-                className="w-full px-3 py-2.5 text-[14px] bg-transparent outline-none mb-3"
-                style={{ ...body, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 4, color: T.ash }}
-              />
+              {usesPassword && (
+                <input
+                  value={deletePassword}
+                  onChange={(e) => setDeletePassword(e.target.value)}
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Current password"
+                  className="w-full px-3 py-2.5 text-[14px] bg-transparent outline-none mb-3"
+                  style={{ ...body, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 4, color: T.ash }}
+                />
+              )}
               {deleteError && <p className="text-[11px] mb-2" style={{ ...body, color: T.alert }}>{deleteError}</p>}
               <div className="flex gap-2">
                 <button
@@ -9745,9 +9799,9 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
                 </button>
                 <button
                   onClick={handleDelete}
-                  disabled={!deletePassword || deleting}
+                  disabled={(usesPassword && !deletePassword) || deleting}
                   className="flex-1 py-2.5 text-[12px] font-semibold"
-                  style={{ ...display, background: T.alert, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowSm, opacity: !deletePassword || deleting ? 0.5 : 1 }}
+                  style={{ ...display, background: T.alert, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowSm, opacity: (usesPassword && !deletePassword) || deleting ? 0.5 : 1 }}
                 >
                   {deleting ? "Deleting…" : "Permanently Delete"}
                 </button>
@@ -11471,7 +11525,7 @@ function AppShell() {
     const delisted = new Set(fields.filter((f) => f.status === "delisted").map((f) => f.id));
     return delisted.size ? allEvents.filter((e) => !delisted.has(e.fieldId)) : allEvents;
   }, [allEvents, fields]);
-  const { user, profile, authLoading, signUp, signIn, signInWithGoogle, sendPasswordReset, signOut, updateProfileFields, changePassword, uploadAvatar, setCardCrop, updateLanguage, deleteAccount, acceptTerms, completeOnboarding, sendVerificationEmail, syncEmailVerification } = useAuth();
+  const { user, profile, authLoading, signUp, signIn, signInWithGoogle, sendPasswordReset, signOut, updateProfileFields, changePassword, uploadAvatar, setCardCrop, updateLanguage, deleteAccount, deactivateAccount, acceptTerms, completeOnboarding, sendVerificationEmail, syncEmailVerification } = useAuth();
   // Test organizer events (2026-11-23) only exist for TEST_VIEWER_UIDS. Every
   // list, search, map and detail view reads this one list, so they vanish
   // everywhere for everyone else.
@@ -12422,6 +12476,7 @@ function AppShell() {
         updateProfileFields={updateProfileFields}
         uploadAvatar={uploadAvatar}
         deleteAccount={deleteAccount}
+        deactivateAccount={deactivateAccount}
       />
     );
   } else if (screen === "childProfiles") {

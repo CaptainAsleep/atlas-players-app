@@ -1410,7 +1410,7 @@ service cloud.firestore {
       // then $3.99); cardCrop stays app-writable (re-cropping is free)
       // (they drive rarity). A player can't set them on create or change them.
       allow create: if request.auth != null && request.auth.uid == uid
-        && !request.resource.data.keys().hasAny(['signupNumber', 'circulation', 'cardTier', 'cardTitle', 'cardStats', 'cardsCollected', 'rankFloor', 'cardOptOut', 'cardPhotoUrl', 'cardPhotoPath', 'cardPhotoAspect', 'cardPhotoHiRes', 'cardPhotoChanges']);
+        && !request.resource.data.keys().hasAny(['signupNumber', 'circulation', 'cardTier', 'cardTitle', 'cardStats', 'cardsCollected', 'rankFloor', 'cardOptOut', 'cardPhotoUrl', 'cardPhotoPath', 'cardPhotoAspect', 'cardPhotoHiRes', 'cardPhotoChanges', 'deactivated']);
       allow delete: if request.auth != null && request.auth.uid == uid;
       allow update: if request.auth != null && (
         // Same verified-forgery carve-out as users/{userId} above — the
@@ -1418,7 +1418,7 @@ service cloud.firestore {
         // guard, not just the source doc.
         (request.auth.uid == uid
           && (request.resource.data.get('verified', false) != true || request.auth.token.email_verified == true)
-          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['signupNumber', 'circulation', 'cardTier', 'cardTitle', 'cardStats', 'cardsCollected', 'rankFloor', 'cardOptOut', 'cardPhotoUrl', 'cardPhotoPath', 'cardPhotoAspect', 'cardPhotoHiRes', 'cardPhotoChanges']))
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['signupNumber', 'circulation', 'cardTier', 'cardTitle', 'cardStats', 'cardsCollected', 'rankFloor', 'cardOptOut', 'cardPhotoUrl', 'cardPhotoPath', 'cardPhotoAspect', 'cardPhotoHiRes', 'cardPhotoChanges', 'deactivated']))
         ||
         // Anyone signing up with this player's referral link can bump
         // their referral count by exactly 1 — narrow, single-field,
