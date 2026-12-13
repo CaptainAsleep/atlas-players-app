@@ -1308,7 +1308,7 @@ export const createBookingCheckout = onCall(
           quantity: 1,
         })) : []),
         ...(splitPassedCents > 0 ? [{
-          price_data: { currency: "usd", product_data: { name: "Processing fee", description: "Covers card payment processing for your tickets." }, unit_amount: splitPassedCents },
+          price_data: { currency: "usd", product_data: { name: "Atlas Fee", description: "Covers card payment processing for your tickets." }, unit_amount: splitPassedCents },
           quantity: 1,
         }] : []),
       ],
@@ -9371,7 +9371,7 @@ export const createGuestCheckout = onCall({ secrets: [stripeSecretKey], invoker:
   const lineItems = [
     ...ticketLines,
     ...purchase.addons.combined.filter((r) => r.priceCents > 0).map((r) => ({ price_data: { currency: "usd", product_data: { name: `Add-on: ${r.name}` }, unit_amount: r.priceCents }, quantity: r.qty })),
-    ...(splitFee && fees.splitPassedCents > 0 ? [{ price_data: { currency: "usd", product_data: { name: "Processing fee", description: "Covers card payment processing for your tickets." }, unit_amount: fees.splitPassedCents }, quantity: 1 }] : []),
+    ...(splitFee && fees.splitPassedCents > 0 ? [{ price_data: { currency: "usd", product_data: { name: "Atlas Fee", description: "Covers card payment processing for your tickets." }, unit_amount: fees.splitPassedCents }, quantity: 1 }] : []),
   ];
 
   // Everything the webhook needs, saved before the session exists.

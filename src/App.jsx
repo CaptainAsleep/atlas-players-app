@@ -3714,7 +3714,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </div>
               {attendeeCount > 1 && !ticketMode && (
                 <p className="text-[12px] mt-3" style={{ ...body, color: T.ashDim }}>
-                  {attendeeCount} tickets{entryPriceCents > 0 ? ` · ${fmtCents(entryPriceCents * attendeeCount)}` : ""}. Processing fees, if any, are added once at checkout. Children's tickets are the same price.
+                  {attendeeCount} tickets{entryPriceCents > 0 ? ` · ${fmtCents(entryPriceCents * attendeeCount)}` : ""}. The Atlas Fee, if any, is added once at checkout. Children's tickets are the same price.
                 </p>
               )}
               {!guardianPlaying && selectedDependents.length > 0 && (
@@ -4079,7 +4079,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                     {orderTicketsCents + orderAddonsCents + orderFeeCents > 0 ? fmtCents(orderTicketsCents + orderAddonsCents + orderFeeCents) : "Free"}
                   </div>
                   <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>
-                    {ticketViews.length} {ticketViews.length === 1 ? "ticket" : "tickets"}{orderFeeCents > 0 ? ` · includes ${fmtCents(orderFeeCents)} processing fee` : ""}{orderDiscountCents > 0 ? ` · ${fmtCents(orderDiscountCents)} off` : ""}
+                    {ticketViews.length} {ticketViews.length === 1 ? "ticket" : "tickets"}{orderFeeCents > 0 ? ` · includes ${fmtCents(orderFeeCents)} Atlas Fee` : ""}{orderDiscountCents > 0 ? ` · ${fmtCents(orderDiscountCents)} off` : ""}
                   </div>
                   {checkoutNeeds.length > 0 && (
                     <div className="text-[10px]" style={{ ...mono, color: T.accent }}>{checkoutNeeds.length} {checkoutNeeds.length === 1 ? "answer" : "answers"} left</div>
@@ -4095,7 +4095,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               )}
               {majorAddedFeeCents > 0 && !usingVoucher && !myBooking && !choiceMissing && (
                 <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>
-                  {fmtCents(entryPriceCents * attendeeCount + rentalsCents + majorAddedFeeCents)} total · includes {fmtCents(majorAddedFeeCents)} processing fee
+                  {fmtCents(entryPriceCents * attendeeCount + rentalsCents + majorAddedFeeCents)} total · includes {fmtCents(majorAddedFeeCents)} Atlas Fee
                 </div>
               )}
               {dayOfPending && !usingVoucher && !myBooking && (

@@ -354,7 +354,7 @@ export default function GuestCheckout({ appCheckReady }) {
         <div className="text-[13px] mt-1" style={{ ...mono, color: T.accent }}>{formatDates(ev.date, ev.endDate)}</div>
         <div className="text-[13px]" style={{ color: T.ashDim }}>{[ev.venueName || ev.fieldName, [ev.venueCity, ev.venueState].filter(Boolean).join(", ")].filter(Boolean).join(" · ")}</div>
         <EventLinks ev={ev} />
-        <p className="text-[12px] mt-3" style={{ color: T.ashFaint }}>On a team with a discount? Open the Atlas app and search for {ev.title} to get your team rate.</p>
+        <EventAbout text={ev.description} />
       </div>
     </div>
   );
@@ -471,7 +471,7 @@ export default function GuestCheckout({ appCheckReady }) {
       {disc?.discountCents > 0 && (
         <div className="flex justify-between text-[13px]" style={{ color: T.good }}><span>{code.code}</span><span style={mono}>−{fmt(disc.discountCents)}</span></div>
       )}
-      {feeCents > 0 && <div className="flex justify-between text-[13px]" style={{ color: T.ashDim }}><span>Processing fee</span><span style={mono}>{fmt(feeCents)}</span></div>}
+      {feeCents > 0 && <div className="flex justify-between text-[13px]" style={{ color: T.ashDim }}><span>Atlas Fee</span><span style={mono}>{fmt(feeCents)}</span></div>}
       <div className="flex justify-between text-[15px] font-semibold pt-2 mt-1" style={{ color: T.ash, borderTop: `1px solid ${T.line}` }}><span>Total</span><span style={mono}>{fmt(totalCents)}</span></div>
     </div>
   );
@@ -591,7 +591,7 @@ export default function GuestCheckout({ appCheckReady }) {
             <div className="flex-1 min-w-0">
               <div className="text-[17px] font-semibold" style={{ ...mono, color: T.ash }}>{fmt(totalCents)}</div>
               <div className="text-[11px]" style={{ color: needs.length ? T.accent : T.ashFaint }}>
-                {views.length} {views.length === 1 ? "ticket" : "tickets"}{feeCents > 0 ? " · fees included" : ""}{needs.length ? ` · ${needs.length} left` : ""}
+                {views.length} {views.length === 1 ? "ticket" : "tickets"}{feeCents > 0 ? " · fees included" : ""}{needs.length ? ` · ${needs.length} ${needs.length === 1 ? "answer" : "answers"} left` : ""}
               </div>
             </div>
             {payButton}
@@ -599,6 +599,24 @@ export default function GuestCheckout({ appCheckReady }) {
         </>
       )}
     </>
+  );
+}
+
+// The organizer's event description (2026-12-12): clamped to 4 lines with
+// "Read more", since buyers from a QR flyer may not have seen the event page.
+function EventAbout({ text }) {
+  const { T, body } = useTheme();
+  const [open, setOpen] = useState(false);
+  const t = typeof text === "string" ? text.trim() : "";
+  if (!t) return null;
+  const long = t.length > 280 || t.split("\n").length > 4;
+  return (
+    <div className="mt-3">
+      <p className="text-[13px] leading-relaxed" style={{ ...body, color: T.ashDim, whiteSpace: "pre-wrap", ...(long && !open ? { display: "-webkit-box", WebkitLineClamp: 4, WebkitBoxOrient: "vertical", overflow: "hidden" } : {}) }}>{t}</p>
+      {long && (
+        <button onClick={() => setOpen((v) => !v)} className="text-[12px] font-semibold mt-1" style={{ ...body, color: T.accent }}>{open ? "Show less" : "Read more"}</button>
+      )}
+    </div>
   );
 }
 
