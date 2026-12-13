@@ -7,6 +7,7 @@ import { app } from "../lib/firebase";
 import { ThemeProvider } from "../hooks/useTheme";
 import GuestCheckout from "./GuestCheckout";
 import "../index.css";
+import "./guest.css";
 
 // reCAPTCHA (App Check): the checkout functions refuse calls without it.
 // reCAPTCHA Enterprise (Google Cloud Fraud Defense) score-based Web key;

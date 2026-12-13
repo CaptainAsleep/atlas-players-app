@@ -1,0 +1,33 @@
+/* Guest checkout page only (2026-12-12). */
+
+/* iPhone Safari zooms into any field whose text is under 16px when it's
+   tapped, which pushes the page wider than the screen. 16px stops that
+   without turning off pinch-zoom for people who need it. */
+@media (max-width: 767px) {
+  #root input,
+  #root select,
+  #root textarea {
+    font-size: 16px !important;
+  }
+}
+
+/* Fields never grow past their box. */
+#root input,
+#root select,
+#root textarea {
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* iPhone Safari gives date fields their own minimum width, ignoring
+   width: 100%. Drop the native look so they size like the other fields. */
+#root input[type="date"] {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  min-height: 2.6rem;
+  text-align: left;
+}
+#root input[type="date"]::-webkit-date-and-time-value {
+  text-align: left;
+}
