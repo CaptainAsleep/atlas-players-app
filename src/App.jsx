@@ -10894,7 +10894,7 @@ function OnboardingWizardScreen({ profile, user, updateProfileFields, uploadAvat
   );
 }
 
-function LegalAgreementScreen({ onAccept }) {
+function LegalAgreementScreen({ onAccept, updated = false }) {
   const { T, display, body, mono } = useTheme();
   const [tab, setTab] = useState("terms");
   const [checked, setChecked] = useState(false);
@@ -10930,8 +10930,8 @@ function LegalAgreementScreen({ onAccept }) {
     <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
       <style>{FONTS}</style>
       <div className="px-6 pt-8 pb-3">
-        <h1 className="text-[18px] font-semibold mb-1" style={{ ...display, color: T.ash }}>Before you continue</h1>
-        <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>Please read and agree to the following.</p>
+        <h1 className="text-[18px] font-semibold mb-1" style={{ ...display, color: T.ash }}>{updated ? "Terms updated for 2027" : "Before you continue"}</h1>
+        <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>{updated ? "We've updated our Terms of Use, Privacy Policy and EULA. Please read and agree to keep using Atlas." : "Please read and agree to the following."}</p>
       </div>
       <div className="px-6 flex gap-1" style={{ borderBottom: `1px solid ${T.line}` }}>
         {TABS.map((t) => (
@@ -12126,7 +12126,7 @@ function AppShell() {
   } else if (!profile) {
     content = <LoadingScreen />;
   } else if (!hasAcceptedTerms(profile)) {
-    content = <LegalAgreementScreen onAccept={() => acceptTerms(CURRENT_TERMS_VERSION)} />;
+    content = <LegalAgreementScreen updated={typeof profile.acceptedTermsVersion === "string"} onAccept={() => acceptTerms(CURRENT_TERMS_VERSION)} />;
   } else if (profile.completedOnboarding === false && !welcomeDismissed) {
     content = <WelcomeSplashScreen onContinue={() => setWelcomeDismissed(true)} />;
   } else if (profile.completedOnboarding === false) {
