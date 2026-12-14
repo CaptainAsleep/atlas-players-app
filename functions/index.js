@@ -8736,6 +8736,14 @@ export const publishMajorEvent = onCall({ invoker: "public", secrets: [resendApi
   if (ev.isMajor !== true || ev.hostOwnerId !== uid) throw new HttpsError("permission-denied", "Only the event's organizer can publish it.");
   if (ev.deleted || ev.canceled) throw new HttpsError("failed-precondition", "This event is canceled or deleted.");
   if (!ev.date) throw new HttpsError("failed-precondition", "Add a date before publishing.");
+  // Every Major needs payouts set up to publish, free or paid (Michael,
+  // 2026-12-13): Atlas Major is for real event organizers, not casual
+  // weekend games. Same check checkout makes (ownerBookingsLive). Drafts
+  // still save; already-published events aren't touched.
+  const organizer = (await db.collection("owners").doc(uid).get()).data() || {};
+  if (!ownerBookingsLive(organizer)) {
+    throw new HttpsError("failed-precondition", "Set up payouts to publish. Every Atlas Major event needs payouts set up before it goes live, including free events. You can still save it as a draft.");
+  }
   const note = cleanNote(request.data?.note);
 
   let field = null;
@@ -8758,7 +8766,6 @@ export const publishMajorEvent = onCall({ invoker: "public", secrets: [resendApi
     return { status: "pending", fieldName: vr.fieldName };
   }
 
-  const organizer = (await db.collection("owners").doc(uid).get()).data() || {};
   const organizerName = ev.hostName || organizer.organizerName || organizer.name || "An organizer";
   const terms = termsOf(ev);
   const now = new Date();
