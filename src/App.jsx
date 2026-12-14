@@ -219,6 +219,9 @@ function eventStateFor(ev, field) {
 }
 // "$20 · $25 day of" before game day, "$25" on game day, plain price otherwise.
 function eventPriceLabel(ev, state) {
+  // priceTBD (2026-12-14): listed before the owner has set a price, e.g. an
+  // admin-seeded event at a claimed field. Never shown as "Free".
+  if (ev?.priceTBD) return "Price TBA";
   if (!ev?.dayOfPrice || !/\d/.test(String(ev.dayOfPrice))) return displayPrice(ev?.price);
   if (isDayOfPricing(ev, state)) return displayPrice(ev.dayOfPrice);
   return `${displayPrice(ev.price)} · ${displayPrice(ev.dayOfPrice)} day of`;
@@ -2668,7 +2671,9 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   const priceTextHasDigits = /\d/.test(String(nowPriceText || ""));
   const priceIsAmbiguousText = !isBlankPriceText(nowPriceText) && !priceTextHasDigits;
   const formattedEntryPrice = entryPriceCents % 100 === 0 ? `$${entryPriceCents / 100}` : `$${(entryPriceCents / 100).toFixed(2)}`;
-  const priceDisplayText = choiceMissing
+  const priceDisplayText = ev.priceTBD
+    ? "Price TBA"
+    : choiceMissing
     ? (nowPriceText || field?.admission || "Choose an option above")
     : entryPriceCents > 0
       ? formattedEntryPrice
@@ -4146,6 +4151,14 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
         ) : salesCutPassed && !myBooking ? (
           <span className="px-6 py-3 font-semibold text-[13px]" style={{ ...display, color: T.ashFaint, border: `1px solid ${T.line}`, borderRadius: T.rPill }}>
             Ticket Sales Closed
+          </span>
+        ) : ev.priceTBD && !myBooking ? (
+          // priceTBD (2026-12-14): the field hasn't set a price yet, so
+          // booking stays closed instead of reading as a free event. The
+          // server refuses it too (assertSalesOpen). Clears when the owner
+          // saves a price (or ticks Free) in the owner app's event editor.
+          <span className="px-6 py-3 font-semibold text-[13px]" style={{ ...display, color: T.ashFaint, border: `1px solid ${T.line}`, borderRadius: T.rPill }}>
+            Price Coming Soon
           </span>
         ) : myBooking ? (
           confirmCancel ? (

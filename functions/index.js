@@ -366,6 +366,12 @@ function assertEventStillOpen(eventData, fieldData) {
 // assigning one, check-in and cancelling keep using assertEventStillOpen.
 function assertSalesOpen(eventData, fieldData) {
   assertEventStillOpen(eventData, fieldData);
+  // priceTBD (2026-12-14): listed before the owner has set a price. No new
+  // booking of any kind (free, paid, voucher, team, guest) until it's cleared
+  // by the owner saving a price (or ticking Free) in the owner app.
+  if (eventData.priceTBD === true) {
+    throw new HttpsError("failed-precondition", "This event's price hasn't been set yet, so booking isn't open.");
+  }
   if (isSalesClosed(eventData, eventData.venueState || stateFromCity(fieldData?.city), Date.now())) {
     throw new HttpsError("failed-precondition", "Ticket sales for this event have closed.");
   }
