@@ -10068,7 +10068,12 @@ async function yirUnsubscribedEmails(apiKey) {
     const qs = new URLSearchParams({ limit: "100" });
     if (after) qs.set("after", after);
     const res = await fetch(`https://api.resend.com/contacts?${qs}`, { headers: { Authorization: `Bearer ${apiKey}` } });
-    if (!res.ok) throw new Error(`Resend contacts ${res.status}`);
+    if (!res.ok) {
+      // Resend's own reason (e.g. restricted_api_key, invalid key), never the key itself.
+      let why = "";
+      try { const b = await res.json(); why = [b?.name, b?.message].filter(Boolean).join(": "); } catch { /* not JSON */ }
+      throw new Error(`Resend contacts ${res.status}${why ? ` (${why})` : ""}`);
+    }
     const body = await res.json();
     const list = body?.data || [];
     list.forEach((ct) => { if (ct.unsubscribed) out.add(String(ct.email || "").trim().toLowerCase()); });
