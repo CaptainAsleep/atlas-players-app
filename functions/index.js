@@ -29,6 +29,7 @@ import { DISCOUNT_FLOOR_CENTS, discountKey, discountLabel, checkCodeUsable, appl
 import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit, answersDeleteBefore, renderMissingAnswersEmail } from "./answers.js";
 import { passedFeeCents as computePassedFeeCents } from "./fees.js";
 import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant } from "./skins.js";
+import * as yir from "./yearInReview.js";
 import { checkoutAction, paymentKindOf, paymentIssueId, paymentIssueDoc, renderPaymentIssueAlert } from "./paymentSafety.js";
 
 initializeApp();
@@ -10040,3 +10041,151 @@ export const resendGuestButtonEmail = onCall({ secrets: [resendApiKey], invoker:
   }
   return { ok: true };
 });
+
+// --- Year in Review emails (2026-12-16) -------------------------------------
+// Admin-only, called from the admin portal's Year in Review page. Players
+// only, and only those with at least one checked-in event in the year (the
+// same rule as the in-app recap). Three modes:
+//   preview: counts + a sample, nothing sent.
+//   test:    sends one copy to the admin's own email, not recorded.
+//   send:    emails everyone eligible, once each (yirEmailSends/{year}_{uid}
+//            marks a send, so a re-run only reaches people it missed).
+// Anyone marked unsubscribed in Resend (the newsletter list) is skipped.
+// If that list can't be read, a real send refuses rather than risk emailing
+// them. Michael picked Dec 26 as the send date; nothing here is scheduled.
+const YIR_EMAIL_FROM = "Airsoft Atlas <hello@airsoftatlas.app>";
+
+// Every Resend contact marked unsubscribed, paged 100 at a time (the API
+// returns only 20 by default, and the SDK's list() can't page).
+async function yirUnsubscribedEmails(apiKey) {
+  const out = new Set();
+  let after = null;
+  for (let page = 0; page < 200; page++) {
+    const qs = new URLSearchParams({ limit: "100" });
+    if (after) qs.set("after", after);
+    const res = await fetch(`https://api.resend.com/contacts?${qs}`, { headers: { Authorization: `Bearer ${apiKey}` } });
+    if (!res.ok) throw new Error(`Resend contacts ${res.status}`);
+    const body = await res.json();
+    const list = body?.data || [];
+    list.forEach((ct) => { if (ct.unsubscribed) out.add(String(ct.email || "").trim().toLowerCase()); });
+    if (!body?.has_more || list.length === 0) return out;
+    after = list[list.length - 1].id;
+  }
+  throw new Error("Resend contacts: too many pages");
+}
+
+async function yirPatchesFor(db, uid) {
+  const snap = await db.collection("users").doc(uid).collection("patches").get();
+  return snap.docs.map((d) => ({ addedAtMs: d.data().addedAt?.toMillis?.() ?? null }));
+}
+
+export const sendYearInReviewEmails = onCall(
+  { invoker: "public", secrets: [resendApiKey], timeoutSeconds: 540, memory: "1GiB" },
+  async (request) => {
+    if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
+    const mode = ["preview", "test", "send"].includes(request.data?.mode) ? request.data.mode : "preview";
+    const year = Number.isInteger(request.data?.year) ? request.data.year : yir.defaultReviewYear();
+    const db = getFirestore();
+    const resend = new Resend(resendApiKey.value());
+
+    // Every player booking mirror: users/{uid}/bookings/{eventId}. The
+    // events/{id}/bookings copies share the collection name, so keep only
+    // the ones under users/.
+    const groupSnap = await db.collectionGroup("bookings").get();
+    const rows = [];
+    groupSnap.forEach((d) => {
+      const userDoc = d.ref.parent.parent;
+      if (userDoc && userDoc.parent.id === "users") rows.push({ uid: userDoc.id, data: d.data() });
+    });
+    const byUid = yir.groupBookingsByUid(rows);
+    const stats = new Map();
+    for (const [uid, list] of byUid) {
+      const s = yir.playerYearStats(list, [], year);
+      if (s.eventsAttended > 0) stats.set(uid, s);
+    }
+
+    if (mode === "test") {
+      const me = await getAuth().getUser(request.auth.uid);
+      if (!me.email) throw new HttpsError("failed-precondition", "Your account has no email.");
+      const mine = yir.playerYearStats(byUid.get(request.auth.uid) || [], await yirPatchesFor(db, request.auth.uid), year);
+      const profile = (await db.collection("users").doc(request.auth.uid).get()).data() || {};
+      const { error } = await resend.emails.send({
+        from: YIR_EMAIL_FROM, to: me.email, replyTo: "michael@airsoftatlas.app",
+        subject: `[Test] ${yir.yearInReviewSubject(year)}`,
+        html: yir.renderYearInReviewEmail({ callsign: profile.callsign, year, stats: mine }),
+      });
+      if (error) throw new HttpsError("internal", `Resend refused the test email: ${error.message || "unknown error"}`);
+      return { mode, year, sentTo: me.email };
+    }
+
+    // Emails from Auth (the sign-in email), skipping deleted or disabled accounts.
+    const uids = [...stats.keys()];
+    const authByUid = new Map();
+    for (let i = 0; i < uids.length; i += 100) {
+      const res = await getAuth().getUsers(uids.slice(i, i + 100).map((uid) => ({ uid })));
+      res.users.forEach((u) => authByUid.set(u.uid, u));
+    }
+    const sentSnap = await db.collection("yirEmailSends").where("year", "==", year).get();
+    const alreadySent = new Set(sentSnap.docs.map((d) => d.data().uid));
+
+    let unsubscribed = new Set();
+    let unsubscribedError = null;
+    try {
+      unsubscribed = await yirUnsubscribedEmails(resendApiKey.value());
+    } catch (err) {
+      unsubscribedError = err?.message || String(err);
+      if (mode === "send") throw new HttpsError("unavailable", "Couldn't read the unsubscribe list from Resend, so nothing was sent. Try again.");
+    }
+
+    const candidates = uids.map((uid) => {
+      const u = authByUid.get(uid);
+      return { uid, email: u?.email || "", disabled: !u || u.disabled === true, eventsAttended: stats.get(uid).eventsAttended };
+    });
+    const { send, skipped } = yir.planRecipients(candidates, { unsubscribed, alreadySent });
+
+    const profileSnaps = send.length ? await db.getAll(...send.map((r) => db.collection("users").doc(r.uid))) : [];
+    const callsigns = new Map(profileSnaps.map((s) => [s.id, s.data()?.callsign || null]));
+
+    if (mode === "preview") {
+      return {
+        mode, year,
+        eligible: stats.size,
+        toSend: send.length,
+        skipped,
+        unsubscribedError,
+        sample: send.slice(0, 15).map((r) => ({ callsign: callsigns.get(r.uid) || "(no callsign)", events: r.eventsAttended })),
+      };
+    }
+
+    // mode === "send": Resend batch API, 50 at a time, then mark each batch sent.
+    let sent = 0;
+    const failed = [];
+    for (let i = 0; i < send.length; i += 50) {
+      const chunk = send.slice(i, i + 50);
+      const messages = [];
+      for (const r of chunk) {
+        const s = yir.playerYearStats(byUid.get(r.uid) || [], await yirPatchesFor(db, r.uid), year);
+        messages.push({
+          from: YIR_EMAIL_FROM, to: r.email, replyTo: "michael@airsoftatlas.app",
+          subject: yir.yearInReviewSubject(year),
+          html: yir.renderYearInReviewEmail({ callsign: callsigns.get(r.uid), year, stats: s }),
+        });
+      }
+      const { error } = await resend.batch.send(messages);
+      if (error) {
+        console.error(`sendYearInReviewEmails: batch at ${i} failed:`, error.message || error);
+        failed.push(...chunk.map((r) => r.uid));
+      } else {
+        const b = db.batch();
+        const at = new Date();
+        chunk.forEach((r) => b.set(db.collection("yirEmailSends").doc(`${year}_${r.uid}`), { uid: r.uid, year, email: r.email, at }));
+        await b.commit();
+        sent += chunk.length;
+      }
+      await new Promise((res) => setTimeout(res, 600));
+    }
+    await db.collection("adminActions").add({ type: "sendYearInReviewEmails", year, sent, failed: failed.length, by: request.auth.uid, at: new Date() });
+    console.log(`sendYearInReviewEmails: year ${year}, sent ${sent}, failed ${failed.length}`);
+    return { mode, year, sent, failed: failed.length, skipped };
+  }
+);

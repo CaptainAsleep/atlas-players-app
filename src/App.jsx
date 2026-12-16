@@ -45,7 +45,7 @@ import { useMyTicketHoldings, useMyEventTeamTickets } from "./hooks/useTeamTicke
 import { EventTeamTickets, TicketOffersCard, GiveVoucherSheet, canGiveVoucher } from "./TeamTickets";
 import PhotoCropper from "./PhotoCropper";
 import { CardPhotoChooser, ReportPhotoButton } from "./CardPhotoFlow";
-import { isCardBeta, useCardBeta, parseCardToken, collectCardCode, useCardOwner, useDeckCount, MyCardScreen, DeckScreen, CardCollectedOverlay, CardViewer, CardPhotoPrompt, useCardsTotal, RankUpWatcher, CardConsentGate, TIER_STYLE } from "./TradingCards";
+import { isCardBeta, useCardBeta, parseCardToken, collectCardCode, useCardOwner, useDeckCount, MyCardScreen, DeckScreen, CardCollectedOverlay, CardViewer, CardPhotoPrompt, useCardsTotal, RankUpWatcher, CardConsentGate, TIER_STYLE, useCardConsent, useCardYearStats } from "./TradingCards";
 import { eventCloseMs, stateFromCity, parseFirstTime, timeZoneForState, wallClockToUtcMs, isDayOfPricing, currentPriceText, salesCutoffMs } from "./lib/eventClose";
 import { readYouthRules, childYouthStatus, youthRulesSummary } from "./lib/youthRules";
 import { hasVenueWaiver } from "./lib/venueWaiver";
@@ -8545,9 +8545,21 @@ function effectForCard(card, index) {
   return index % 2 === 1 ? "sparkle" : "confetti";
 }
 
-function YearInReviewScreen({ onBack, year, stats }) {
+function YearInReviewScreen({ onBack, year, stats, uid }) {
   const { display, body } = useTheme();
   const [index, setIndex] = useState(0);
+  // Trading cards (2026-12-16): only for players whose card is shareable
+  // (opted in) and who had card activity this year. Private card = no section.
+  const cardConsent = useCardConsent(uid);
+  const { card: myCard } = useCardOwner("adult", uid);
+  const cardYear = useCardYearStats(uid, year);
+  const rankStyle = myCard && TIER_STYLE[myCard.tier] ? { ...TIER_STYLE[myCard.tier], ...(myCard.rankLabel ? { label: myCard.rankLabel } : {}) } : null;
+  const cardCards = [];
+  if (cardConsent.optedIn && !cardYear.loading) {
+    if (cardYear.collected > 0) cardCards.push({ big: cardYear.collected, label: cardYear.collected === 1 ? "Card Collected" : "Cards Collected", sub: "Added to your deck this year" });
+    if (cardYear.collectedBy > 0) cardCards.push({ big: cardYear.collectedBy, label: cardYear.collectedBy === 1 ? "Time Your Card Was Collected" : "Times Your Card Was Collected", sub: "By other players this year" });
+    if (cardCards.length > 0 && rankStyle) cardCards[cardCards.length - 1].rank = rankStyle;
+  }
 
   const cards = [
     { intro: true, title: String(year), subtitle: "Your Year in Review" },
@@ -8563,6 +8575,7 @@ function YearInReviewScreen({ onBack, year, stats }) {
       patchImages: stats.patchesEarned.slice(0, 6).map((p) => p.imageUrl).filter(Boolean),
       patchOverflow: Math.max(0, stats.patchesEarned.length - 6),
     },
+    ...cardCards,
     { closing: true, title: "See You Out There", subtitle: `Here's to an even bigger ${year + 1}.` },
   ];
 
@@ -8638,6 +8651,12 @@ function YearInReviewScreen({ onBack, year, stats }) {
             </div>
             <div className="text-[20px] font-semibold mb-2" style={{ ...display, color: "#FFFFFF" }}>{card.label}</div>
             {card.sub && <div className="text-[14px]" style={{ ...body, color: "rgba(255,255,255,0.7)" }}>{card.sub}</div>}
+            {card.rank && (
+              <div className="mt-4 flex items-center gap-2">
+                <span className="text-[12px]" style={{ ...body, color: "rgba(255,255,255,0.7)" }}>Your rank</span>
+                <span className="text-[12px] font-bold px-3 py-1" style={{ ...body, letterSpacing: "0.06em", borderRadius: 999, color: card.rank.ink, background: `linear-gradient(135deg, ${card.rank.c[0]}, ${card.rank.c[1]})` }}>{card.rank.label}</span>
+              </div>
+            )}
             {card.patchImages && card.patchImages.length > 0 && (
               <div className="flex items-center justify-center gap-2 mt-4 flex-wrap" style={{ maxWidth: 260 }}>
                 {card.patchImages.map((url, i) => (
@@ -11625,11 +11644,19 @@ function AppShell() {
   // on the team.
   const [teamDeepLinkId] = useState(() => new URLSearchParams(window.location.search).get("team"));
   const [eventDeepLinkId] = useState(() => new URLSearchParams(window.location.search).get("event"));
+  // ?screen=yearInReview — the Year in Review email's button (2026-12-16).
+  const [reviewDeepLink] = useState(() => new URLSearchParams(window.location.search).get("screen") === "yearInReview");
+  useEffect(() => {
+    if (!reviewDeepLink) return;
+    const u = new URL(window.location.href);
+    u.searchParams.delete("screen");
+    window.history.replaceState(window.history.state, "", u.toString());
+  }, [reviewDeepLink]);
 
   // A plain ?event=<id> (no team) opens that event's page — used by the
   // Team Bookings "a ticket is waiting for you" email (2026-11-05).
   const soloEventDeepLinkId = !fieldDeepLinkId && !teamDeepLinkId ? eventDeepLinkId : null;
-  const [stack, setStack] = useState(() => (fieldDeepLinkId ? ["home", "field"] : teamDeepLinkId ? ["home", "team"] : soloEventDeepLinkId ? ["home", "event"] : ["home"]));
+  const [stack, setStack] = useState(() => (fieldDeepLinkId ? ["home", "field"] : teamDeepLinkId ? ["home", "team"] : soloEventDeepLinkId ? ["home", "event"] : reviewDeepLink ? ["home", "yearInReview"] : ["home"]));
   const [activeEventId, setActiveEventId] = useState(() => soloEventDeepLinkId || null);
   const [activeFieldId, setActiveFieldId] = useState(() => fieldDeepLinkId || null);
   const [activeTeamId, setActiveTeamId] = useState(() => (!fieldDeepLinkId && teamDeepLinkId) || null);
@@ -12505,6 +12532,7 @@ function AppShell() {
         onBack={pop}
         year={reviewYear()}
         stats={computePlayerYearStats(myBookings, patches, reviewYear())}
+        uid={user?.uid}
       />
     );
   } else if (screen === "secretPatchQR") {

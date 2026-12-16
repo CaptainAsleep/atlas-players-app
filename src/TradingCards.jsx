@@ -12,7 +12,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { useHideBottomNav } from "./lib/hideNav";
 import QRCode from "qrcode";
-import { collection, doc, getDoc, onSnapshot, query, where } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, onSnapshot, query, where } from "firebase/firestore";
 import { httpsCallable } from "firebase/functions";
 import { db, functions as firebaseFunctions } from "./lib/firebase";
 import { useTheme } from "./hooks/useTheme";
@@ -139,6 +139,31 @@ export function useCardOwner(kind, id) {
     return onSnapshot(ownerRef(kind, id), (snap) => setState({ card: snap.exists() ? toCard(kind, id, snap.data()) : null, loading: false }),
       () => setState({ card: null, loading: false }));
   }, [kind, id]);
+  return state;
+}
+
+// Year in Review (2026-12-16): how many cards this player collected in the
+// given calendar year, and how many times their own (adult) card was
+// collected by others. One-time reads of the public cardCollections docs.
+export function useCardYearStats(uid, year) {
+  const [state, setState] = useState({ loading: !!uid, collected: 0, collectedBy: 0 });
+  useEffect(() => {
+    if (!uid) { setState({ loading: false, collected: 0, collectedBy: 0 }); return undefined; }
+    let alive = true;
+    const inYear = (d) => d.collectedAt?.toDate && d.collectedAt.toDate().getFullYear() === year;
+    Promise.all([
+      getDocs(query(collection(db, "cardCollections"), where("collectorUid", "==", uid))),
+      getDocs(query(collection(db, "cardCollections"), where("ownerId", "==", uid))),
+    ]).then(([mine, ofMe]) => {
+      if (!alive) return;
+      setState({
+        loading: false,
+        collected: mine.docs.filter((d) => inYear(d.data())).length,
+        collectedBy: ofMe.docs.filter((d) => d.data().ownerKind === "adult" && inYear(d.data())).length,
+      });
+    }).catch(() => alive && setState({ loading: false, collected: 0, collectedBy: 0 }));
+    return () => { alive = false; };
+  }, [uid, year]);
   return state;
 }
 
