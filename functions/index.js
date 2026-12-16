@@ -38,6 +38,10 @@ initializeApp();
 // Resend account/key already used for the field-owner welcome email in
 // the separate atlas-email-sender CLI project.
 const resendApiKey = defineSecret("RESEND_API_KEY");
+// Full-access Resend key used ONLY to read unsubscribes before the Year in
+// Review send (2026-12-16). RESEND_API_KEY is sending-only, and Resend
+// returns 401 for contact reads with it, so it stays sending-only.
+const resendContactsKey = defineSecret("RESEND_CONTACTS_API_KEY");
 
 // Every Atlas email (player-facing and field-owner-facing) is signed as
 // Michael personally, not "The Atlas team" — same sender identity used
@@ -10080,7 +10084,7 @@ async function yirPatchesFor(db, uid) {
 }
 
 export const sendYearInReviewEmails = onCall(
-  { invoker: "public", secrets: [resendApiKey], timeoutSeconds: 540, memory: "1GiB" },
+  { invoker: "public", secrets: [resendApiKey, resendContactsKey], timeoutSeconds: 540, memory: "1GiB" },
   async (request) => {
     if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
     const mode = ["preview", "test", "send"].includes(request.data?.mode) ? request.data.mode : "preview";
@@ -10131,7 +10135,7 @@ export const sendYearInReviewEmails = onCall(
     let unsubscribed = new Set();
     let unsubscribedError = null;
     try {
-      unsubscribed = await yirUnsubscribedEmails(resendApiKey.value());
+      unsubscribed = await yirUnsubscribedEmails(resendContactsKey.value());
     } catch (err) {
       unsubscribedError = err?.message || String(err);
       if (mode === "send") throw new HttpsError("unavailable", "Couldn't read the unsubscribe list from Resend, so nothing was sent. Try again.");
