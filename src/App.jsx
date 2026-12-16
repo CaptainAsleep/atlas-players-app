@@ -289,6 +289,12 @@ function computePlayerYearStats(myBookings, patches, year) {
     patchesEarned,
   };
 }
+// Year in Review is only offered to players who checked in to at least one
+// event in the review year (Michael, 2026-12-16). Same "attended" bar as the
+// recap's own Events card, so nobody opens a recap that starts at zero.
+function hasYearInReview(myBookings, year = reviewYear()) {
+  return computePlayerYearStats(myBookings, [], year).eventsAttended > 0;
+}
 function distanceMiles(lat1, lng1, lat2, lng2) {
   const R = 3958.8;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -1793,7 +1799,7 @@ function HomeScreen({
         </button>
       </div>
 
-      {isReviewWindow() && (
+      {isReviewWindow() && hasYearInReview(myBookings) && (
         <button
           onClick={onOpenYearInReview}
           className="mx-6 mb-4 p-4 flex items-center gap-3 text-left transition-transform duration-100 active:scale-[0.98]"
@@ -9911,7 +9917,8 @@ function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildP
   const isOwner = user?.uid === ATLAS_OWNER_UID;
   // Year in Review only shows in season — the same Dec 26 - Jan 31 window as
   // the Home banner. Michael's own account always sees it, to troubleshoot.
-  const showYearInReview = isReviewWindow() || isOwner;
+  // Only for players with a checked-in event this review year.
+  const showYearInReview = (isReviewWindow() || isOwner) && hasYearInReview(myBookings);
 
   // "Past Events" = distinct events the player actually checked in to, per
   // Michael — not favorites, and not booked-but-missed games. Same rule as
