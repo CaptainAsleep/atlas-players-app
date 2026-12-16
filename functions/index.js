@@ -4153,7 +4153,7 @@ export const notifyOwnerOverCapacity = onDocumentUpdated(
 // ===========================================================================
 // Resend-only data -- email volume by day/type and delivery outcome
 // (delivered/opened/clicked/bounced/complained/suppressed). Has to run
-// server-side: resend.emails.list() needs RESEND_API_KEY, which must never
+// server-side: listing emails needs a full-access Resend key, which must never
 // reach the browser. The account-to-booking conversion funnel shown
 // alongside this on the same admin-portal page is computed entirely from
 // data the admin portal already has from Firestore (see summarize() in
@@ -4185,23 +4185,33 @@ function categorizeEmailSubject(subject) {
 const EMAIL_INSIGHTS_SERIES = ["Player welcome", "Booking confirmation", "Team officer", "Field & outreach", "Internal tests"];
 
 export const getEmailInsights = onCall(
-  { invoker: "public", secrets: [resendApiKey] },
+  { invoker: "public", secrets: [resendContactsKey] },
   async (request) => {
     if (request.auth?.uid !== ADMIN_UID) {
       throw new HttpsError("permission-denied", "Admin only.");
     }
 
-    const resend = new Resend(resendApiKey.value());
+    // Fixed 2026-12-16: this used resend.emails.list(), which the pinned
+    // resend SDK (4.8.0) doesn't have, so every call threw before reaching
+    // Resend. It also used RESEND_API_KEY, which is sending-only and gets a
+    // 401 on any read. Now calls the REST endpoint directly with the
+    // full-access key (same fetch shape as yirUnsubscribedEmails), and
+    // surfaces Resend's own error instead of silently returning zeros.
+    const apiKey = resendContactsKey.value();
     let all = [];
     let after;
-    // ~20 pages of headroom (2,000 emails) -- current volume is under 100
-    // as of this writing. Same pagination shape as the one-off script
-    // this replaces (atlas-email-sender/_to_delete/_tmp_agg_resend.mjs).
+    // ~20 pages of headroom (2,000 emails).
     for (let i = 0; i < 20; i++) {
-      const r = await resend.emails.list({ limit: 100, ...(after ? { after } : {}) });
-      const rows = r.data?.data || [];
+      const qs = new URLSearchParams({ limit: "100", ...(after ? { after } : {}) });
+      const res = await fetch(`https://api.resend.com/emails?${qs}`, { headers: { Authorization: `Bearer ${apiKey}` } });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        console.error("getEmailInsights: Resend list failed", res.status, body);
+        throw new HttpsError("unavailable", `Resend returned ${res.status}: ${body.message || res.statusText}`);
+      }
+      const rows = body.data || [];
       all.push(...rows);
-      if (!r.data?.has_more || !rows.length) break;
+      if (!body.has_more || !rows.length) break;
       after = rows[rows.length - 1].id;
     }
 
