@@ -205,7 +205,7 @@ const money = (c) => `$${(c / 100).toFixed(2)}`;
 
 // No links into the app: on iPhone a link opens Safari, not the installed
 // Atlas, so the steps are spelled out (guest checkout scope §9).
-export function renderGuestConfirmationEmail({ organizerName, logoUrl = null, eventTitle, eventDate = null, venue = null, recipientFirstName, buyerName = null, people = [], code = null, amountPaidCents = null, passwordLink = null, links = [], imported = false, sharedEmailName = null, waiversSigned = false, waiverLink = null }) {
+export function renderGuestConfirmationEmail({ organizerName, logoUrl = null, eventTitle, eventDate = null, venue = null, recipientFirstName, buyerName = null, people = [], code = null, amountPaidCents = null, passwordLink = null, links = [], imported = false, sharedEmailName = null, waiversSigned = false, waiverLink = null, extraHtml = "" }) {
   const org = organizerName || "The organizer";
   // imported: a ticket bought on the organizer's old ticket page, moved onto
   // Atlas at cutover (scripts/import-realsim-black-mire.mjs). sharedEmailName:
@@ -234,6 +234,8 @@ export function renderGuestConfirmationEmail({ organizerName, logoUrl = null, ev
     (peopleRows ? `<ul style="margin:0 0 14px; padding-left:20px;">${peopleRows}</ul>` : "") +
     codeLine +
     (amountPaidCents != null && !buyerName ? p(`Paid: ${money(amountPaidCents)}`) : "") +
+    // Organizer's message and attached orders (Majors, 2026-12-18).
+    extraHtml +
     steps +
     (waiverLink
       ? p(`<strong>Sign your waivers</strong> (required to play). No password or app needed:`) +
@@ -248,7 +250,7 @@ export function renderGuestConfirmationEmail({ organizerName, logoUrl = null, ev
 }
 
 // The co-branded shell shared by the guest confirmation and reminders.
-function guestEmailFrame(org, logoUrl, inner) {
+export function guestEmailFrame(org, logoUrl, inner) {
   const header = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
 ${logoUrl ? `<td width="64" style="padding-right:14px;"><img src="${esc(logoUrl)}" width="56" alt="${esc(org)}" style="display:block; max-width:56px; height:auto;"></td>` : ""}
 <td style="font-family:Helvetica,Arial,sans-serif; color:#FFFFFF;"><div style="font-size:18px; font-weight:700;">${esc(org)}</div><div style="font-size:12px; opacity:0.8;">Tickets by Airsoft Atlas</div></td></tr></table>`;

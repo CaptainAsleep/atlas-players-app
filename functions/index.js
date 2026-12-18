@@ -23,7 +23,7 @@ import { SelectionError, resolveSelections, normalizeSelectionGroups, assertCapa
 import { TicketError, readTicketRequest, attendeeShape, roleKeysOf, resolveTicketAddons, ticketFees, ticketLineItems } from "./tickets.js";
 import { RegistrationError, checkTicketAnswers, registrationHasRequired } from "./registration.js";
 import { renderGuestButtonEmail } from "./guestButton.js";
-import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placeholderCallsign, renderGuestConfirmationEmail, renderGuestReminderEmail, guestReminderDue, dayNumber, accountProfileWrites, BUYER_KEY, normEmail, formatPhone, readGuestSignatures, guestSignatureDocs, waiverLinkUrl, isWaiverToken, waiverStepsFor, waiverLinkSigIds, waiverLinkDocs, readWaiverLinkSign } from "./guest.js";
+import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placeholderCallsign, renderGuestConfirmationEmail, renderGuestReminderEmail, guestReminderDue, dayNumber, accountProfileWrites, BUYER_KEY, normEmail, formatPhone, guestEmailFrame, readGuestSignatures, guestSignatureDocs, waiverLinkUrl, isWaiverToken, waiverStepsFor, waiverLinkSigIds, waiverLinkDocs, readWaiverLinkSign } from "./guest.js";
 import * as ownerAccounts from "./ownerAccounts.js";
 import { DISCOUNT_FLOOR_CENTS, discountKey, discountLabel, checkCodeUsable, applyDiscount } from "./discounts.js";
 import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit, answersDeleteBefore, renderMissingAnswersEmail } from "./answers.js";
@@ -89,6 +89,7 @@ import { attendeeWaiverPatch } from "./waiverBackfill.js";
 import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems } from "./packingList.js";
 import { termsOf, sameTerms, normalizeCounter, VenueRequestError, approvalNeeded, describeTerms, changedTermLabels, cleanNote, venueChecksIn, organizerChecksIn } from "./venueRequests.js";
 import { renderPackingBlock, insertPackingBlock, addDaysStr, localDateIn } from "./packingEmail.js";
+import { bookingEmailOf, docsForBooking, fitAttachments, docIdKey, renderOrganizerBlock, renderOrganizerParagraphs, renderOrdersEmailInner } from "./bookingDocs.js";
 import { FULL_FACE_ACK_VERSION, readYouthRules, childYouthStatus, blockedMessage, encodeYouthFlags, decodeYouthFlags } from "./youthRules.js";
 import { isEventClosed, stateFromCity, dayOfPriceStartMs, isDayOfPricing, eventCloseMs, timeZoneForState, salesCutoffMs, isSalesClosed } from "./eventClose.js";
 import { MAX_TEAM_TICKETS, TeamTicketError, normalizeRecipient, normalizeTeamPurchase, teamTicketTotals, acceptDeadlineMs, teamDraftId, joinNames, fmtUsd } from "./teamTickets.js";
@@ -3767,6 +3768,92 @@ export const sendPlayerWelcomeEmail = onDocumentUpdated(
   }
 );
 
+// ===========================================================================
+// Organizer content in Major booking emails (2026-12-18; scope:
+// claude/atlas-major-booking-email-orders-scope.md). The organizer's message
+// plus the PDFs for this booking's people (everyone / their team / their
+// role), read privately from Storage and attached. A file that can't be
+// attached never stops the email: the email says so, and the organizer gets
+// a Needs Attention item (orderEmailIssues).
+async function majorOrderExtras(db, eventData, booking, { eventId, uid, recipientName = null, reason = "confirmation" }) {
+  const be = bookingEmailOf(eventData);
+  if (!be) return null;
+  const docs = docsForBooking(be, booking);
+  const { fit, over } = fitAttachments(docs);
+  const attachments = [];
+  const attachedNames = [];
+  const failed = [...over];
+  const bucket = getStorage().bucket();
+  for (const d of fit) {
+    try {
+      const [buf] = await bucket.file(d.path).download();
+      attachments.push({ filename: d.filename, content: buf.toString("base64") });
+      attachedNames.push(d.filename);
+    } catch (err) {
+      console.error(`majorOrderExtras: couldn't read ${d.path}:`, err?.message || err);
+      failed.push(d);
+    }
+  }
+  const failedNames = failed.map((d) => d.filename);
+  if (failedNames.length) {
+    await db.collection("orderEmailIssues").add({
+      hostOwnerId: eventData.hostOwnerId, eventId, eventTitle: eventData.title || null, uid,
+      playerName: recipientName, files: failedNames, reason, dismissed: false, createdAt: new Date(),
+    }).catch((err) => console.error("orderEmailIssues:", err?.message || err));
+  }
+  return { message: be.message, attachments, attachedNames, failedNames, docs, organizerName: eventData.hostName || null };
+}
+
+// "Your orders" email: a ticket moved to this player, or their team/role
+// changed (2026-12-18). Only when the event has documents for them.
+async function sendOrdersEmail(db, eventId, uid, reason) {
+  const eventSnap = await db.collection("events").doc(eventId).get();
+  const eventData = eventSnap.data();
+  if (!eventData || eventData.canceled || eventData.deleted) return;
+  const booking = (await db.collection("events").doc(eventId).collection("bookings").doc(uid).get()).data();
+  if (!booking) return;
+  const user = await getAuth().getUser(uid).catch(() => null);
+  if (!user?.email) return;
+  const profile = (await db.collection("users").doc(uid).get()).data() || {};
+  const firstName = profile.firstName || (booking.callsign || "").split(" ")[0] || null;
+  const x = await majorOrderExtras(db, eventData, booking, { eventId, uid, recipientName: booking.callsign || firstName, reason });
+  if (!x || x.docs.length === 0) return;
+  const owner = (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {};
+  const org = owner.organizerName || eventData.hostName || "The organizer";
+  const m = renderOrdersEmailInner({
+    organizerName: org, eventTitle: eventData.title || "your event",
+    eventDate: formatEventDateForEmail(eventData.date, eventData.endDate),
+    recipientFirstName: firstName, reason, message: "", attachedNames: x.attachedNames, failedNames: x.failedNames,
+  });
+  const resend = new Resend(resendApiKey.value());
+  const { error } = await resend.emails.send({
+    from: BOOKING_EMAIL_FROM, to: user.email, subject: m.subject,
+    html: guestEmailFrame(org, owner.organizerLogoUrl || eventData.hostLogoUrl || null, m.inner),
+    ...(x.attachments.length ? { attachments: x.attachments } : {}),
+  });
+  if (error) console.error(`sendOrdersEmail ${uid}/${eventId}:`, error);
+}
+
+// A person's team or role changed on a Major booking with documents: send
+// their new orders. Fires on any write that changes the picks (no tool does
+// today; covers a future one and hand edits).
+export const sendOrdersOnTeamChange = onDocumentUpdated(
+  { document: "events/{eventId}/bookings/{uid}", secrets: [resendApiKey] },
+  async (event) => {
+    const before = event.data.before.data() || {};
+    const after = event.data.after.data() || {};
+    if (after.hostOwnerId == null) return; // Majors carry hostOwnerId on the booking
+    const db = getFirestore();
+    const eventData = (await db.collection("events").doc(event.params.eventId).get()).data();
+    const be = bookingEmailOf(eventData);
+    if (!be?.docs?.length) return;
+    const was = docIdKey(docsForBooking(be, before));
+    const now = docsForBooking(be, after);
+    if (!now.length || docIdKey(now) === was) return;
+    await sendOrdersEmail(db, event.params.eventId, event.params.uid, "teamChange").catch((err) => console.error("sendOrdersOnTeamChange:", err?.message || err));
+  }
+);
+
 // Fires on every booking, paid or free — bookFreeEvent and stripeWebhook's
 // checkout.session.completed handler both write the same doc shape here
 // (eventTitle, fieldName, date, endDate, paid, bookedAt — confirmed by
@@ -3787,8 +3874,12 @@ export const sendBookingConfirmationEmail = onDocumentCreated(
       return;
     }
     // Moved here by an admin (adminMoveBooking): that sends its own email,
-    // without "your payment" copy, since this player didn't pay.
-    if (booking.movedFrom) return;
+    // without "your payment" copy, since this player didn't pay. On a Major
+    // with documents, the new holder also gets their orders (2026-12-18).
+    if (booking.movedFrom) {
+      await sendOrdersEmail(getFirestore(), eventId, userId, "moved").catch((err) => console.error(`orders email (moved) ${userId}/${eventId}:`, err?.message || err));
+      return;
+    }
     const db = getFirestore();
 
     const profileSnap = await db.collection("users").doc(userId).get();
@@ -3903,6 +3994,18 @@ export const sendBookingConfirmationEmail = onDocumentCreated(
       }));
     }
 
+    // Organizer's message and orders PDFs (Majors, 2026-12-18). The
+    // event-scoped booking has the per-person picks (the mirror doesn't).
+    let attachments = null;
+    if (eventData.isMajor === true && bookingEmailOf(eventData)) {
+      const evBooking = (await db.collection("events").doc(eventId).collection("bookings").doc(userId).get()).data() || booking;
+      const x = await majorOrderExtras(db, eventData, evBooking, { eventId, uid: userId, recipientName: callsign });
+      if (x) {
+        html = insertPackingBlock(html, renderOrganizerBlock({ organizerName: x.organizerName, message: x.message, attachedNames: x.attachedNames, failedNames: x.failedNames }));
+        if (x.attachments.length) attachments = x.attachments;
+      }
+    }
+
     // Written back onto the event-scoped booking doc (events/{eventId}/bookings/{userId}),
     // not this trigger's own users/{userId}/bookings/{eventId} doc -- that's the one the
     // admin portal's useAdminData.js already fetches wholesale for every event, so this
@@ -3917,6 +4020,7 @@ export const sendBookingConfirmationEmail = onDocumentCreated(
         to: profile.email,
         subject,
         html,
+        ...(attachments ? { attachments } : {}),
       });
       if (error) {
         console.error(`sendBookingConfirmationEmail: Resend error for ${userId}/${eventId}:`, error);
@@ -9927,6 +10031,9 @@ async function handleGuestPaid(db, session) {
         const tk = tByKey[k];
         return { name: `${tk.firstName} ${tk.lastName}`, kind: tk.kind, picks: snapshotSelections(eventData, tk.selections).map((s) => s.choiceLabel).join(" · "), addons: tk.addons.map((a) => a.name).join(", ") };
       });
+      // Organizer's message and this adult's orders (Majors, 2026-12-18).
+      const gBooking = (await eventRef.collection("bookings").doc(r.uid).get()).data() || {};
+      const gx = await majorOrderExtras(db, eventData, gBooking, { eventId, uid: r.uid, recipientName: `${r.grp.firstName} ${r.grp.lastName}` }).catch((err) => { console.error("guest orders:", err?.message || err); return null; });
       const mail = renderGuestConfirmationEmail({
         organizerName: owner.organizerName || eventData.hostName,
         logoUrl: owner.organizerLogoUrl || eventData.hostLogoUrl || null,
@@ -9940,8 +10047,9 @@ async function handleGuestPaid(db, session) {
         passwordLink, links: linkList,
         waiversSigned: g.signatures?.required === true && r.grp.isBuyer,
         waiverLink: r.waiverToken ? waiverLinkUrl(r.waiverToken) : null,
+        extraHtml: gx ? renderOrganizerParagraphs({ organizerName: gx.organizerName || owner.organizerName, message: gx.message, attachedNames: gx.attachedNames, failedNames: gx.failedNames }) : "",
       });
-      const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: r.grp.email, subject: mail.subject, html: mail.html });
+      const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: r.grp.email, subject: mail.subject, html: mail.html, ...(gx?.attachments?.length ? { attachments: gx.attachments } : {}) });
       if (error) console.error(`guest email ${r.grp.email}:`, error);
     } catch (err) {
       console.error(`guest email ${r.grp.email}:`, err?.message || err);
@@ -10041,6 +10149,8 @@ async function sendImportedTicketEmail(db, uid, eventId) {
   }
   const passwordLink = !user.metadata?.lastSignInTime ? await atlasPasswordLink(user.email).catch(() => null) : null;
   const holder = b.importedHolderName || b.callsign || "";
+  // Organizer's message and orders (Majors, 2026-12-18).
+  const ix = await majorOrderExtras(db, eventData, b, { eventId, uid, recipientName: holder }).catch((err) => { console.error("imported orders:", err?.message || err); return null; });
   const mail = renderGuestConfirmationEmail({
     organizerName: owner.organizerName || eventData.hostName,
     logoUrl: owner.organizerLogoUrl || eventData.hostLogoUrl || null,
@@ -10052,6 +10162,7 @@ async function sendImportedTicketEmail(db, uid, eventId) {
     code: codeSnap.data()?.code || null,
     passwordLink, links: linkList, imported: true,
     sharedEmailName: b.importedBuyerSharedEmail ? holder : null,
+    extraHtml: ix ? renderOrganizerParagraphs({ organizerName: ix.organizerName || owner.organizerName, message: ix.message, attachedNames: ix.attachedNames, failedNames: ix.failedNames }) : "",
   });
   // "Is this X's own email?": replies go to the organizer's email on file
   // (Michael, 2026-12-10). An adult's ticket they move themselves (Atlas
@@ -10063,7 +10174,7 @@ async function sendImportedTicketEmail(db, uid, eventId) {
     replyTo = orgEmail ? [orgEmail] : [PLAYER_FEEDBACK_TO];
   }
   const resend = new Resend(resendApiKey.value());
-  const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: user.email, subject: mail.subject, html: mail.html, ...(replyTo ? { replyTo } : {}) });
+  const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: user.email, subject: mail.subject, html: mail.html, ...(replyTo ? { replyTo } : {}), ...(ix?.attachments?.length ? { attachments: ix.attachments } : {}) });
   if (error) throw new Error(error.message || String(error));
 }
 
