@@ -1828,6 +1828,13 @@ export const cancelEventWithVouchers = onCall(
     // booking made earlier under the same owner.
     const ownerSnap = ownerId ? await db.collection("owners").doc(ownerId).get() : null;
     const passFeeToPlayer = isMajor ? majorPassesFee(eventData) : (ownerSnap?.data()?.feeModel) !== "absorb";
+    // Organizers who handle cancellations themselves (2026-12-18, RealSim:
+    // they refund players directly). Set by Michael on owners/{uid}; the
+    // organizer can't change it (firestore.rules). Canceling then issues no
+    // vouchers at all; players get a notice that the organizer will contact
+    // them about their ticket.
+    const noVouchers = isMajor && ownerSnap?.data()?.noCancelVouchers === true;
+    const hostLabel = eventData.hostName || ownerSnap?.data()?.organizerName || "The organizer";
 
     if (eventData.canceled) {
       // Already canceled — nothing new to do, but don't error the owner
@@ -1870,7 +1877,7 @@ export const cancelEventWithVouchers = onCall(
     // get a notice but no voucher. Done before the event is flagged canceled;
     // a retry skips tickets already vouchered.
     const teamTicketSnap = await db.collection("teamTickets").where("eventId", "==", eventId).get();
-    const liveTeamTickets = teamTicketSnap.docs.filter((d) => ["unassigned", "pending", "accepted"].includes(d.data().status));
+    const liveTeamTickets = noVouchers ? [] : teamTicketSnap.docs.filter((d) => ["unassigned", "pending", "accepted"].includes(d.data().status));
     const teamPerBuyer = new Map();
     for (let i = 0; i < liveTeamTickets.length; i += 100) {
       const batch = db.batch();
@@ -1927,7 +1934,7 @@ export const cancelEventWithVouchers = onCall(
       const b = d.data();
       return !(b.paid === true && typeof b.amountPaidCents === "number" && b.amountPaidCents > 0) && b.paidByVoucher === true && b.voucherRedeemedId;
     });
-    if (voucherPaid.length > 0) {
+    if (voucherPaid.length > 0 && !noVouchers) {
       const snaps = await db.getAll(...voucherPaid.map((d) => db.collection("users").doc(d.id).collection("vouchers").doc(d.data().voucherRedeemedId)));
       voucherPaid.forEach((d, i) => usedVoucherSnaps.set(d.id, snaps[i]));
     }
@@ -1948,8 +1955,9 @@ export const cancelEventWithVouchers = onCall(
         let voucherKind = null;
         // A ticket someone else bought (Team Bookings): its voucher went to
         // the buyer above, so this booking only gets the notice.
-        if (b.paidByTeamTicket === true) {
-          // nothing to issue
+        if (b.paidByTeamTicket === true || noVouchers) {
+          // nothing to issue (team ticket: the buyer's voucher; noVouchers:
+          // the organizer handles refunds)
         } else if (b.paid === true && typeof b.amountPaidCents === "number" && b.amountPaidCents > 0) {
           const voucherRef = db.collection("users").doc(playerUid).collection("vouchers").doc();
           voucherId = voucherRef.id;
@@ -2055,6 +2063,11 @@ export const cancelEventWithVouchers = onCall(
           voucherAmountCents,
           ...(voucherKind ? { voucherKind } : {}),
           ...(b.paidByTeamTicket === true ? { teamTicket: true, purchasedByCallsign: b.purchasedByCallsign || null } : {}),
+          ...(noVouchers ? {
+            hostHandlesRefunds: true,
+            title: "Event canceled",
+            message: `${hostLabel} canceled "${eventData.title || "this event"}". ${hostLabel} will contact you about your ticket.`,
+          } : {}),
           createdAt: now,
           acknowledged: false,
         });
@@ -2065,7 +2078,7 @@ export const cancelEventWithVouchers = onCall(
 
     // Only ever save a value that was actually used for a real
     // cancellation, never something typed but not submitted.
-    if (ownerSnap?.exists && savedExpirationDays !== expirationDays) {
+    if (ownerSnap?.exists && !noVouchers && savedExpirationDays !== expirationDays) {
       await ownerSnap.ref.update({ voucherExpirationDays: expirationDays });
     }
 
@@ -4632,6 +4645,22 @@ export const adminSetOrganizerVerified = onCall({ invoker: "public" }, async (re
   await db.collection("adminActions").add({ type: verified ? "verifyOrganizer" : "unverifyOrganizer", uid, by: request.auth.uid, at: now });
   console.log(`adminSetOrganizerVerified: ${uid} -> ${verified}`);
   return { ok: true, verified, at: verified ? now.toISOString() : null };
+});
+
+// Organizer handles cancellations itself (2026-12-18, RealSim): canceling an
+// event issues no vouchers (cancelEventWithVouchers). Admin only.
+export const adminSetNoCancelVouchers = onCall({ invoker: "public" }, async (request) => {
+  if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
+  const uid = String(request.data?.uid || "").trim();
+  const on = request.data?.on === true;
+  if (!uid) throw new HttpsError("invalid-argument", "Pick an organizer.");
+  const db = getFirestore();
+  const ref = db.collection("owners").doc(uid);
+  if (!(await ref.get()).exists) throw new HttpsError("not-found", "That organizer account doesn't exist.");
+  const now = new Date();
+  await ref.update({ noCancelVouchers: on });
+  await db.collection("adminActions").add({ type: on ? "noCancelVouchersOn" : "noCancelVouchersOff", uid, by: request.auth.uid, at: now });
+  return { ok: true, on };
 });
 
 // --- Owner / organizer deactivate, reactivate, delete (2026-12-13) ------------

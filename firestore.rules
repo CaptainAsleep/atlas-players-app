@@ -938,7 +938,10 @@ service cloud.firestore {
           // adminSetOrganizerVerified.
           "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy",
           // Deactivated by an admin (2026-12-13, adminDeactivateOwner).
-          "deactivatedAt", "deactivatedBy"
+          "deactivatedAt", "deactivatedBy",
+          // Organizer handles cancellations itself, no vouchers (2026-12-18,
+          // RealSim). Set by Michael only.
+          "noCancelVouchers"
         ]);
       // Still client-deletable: the owner app's deleteAccount() removes this
       // doc itself. Known leftover: delete + recreate lets an owner pick
@@ -957,7 +960,7 @@ service cloud.firestore {
             "stripeConnectAccountId", "payoutsEnabled", "chargesEnabled",
             "connectOnboardingComplete", "testAccount",
             "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy",
-            "deactivatedAt", "deactivatedBy"
+            "deactivatedAt", "deactivatedBy", "noCancelVouchers"
           ])
           // claimedFieldCount is a denormalized counter (no cap enforced on
           // it anymore, but still kept honest for admin-portal visibility)

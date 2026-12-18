@@ -11398,6 +11398,43 @@ function NewQuestionsPrompt({ ev, count, onAnswer, onLater }) {
   );
 }
 
+// Keep your place across a reload (2026-12-18, Michael): the update toast,
+// pull-to-refresh or iOS reloading the PWA used to drop players back on
+// Explore. Navigation is React state, so the current screen stack, the open
+// event/field/team/player and the tab choices are saved to sessionStorage
+// (survives a reload of this tab, cleared when the app is fully closed) and
+// read back on load. A link in the URL (?event=, ?field=, ...) always wins.
+// Screens that need something a reload can't bring back (camera scanners,
+// another player's deck) are dropped, along with anything after them.
+const NAV_KEY = "atlas-nav-v1";
+const NAV_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+const NAV_RESTORABLE = new Set(["home", "favorites", "schedule", "inbox", "profile", "event", "field", "team", "player", "settings", "account", "appearance", "childProfiles", "patches", "myCard", "activeAchievements", "yearInReview"]);
+function readSavedNav() {
+  try {
+    const raw = sessionStorage.getItem(NAV_KEY);
+    if (!raw) return null;
+    const s = JSON.parse(raw);
+    if (!s || typeof s !== "object" || !Array.isArray(s.stack) || !(Date.now() - (s.at || 0) < NAV_MAX_AGE_MS)) return null;
+    const needs = { event: s.activeEventId, field: s.activeFieldId, team: s.activeTeamId, player: s.activePlayerId };
+    const stack = [];
+    for (const name of s.stack) {
+      if (typeof name !== "string" || !NAV_RESTORABLE.has(name)) break;
+      if (name in needs && !(typeof needs[name] === "string" && needs[name])) break;
+      stack.push(name);
+    }
+    if (!stack.length) return null;
+    const str = (v) => (typeof v === "string" && v ? v : null);
+    return {
+      stack,
+      activeEventId: str(s.activeEventId), activeFieldId: str(s.activeFieldId), activeTeamId: str(s.activeTeamId), activePlayerId: str(s.activePlayerId),
+      scheduleTab: str(s.scheduleTab), socialTab: str(s.socialTab),
+      homeActiveCat: str(s.homeActiveCat), homeViewMode: str(s.homeViewMode), homeSearch: typeof s.homeSearch === "string" ? s.homeSearch.slice(0, 100) : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
 function AppShell() {
   const { T, display, body, mono } = useTheme();
   const { needRefresh, refreshNow } = useSWUpdate();
@@ -11624,11 +11661,13 @@ function AppShell() {
   // A plain ?event=<id> (no team) opens that event's page — used by the
   // Team Bookings "a ticket is waiting for you" email (2026-11-05).
   const soloEventDeepLinkId = !fieldDeepLinkId && !teamDeepLinkId ? eventDeepLinkId : null;
-  const [stack, setStack] = useState(() => (fieldDeepLinkId ? ["home", "field"] : teamDeepLinkId ? ["home", "team"] : soloEventDeepLinkId ? ["home", "event"] : reviewDeepLink ? ["home", "yearInReview"] : ["home"]));
-  const [activeEventId, setActiveEventId] = useState(() => soloEventDeepLinkId || null);
-  const [activeFieldId, setActiveFieldId] = useState(() => fieldDeepLinkId || null);
-  const [activeTeamId, setActiveTeamId] = useState(() => (!fieldDeepLinkId && teamDeepLinkId) || null);
-  const [activePlayerId, setActivePlayerId] = useState(null);
+  // Where the player was before a reload; ignored when the URL is a link.
+  const [savedNav] = useState(() => (fieldDeepLinkId || teamDeepLinkId || eventDeepLinkId || reviewDeepLink ? null : readSavedNav()));
+  const [stack, setStack] = useState(() => (fieldDeepLinkId ? ["home", "field"] : teamDeepLinkId ? ["home", "team"] : soloEventDeepLinkId ? ["home", "event"] : reviewDeepLink ? ["home", "yearInReview"] : savedNav ? savedNav.stack : ["home"]));
+  const [activeEventId, setActiveEventId] = useState(() => soloEventDeepLinkId || savedNav?.activeEventId || null);
+  const [activeFieldId, setActiveFieldId] = useState(() => fieldDeepLinkId || savedNav?.activeFieldId || null);
+  const [activeTeamId, setActiveTeamId] = useState(() => (!fieldDeepLinkId && teamDeepLinkId) || savedNav?.activeTeamId || null);
+  const [activePlayerId, setActivePlayerId] = useState(() => savedNav?.activePlayerId || null);
   const screen = stack[stack.length - 1];
 
   // Explore (Home) screen filter/view state — owned here rather than
@@ -11638,9 +11677,9 @@ function AppShell() {
   // (list/fields/map), state selector, nearby toggle, search text, and
   // the advanced filters all survive drill-down navigation exactly like
   // activeFieldId etc. already do above, instead of silently resetting.
-  const [homeSearch, setHomeSearch] = useState("");
-  const [homeActiveCat, setHomeActiveCat] = useState("Featured");
-  const [homeViewMode, setHomeViewMode] = useState("list");
+  const [homeSearch, setHomeSearch] = useState(() => savedNav?.homeSearch || "");
+  const [homeActiveCat, setHomeActiveCat] = useState(() => savedNav?.homeActiveCat || "Featured");
+  const [homeViewMode, setHomeViewMode] = useState(() => savedNav?.homeViewMode || "list");
   const [homeActiveTodayOnly, setHomeActiveTodayOnly] = useState(false);
   const [homeNearbyOnly, setHomeNearbyOnly] = useState(false);
   const [homeUserLocation, setHomeUserLocation] = useState(null);
@@ -11652,8 +11691,8 @@ function AppShell() {
   const [homeMaxPrice, setHomeMaxPrice] = useState(null);
   const [homeRadiusMiles, setHomeRadiusMiles] = useState(NEARBY_RADIUS_MILES);
   const [homeSortBy, setHomeSortBy] = useState("date");
-  const [scheduleTab, setScheduleTab] = useState("interested"); // booked | interested | past — see ScheduleScreen
-  const [socialTab, setSocialTab] = useState("feed"); // feed | friends | teams — see SocialScreen (Feed is the landing tab, 2026-11-22)
+  const [scheduleTab, setScheduleTab] = useState(() => savedNav?.scheduleTab || "interested"); // booked | interested | past — see ScheduleScreen
+  const [socialTab, setSocialTab] = useState(() => savedNav?.socialTab || "feed"); // feed | friends | teams — see SocialScreen (Feed is the landing tab, 2026-11-22)
 
   const openPlayer = (uid) => {
     setActivePlayerId(uid);
@@ -11663,6 +11702,14 @@ function AppShell() {
   const push = (s) => setStack((prev) => [...prev, s]);
   const pop = () => setStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
   const goTab = (tab) => setStack([tab]);
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(NAV_KEY, JSON.stringify({
+        at: Date.now(), stack, activeEventId, activeFieldId, activeTeamId, activePlayerId,
+        scheduleTab, socialTab, homeActiveCat, homeViewMode, homeSearch,
+      }));
+    } catch { /* storage off (private mode): a reload just starts on Explore */ }
+  }, [stack, activeEventId, activeFieldId, activeTeamId, activePlayerId, scheduleTab, socialTab, homeActiveCat, homeViewMode, homeSearch]);
 
   // Android hardware/gesture back button support. Navigation here is pure
   // React state (the `stack` above), so the browser had no history entries
