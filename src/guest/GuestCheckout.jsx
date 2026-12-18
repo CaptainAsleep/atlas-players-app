@@ -16,6 +16,7 @@ import { prunePicks, roleKeysFor, missingGroupsFor, ticketEntryCents, picksLabel
   copyableQuestionIds, effectiveAnswers, ticketQuestionState, pickedChoice, activeGroupsFor, applyDiscount } from "../lib/ticketCheckout";
 import { readYouthRules, childYouthStatus } from "../lib/youthRules";
 import { currentPriceText } from "../lib/eventClose";
+import { eventLinkList } from "../lib/eventLinks";
 import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY } from "../legalText";
 
 const MAX_TICKETS = 5;
@@ -660,14 +661,7 @@ function EventAbout({ text }) {
 
 function EventLinks({ ev }) {
   const { T, body } = useTheme();
-  const LABELS = { discord: "Discord", website: "Website", facebook: "Facebook", instagram: "Instagram", youtube: "YouTube" };
-  const ok = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
-  const host = ev.hostLinks && typeof ev.hostLinks === "object" ? ev.hostLinks : {};
-  const own = ev.links && typeof ev.links === "object" ? ev.links : {};
-  const out = []; const seen = new Set();
-  const push = (label, url) => { if (!ok(url) || seen.has(url)) return; seen.add(url); out.push({ label, url }); };
-  Object.keys(LABELS).forEach((k) => push(LABELS[k], ok(own[k]) ? own[k] : host[k]));
-  [host, own].forEach((l) => [...(l.other?.url ? [l.other] : []), ...(Array.isArray(l.custom) ? l.custom : [])].forEach((x) => push(String(x?.label || "Link").slice(0, 30), x?.url)));
+  const out = eventLinkList(ev);
   if (!out.length) return null;
   return (
     <div className="flex flex-wrap gap-2 mt-3">
