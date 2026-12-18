@@ -4,7 +4,7 @@
 // Plan: claude/atlas-phase-b-app-checkout-plan.md. Built to be reused by the
 // guest checkout page (Phase C), so it takes plain props and no Firebase.
 import React from "react";
-import { ChevronDown, Check, Copy } from "lucide-react";
+import { ChevronDown, Check, Copy, Trash2 } from "lucide-react";
 import { useTheme } from "./hooks/useTheme";
 import { EMERGENCY_KEY, PAIRUP_KEY, isFreeAddon, addonUsable, addonAllowed, maxPerPerson } from "./lib/ticketCheckout";
 
@@ -124,8 +124,11 @@ function CollapsedTicket({ index, ticket, summary, neededCount, onOpen }) {
  *  lockedIds: Set of question ids that can't change (ticked must-ticks;
  *             everything already answered once ticket sales close)
  *  topSlot: shown under the header (guest checkout: who the ticket is for)
- *  onRemove: shows a Remove link on the open card
+ *  onRemove: shows a red "Remove this ticket" button on the open card
  */
+// Fixed destructive red — not T.alert, which is orange/yellow in some skins.
+const REMOVE_RED = "#D63027";
+
 export function TicketCard(props) {
   const { T, display, body, mono } = useTheme();
   const { index, ticket, open, onOpen, onClose, groups, groupTitle, picks, onPick, choiceLeft, catalog, addons, onAddonQty, addonLeft,
@@ -154,7 +157,11 @@ export function TicketCard(props) {
         <ChevronDown size={16} color={T.ashDim} style={{ transform: "rotate(180deg)" }} />
       </button>
       {onRemove && (
-        <button onClick={onRemove} disabled={disabled} className="text-[12px] font-medium self-start -mt-2" style={{ ...body, color: T.ashDim }}>Remove this ticket</button>
+        <button onClick={onRemove} disabled={disabled}
+          className="self-start -mt-1 flex items-center gap-1.5 px-3 py-2 text-[13px] font-semibold disabled:opacity-50"
+          style={{ ...body, color: REMOVE_RED, background: "rgba(214,48,39,0.10)", border: `1px solid ${REMOVE_RED}`, borderRadius: T.rCard }}>
+          <Trash2 size={14} color={REMOVE_RED} /> Remove this ticket
+        </button>
       )}
       {topSlot}
 
