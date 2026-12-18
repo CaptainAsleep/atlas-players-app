@@ -49,6 +49,7 @@ import { isCardBeta, useCardBeta, parseCardToken, collectCardCode, useCardOwner,
 import { eventCloseMs, stateFromCity, parseFirstTime, timeZoneForState, wallClockToUtcMs, isDayOfPricing, currentPriceText, salesCutoffMs } from "./lib/eventClose";
 import { eventLinkList } from "./lib/eventLinks";
 import { GUARDIAN_NOTICE_TEXT, guardianAbsentNoticeText } from "./lib/waiverText";
+import { ScheduleSection, ScheduleCardLink } from "./EventSchedule";
 import { readYouthRules, childYouthStatus, youthRulesSummary } from "./lib/youthRules";
 import { hasVenueWaiver } from "./lib/venueWaiver";
 import { hasPackingList } from "./lib/packingList";
@@ -1932,6 +1933,7 @@ function HomeScreen({
               View Details
             </button>
           )}
+          <ScheduleCardLink ev={nextGame} isToday={nextGameIsToday} />
         </div>
       ) : (
         <div className="mx-6 p-4 mb-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
@@ -3532,6 +3534,8 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           )}
 
           <MapCard sets={mapSets} onOpen={() => setMapViewerOpen(true)} />
+
+          <ScheduleSection ev={ev} Eyebrow={Eyebrow} />
 
           {majorRules.length > 0 && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
