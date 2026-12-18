@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readGuestSignatures, guestSignatureDocs, GuestError } from "./guest.js";
+import { readGuestSignatures, guestSignatureDocs, GuestError, waiverStepsFor, waiverLinkSigIds, waiverLinkDocs, readWaiverLinkSign, isWaiverToken, waiverLinkUrl } from "./guest.js";
 
 const buyer = { firstName: "Mike", lastName: "Reyes" };
 const waiver = { text: "x", version: "v2" };
@@ -50,13 +50,9 @@ test("docs: buyer playing with a child, both waivers", () => {
   assert.equal(docs[2].data.signedVia, "guest_page");
 });
 
-test("docs: another adult is marked signed by the buyer", () => {
+test("docs: another adult's group gets nothing (they sign from their link)", () => {
   const sigs = { required: true, event: sig("v2"), absentAck: false };
-  const [d] = guestSignatureDocs({ sigs, uid: "S", eventId: "E", isBuyerGroup: false, ownName: "Sam Lee", kids: [], signedAt: "T", buyerName: "Mike Reyes" });
-  assert.equal(d.id, "S_E");
-  assert.equal(d.data.signedName, "Sam Lee");
-  assert.equal(d.data.signedByBuyer, true);
-  assert.equal(d.data.signedBy, "Mike Reyes");
+  assert.deepEqual(guestSignatureDocs({ sigs, uid: "S", eventId: "E", isBuyerGroup: false, ownName: "Sam Lee", kids: [{ id: "k", fullName: "Kid Lee" }], signedAt: "T", buyerName: "Mike Reyes" }), []);
 });
 
 test("docs: buyer not playing gets child waivers + not-playing acks, no adult doc", () => {
@@ -68,4 +64,48 @@ test("docs: buyer not playing gets child waivers + not-playing acks, no adult do
 
 test("docs: old page writes nothing", () => {
   assert.deepEqual(guestSignatureDocs({ sigs: { required: false }, uid: "U", eventId: "E", isBuyerGroup: true, ownName: "x", kids: [], signedAt: "T", buyerName: "x" }), []);
+});
+
+const link = { uid: "S", eventId: "E", name: "Sam Lee", kids: [{ id: "k1", fullName: "Kid Lee" }] };
+const steps = waiverStepsFor({ waiver, venueWaiver: { ...venueWaiver, venueName: "Camp X" } });
+
+test("link: steps venue first", () => {
+  assert.deepEqual(steps.map((s) => [s.kind, s.title, s.version]), [["venue", "Venue Waiver · Camp X", "vv1"], ["event", "Event Waiver", "v2"]]);
+  assert.deepEqual(waiverStepsFor({ waiver }).map((s) => s.kind), ["event"]);
+});
+
+test("link: sig ids cover adult and kids", () => {
+  assert.deepEqual(waiverLinkSigIds({ uid: "S", eventId: "E", kind: "venue", kids: link.kids }), ["S_E_venue", "S_E_k1_venue"]);
+  assert.deepEqual(waiverLinkSigIds({ uid: "S", eventId: "E", kind: "event", kids: link.kids }), ["S_E", "S_E_k1"]);
+});
+
+test("link: signing checks name and version", () => {
+  assert.throws(() => readWaiverLinkSign({ kind: "event", version: "v2", signedName: "Mike Reyes" }, { link, steps }), /Sam Lee/);
+  assert.throws(() => readWaiverLinkSign({ kind: "event", version: "v1", signedName: "Sam Lee" }, { link, steps }), /changed/);
+  assert.throws(() => readWaiverLinkSign({ kind: "bogus", version: "v2", signedName: "Sam Lee" }, { link, steps }), GuestError);
+  assert.deepEqual(readWaiverLinkSign({ kind: "event", version: "v2", signedName: " sam  lee " }, { link, steps }), { kind: "event", version: "v2", signedName: "sam lee" });
+});
+
+test("link: docs match the app's shapes", () => {
+  const docs = waiverLinkDocs({ link, kind: "venue", signedName: "Sam Lee", version: "vv1", hostOwnerId: "H", venueName: "Camp X", signedAt: "T", ip: "1", userAgent: "u" });
+  assert.deepEqual(docs.map((d) => d.id), ["S_E_venue", "S_E_k1_venue"]);
+  assert.equal(docs[0].data.waiverKind, "venue");
+  assert.equal(docs[0].data.signedVia, "email_link");
+  assert.equal(docs[1].data.dependentId, "k1");
+  assert.equal(docs[1].data.guardianNoticeVersion, "2026-10-draft-1");
+  const ev = waiverLinkDocs({ link, kind: "event", signedName: "Sam Lee", version: "v2", hostOwnerId: "H", signedAt: "T" });
+  assert.equal(ev[0].id, "S_E");
+  assert.equal(ev[0].data.waiverKind, undefined);
+});
+
+test("link: token shape and url", () => {
+  assert.equal(isWaiverToken("abcDEF0123456789_-abcDEF0123"), true);
+  assert.equal(isWaiverToken("short"), false);
+  assert.equal(isWaiverToken("../../etc/passwd/aaaaaaaaaaaaaaaaaaaaaa"), false);
+  assert.equal(waiverLinkUrl("abc"), "https://playerapp.airsoftatlas.app/sign/?t=abc");
+});
+
+test("buyer buying only for other adults signs nothing", () => {
+  const r = readGuestSignatures({ waiversOnPage: true, signatures: {} }, { waiver, venueWaiver, buyer, groups: [{ id: "t2", isBuyer: false, ownKey: "t2", childKeys: [] }] });
+  assert.deepEqual(r, { required: true, absentAck: false });
 });

@@ -18,7 +18,8 @@ import { readYouthRules, childYouthStatus } from "../lib/youthRules";
 import { currentPriceText } from "../lib/eventClose";
 import { eventLinkList } from "../lib/eventLinks";
 import { hasVenueWaiver } from "../lib/venueWaiver";
-import { GUARDIAN_NOTICE_TEXT, guardianAbsentNoticeText } from "../lib/waiverText";
+import { guardianAbsentNoticeText } from "../lib/waiverText";
+import { WaiverStep, nameKey } from "./WaiverStep";
 import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY } from "../legalText";
 
 const MAX_TICKETS = 5;
@@ -86,72 +87,6 @@ function Tick({ on, onClick, children, id }) {
       </div>
       <div className="text-[13px]" style={{ ...body, color: T.ash }}>{children}</div>
     </button>
-  );
-}
-
-// Waivers on the guest page (2026-12-18, Michael; plan:
-// claude/atlas-guest-checkout-waivers-plan.md). The buyer signs each waiver
-// (venue first, then event) for everyone on the order: scroll to the end,
-// tick, type their full name. The server re-checks name and version; the
-// webhook writes the signatures once payment clears.
-const nameKey = (s) => String(s || "").normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
-function WaiverStep({ id, title, text, open, onOpen, signedBy, onSign, onUndo, buyerName, coveredNames, hasKids, disabled }) {
-  const { T, display, body } = useTheme();
-  const boxRef = useRef(null);
-  const [read, setRead] = useState(false);
-  const [agreed, setAgreed] = useState(false);
-  const [typed, setTyped] = useState("");
-  useEffect(() => {
-    if (!open) return;
-    setRead(false); setAgreed(false); setTyped("");
-    // A waiver too short to scroll counts as read (same as the app).
-    const t = setTimeout(() => { const el = boxRef.current; if (el && el.scrollHeight <= el.clientHeight + 20) setRead(true); }, 50);
-    return () => clearTimeout(t);
-  }, [open]);
-  const nameOk = buyerName.trim().length > 0 && nameKey(typed) === nameKey(buyerName);
-  const canSign = read && agreed && nameOk && !disabled;
-  return (
-    <div id={id} className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
-      <div className="flex items-center gap-2">
-        <div className="flex-1 min-w-0 text-[14px] font-semibold" style={{ ...display, color: T.ash }}>{title}</div>
-        {signedBy ? (
-          <span className="flex items-center gap-1 text-[12px] font-semibold" style={{ color: T.good }}><Check size={14} /> Signed</span>
-        ) : !open && (
-          <button onClick={onOpen} disabled={disabled} className="px-4 py-2 text-[13px] font-semibold" style={{ color: T.inverse, background: T.cta, borderRadius: 999 }}>Read and sign</button>
-        )}
-      </div>
-      {signedBy && (
-        <p className="text-[12px] mt-1" style={{ ...body, color: T.ashDim }}>Signed by {signedBy} for everyone on this order. <button onClick={onUndo} disabled={disabled} className="underline" style={{ color: T.accent }}>Sign again</button></p>
-      )}
-      {open && !signedBy && (
-        <div className="flex flex-col gap-3 mt-3">
-          <div ref={boxRef} onScroll={(e) => { const el = e.target; if (el.scrollHeight - el.scrollTop - el.clientHeight < 20) setRead(true); }}
-            className="text-[13px] px-3 py-2 overflow-y-auto" style={{ ...body, color: T.ashDim, background: T.panelAlt, border: `1px solid ${T.line}`, borderRadius: 6, maxHeight: 300, whiteSpace: "pre-wrap" }}>
-            {text}
-          </div>
-          {!read && <p className="text-[12px]" style={{ color: T.accent }}>Scroll to the end of the waiver to continue.</p>}
-          <div className="text-[12px]" style={{ ...body, color: T.ash }}>
-            <div className="font-semibold mb-1">You're signing for everyone on this order:</div>
-            <ul className="pl-5" style={{ listStyle: "disc", color: T.ashDim }}>{coveredNames.map((n, i) => <li key={i}>{n}</li>)}</ul>
-          </div>
-          {hasKids && <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>{GUARDIAN_NOTICE_TEXT}</p>}
-          <button onClick={() => read && setAgreed((x) => !x)} disabled={!read} className="w-full flex items-start gap-3 text-left" style={{ opacity: read ? 1 : 0.5 }}>
-            <div className="w-5 h-5 mt-0.5 flex items-center justify-center flex-shrink-0" style={{ borderRadius: 5, border: `1.5px solid ${agreed ? T.good : T.line}`, background: agreed ? T.good : "transparent" }}>
-              {agreed && <Check size={13} color={T.inverse} strokeWidth={3} />}
-            </div>
-            <div className="text-[13px]" style={{ ...body, color: T.ash }}>I have read this waiver and agree to it for myself and on behalf of everyone listed above.</div>
-          </button>
-          <div>
-            <label className="text-[12px] font-medium block mb-1" style={{ color: T.ashDim }}>Type your full name to sign{buyerName.trim() ? ` (${buyerName.trim()})` : ""}</label>
-            <input value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="name" placeholder={buyerName.trim() || "Your full name"}
-              className="w-full px-3 py-2.5 text-[14px] outline-none" style={{ ...body, color: T.ash, background: T.panelAlt, border: `1px solid ${typed && !nameOk ? T.alert : T.line}`, borderRadius: 6 }} />
-            {!buyerName.trim() && <p className="text-[12px] mt-1" style={{ color: T.accent }}>Fill in your name under Your details first.</p>}
-            {buyerName.trim() && typed && !nameOk && <p className="text-[12px] mt-1" style={{ color: T.alert }}>Type your name as it appears under Your details: {buyerName.trim()}.</p>}
-          </div>
-          <button onClick={() => onSign(typed.trim())} disabled={!canSign} className="px-5 py-2.5 text-[14px] font-semibold self-start" style={{ ...display, color: T.inverse, background: T.cta, borderRadius: 999, opacity: canSign ? 1 : 0.5 }}>Sign</button>
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -299,9 +234,16 @@ export default function GuestCheckout({ appCheckReady }) {
   ];
   const rosterKey = JSON.stringify([nameKey(buyerFullName), views.map((v) => [v.kind, v.isBuyer, nameKey(v.firstName), nameKey(v.lastName), v.parentKey || null])]);
   const signedOk = (s) => { const x = signed[s.kind]; return !!x && x.rosterKey === rosterKey && x.version === (s.w.version ?? null) && nameKey(x.signedName) === nameKey(buyerFullName); };
-  const coveredNames = views.map((v) => (v.isBuyer ? `${buyerFullName || "You"} (you)` : `${`${v.firstName.trim()} ${v.lastName.trim()}`.trim() || (v.kind === "child" ? "Child" : "Adult")}${v.kind === "child" ? " (child)" : ""}`));
-  if (!buyerPlaying && views.some((v) => v.kind === "child" && v.parentKey === "buyer") && buyerFullName) coveredNames.unshift(`${buyerFullName} (you, parent, not playing)`);
-  const hasKids = views.some((v) => v.kind === "child");
+  // The buyer signs for themselves and their own children; every other adult
+  // signs their own (and their children's) from the link in their email.
+  const fullNameOf = (v) => `${v.firstName.trim()} ${v.lastName.trim()}`.trim();
+  const buyerKids = views.filter((v) => v.kind === "child" && v.parentKey === "buyer");
+  const coveredNames = [
+    ...(buyerPlaying ? [`${buyerFullName || "You"} (you)`] : buyerKids.length ? [`${buyerFullName || "You"} (you, parent, not playing)`] : []),
+    ...buyerKids.map((v) => `${fullNameOf(v) || "Child"} (child)`),
+  ];
+  const otherAdults = views.filter((v) => v.kind === "adult" && !v.isBuyer).map((v) => fullNameOf(v) || v.email.trim() || "Another adult");
+  const hasKids = buyerKids.length > 0;
   const absentNeeded = !buyerPlaying && views.some((v) => v.kind === "child" && v.parentKey === "buyer");
 
   // Money (same math as the server: ticketFees / applyDiscount).
@@ -338,7 +280,7 @@ export default function GuestCheckout({ appCheckReady }) {
     ...(dupEmail ? [{ ticketKey: null, domId: "g-buyer-email", label: "Each adult needs their own email" }] : []),
     ...(guardianNeeded && !guardianOnSite ? [{ ticketKey: null, domId: "g-guardian", label: "Guardian on site" }] : []),
     ...(fullFaceNeeded && !fullFaceAck ? [{ ticketKey: null, domId: "g-fullface", label: "Full face protection" }] : []),
-    ...waiverSteps.filter((s) => !signedOk(s)).map((s) => ({ ticketKey: null, domId: `g-waiver-${s.kind}`, label: `Sign the ${s.kind === "venue" ? "venue" : "event"} waiver` })),
+    ...(coveredNames.length ? waiverSteps : []).filter((s) => !signedOk(s)).map((s) => ({ ticketKey: null, domId: `g-waiver-${s.kind}`, label: `Sign the ${s.kind === "venue" ? "venue" : "event"} waiver` })),
     ...(absentNeeded && !absentAck ? [{ ticketKey: null, domId: "g-absent", label: "Confirm you're not playing" }] : []),
     ...(rules.length && !rulesAgreed ? [{ ticketKey: null, domId: "g-rules", label: "Agree to the event rules" }] : []),
     ...(!termsAgreed ? [{ ticketKey: null, domId: "g-terms", label: "Agree to the Terms of Use" }] : []),
@@ -401,7 +343,7 @@ export default function GuestCheckout({ appCheckReady }) {
         discountCode: disc?.discountCents > 0 ? code.key : null,
         waiversOnPage: true,
         signatures: {
-          ...Object.fromEntries(waiverSteps.map((s) => [s.kind, { signedName: signed[s.kind]?.signedName || "", version: s.w.version ?? null }])),
+          ...Object.fromEntries((coveredNames.length ? waiverSteps : []).map((s) => [s.kind, { signedName: signed[s.kind]?.signedName || "", version: s.w.version ?? null }])),
           absentAck: absentNeeded && absentAck,
         },
       });
@@ -676,11 +618,14 @@ export default function GuestCheckout({ appCheckReady }) {
           <button onClick={() => addTicket("child")} className="flex-1 py-3 text-[13px] font-semibold flex items-center justify-center gap-1" style={{ color: T.accent, border: `1.5px dashed ${T.line}`, borderRadius: T.rCard }}><Plus size={14} /> Child ticket</button>
         </div>
       )}
-      {(waiverSteps.length > 0 || absentNeeded) && (
+      {((waiverSteps.length > 0 && coveredNames.length > 0) || absentNeeded) && (
         <div className="flex flex-col gap-3">
           <div className="px-1">
             <div className="text-[15px] font-semibold" style={{ ...display, color: T.ash }}>Waivers</div>
-            <p className="text-[12px]" style={{ color: T.ashFaint }}>Required before you pay. You sign once for everyone on this order.</p>
+            <p className="text-[12px]" style={{ color: T.ashFaint }}>Required before you pay. You sign for yourself{hasKids ? " and your children" : ""}.</p>
+            {otherAdults.length > 0 && (
+              <p className="text-[12px] mt-1" style={{ color: T.ashDim }}>{otherAdults.join(", ")} {otherAdults.length === 1 ? "gets" : "each get"} an email with a link to sign {otherAdults.length === 1 ? "their own waivers" : "their own"} (and their children's). It's required to play.</p>
+            )}
           </div>
           {absentNeeded && (
             <Tick id="g-absent" on={absentAck} onClick={() => setAbsentAck((x) => !x)}>
