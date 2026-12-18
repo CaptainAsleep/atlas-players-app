@@ -86,7 +86,7 @@ const staffNoticeTemplate = readFileSync(path.join(templatesDir, "staff-notice.h
 import { isPartyBooking, renderPartyBookingEmail } from "./bookingPartyEmail.js";
 import { hasVenueWaiver, venueSigId } from "./venueWaiver.js";
 import { attendeeWaiverPatch } from "./waiverBackfill.js";
-import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems } from "./packingList.js";
+import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems, packCheckOutcome } from "./packingList.js";
 import { termsOf, sameTerms, normalizeCounter, VenueRequestError, approvalNeeded, describeTerms, changedTermLabels, cleanNote, venueChecksIn, organizerChecksIn } from "./venueRequests.js";
 import { renderPackingBlock, insertPackingBlock, addDaysStr, localDateIn } from "./packingEmail.js";
 import { bookingEmailOf, docsForBooking, fitAttachments, docIdKey, renderOrganizerBlock, renderOrganizerParagraphs, renderOrdersEmailInner } from "./bookingDocs.js";
@@ -5706,18 +5706,39 @@ async function packCheckContext(db, request) {
     hasKids ? bookingSnap.ref.collection("attendeeDetails").get() : Promise.resolve(null),
     eventRef.collection("packing").doc(bookingUid).get(),
   ]);
-  const kids = detailsSnap ? detailsSnap.docs.map((d) => ({ id: d.data().dependentId || d.id, name: d.data().callsign || d.data().fullName || "Child" })) : [];
+  const kids = detailsSnap ? detailsSnap.docs.map((d) => ({ id: d.data().dependentId || d.id, name: d.data().callsign || d.data().fullName || "Child", fullName: d.data().fullName || "" })) : [];
   const keys = packingAttendeeKeys(b, kids.map((k) => k.id));
   const attendees = keys.map((key) => ({ key, name: key === "self" ? (b.callsign || "Player") : (kids.find((k) => k.id === key)?.name || "Child") }));
-  return { eventRef, ev, bookingUid, attendees, pack: packSnap.exists ? packSnap.data() : {}, callerUid };
+  return { eventRef, ev, bookingUid, booking: b, kids, attendees, pack: packSnap.exists ? packSnap.data() : {}, callerUid };
 }
 
+// 2026-12-18 rework: also returns what the staff screen's player header
+// shows (real name, ticket/role per person, party size, check-in time). Real
+// names come from the waiver signature (self) and child details, the same
+// data crew already see at check-in.
 export const getPackCheck = onCall(async (request) => {
   const db = getFirestore();
   const ctx = await packCheckContext(db, request);
+  const b = ctx.booking;
+  const sigSnap = ctx.attendees.some((a) => a.key === "self")
+    ? await db.collection("waiverSignatures").doc(`${ctx.bookingUid}_${ctx.eventRef.id}`).get()
+    : null;
+  const picks = Array.isArray(b.attendeePicks) ? b.attendeePicks : [];
+  const ticketOf = (key) => {
+    const p = picks.find((x) => x.key === key);
+    const sel = (p ? p.selections : picks.length ? [] : b.selections) || [];
+    const labels = sel.map((s) => s?.choiceLabel).filter(Boolean);
+    return labels.length ? labels.join(" · ") : (b.selectedChoiceLabel || "");
+  };
+  const checkedInAt = b.checkedInAt?.toDate ? b.checkedInAt.toDate().toISOString() : null;
   return {
     list: ctx.ev.packingList,
-    attendees: ctx.attendees,
+    attendees: ctx.attendees.map((a) => ({
+      ...a,
+      realName: a.key === "self" ? (sigSnap?.exists ? sigSnap.data().signedName || "" : "") : (ctx.kids.find((k) => k.id === a.key)?.fullName || ""),
+      ticket: ticketOf(a.key),
+    })),
+    party: { callsign: b.callsign || "Player", size: ctx.attendees.length, checkedIn: b.checkedIn === true, checkedInAt },
     ticks: ctx.pack.attendees || {},
     staffCheck: ctx.pack.staffCheck || {},
   };
@@ -5730,13 +5751,27 @@ export const recordPackCheck = onCall(async (request) => {
   if (!ctx.attendees.some((a) => a.key === key)) throw new HttpsError("invalid-argument", "That person isn't in this party.");
   const status = request.data?.status;
   if (status !== "passed" && status !== "missing") throw new HttpsError("invalid-argument", "Pick Passed or Missing items.");
-  const itemIds = new Set(packingItems(ctx.ev.packingList).map((i) => i.id));
-  const missing = status === "missing"
-    ? [...new Set((Array.isArray(request.data?.missing) ? request.data.missing : []).filter((id) => typeof id === "string" && itemIds.has(id)))].slice(0, 200)
-    : [];
-  if (status === "missing" && missing.length === 0) throw new HttpsError("invalid-argument", "Pick which items are missing.");
+  let missing;
+  let verified = null;
+  if (Array.isArray(request.data?.verified)) {
+    // 2026-12-18 rework: staff send the required items they saw (green).
+    // Missing is worked out here; Pass needs every required item.
+    const out = packCheckOutcome(ctx.ev.packingList, request.data.verified.slice(0, 400));
+    if (status === "passed" && !out.passed) throw new HttpsError("failed-precondition", "Check every required item before Pass.");
+    if (status === "missing" && out.passed) throw new HttpsError("invalid-argument", "Every required item is checked. Tap Pass.");
+    verified = out.verified;
+    missing = out.missing;
+  } else {
+    // Older staff screens send the missing items instead.
+    const itemIds = new Set(packingItems(ctx.ev.packingList).map((i) => i.id));
+    missing = status === "missing"
+      ? [...new Set((Array.isArray(request.data?.missing) ? request.data.missing : []).filter((id) => typeof id === "string" && itemIds.has(id)))].slice(0, 200)
+      : [];
+    if (status === "missing" && missing.length === 0) throw new HttpsError("invalid-argument", "Pick which items are missing.");
+  }
   const caller = await getAuth().getUser(ctx.callerUid).catch(() => null);
-  const record = { status, missing, by: ctx.callerUid, byName: caller?.displayName || "", at: FieldValue.serverTimestamp() };
+  // merge:true deep-merges maps, so an old-style record clears any stale `verified`.
+  const record = { status, missing, verified: verified || FieldValue.delete(), by: ctx.callerUid, byName: caller?.displayName || "", at: FieldValue.serverTimestamp() };
   await ctx.eventRef.collection("packing").doc(ctx.bookingUid).set({ uid: ctx.bookingUid, staffCheck: { [key]: record } }, { merge: true });
   return { ok: true };
 });
