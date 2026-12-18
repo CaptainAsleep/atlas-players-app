@@ -23,7 +23,7 @@ import { SelectionError, resolveSelections, normalizeSelectionGroups, assertCapa
 import { TicketError, readTicketRequest, attendeeShape, roleKeysOf, resolveTicketAddons, ticketFees, ticketLineItems } from "./tickets.js";
 import { RegistrationError, checkTicketAnswers, registrationHasRequired } from "./registration.js";
 import { renderGuestButtonEmail } from "./guestButton.js";
-import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placeholderCallsign, renderGuestConfirmationEmail, renderGuestReminderEmail, guestReminderDue, dayNumber, accountProfileWrites, BUYER_KEY, normEmail, formatPhone, readGuestSignatures, guestSignatureDocs } from "./guest.js";
+import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placeholderCallsign, renderGuestConfirmationEmail, renderGuestReminderEmail, guestReminderDue, dayNumber, accountProfileWrites, BUYER_KEY, normEmail, formatPhone, readGuestSignatures, guestSignatureDocs, waiverLinkUrl, isWaiverToken, waiverStepsFor, waiverLinkSigIds, waiverLinkDocs, readWaiverLinkSign } from "./guest.js";
 import * as ownerAccounts from "./ownerAccounts.js";
 import { DISCOUNT_FLOOR_CENTS, discountKey, discountLabel, checkCodeUsable, applyDiscount } from "./discounts.js";
 import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit, answersDeleteBefore, renderMissingAnswersEmail } from "./answers.js";
@@ -9797,6 +9797,19 @@ async function handleGuestPaid(db, session) {
       const sigSnaps = await Promise.all(sigDocs.map((d) => t.get(db.collection("waiverSignatures").doc(d.id))));
       for (const d of newDeps) t.set(db.collection("users").doc(uid).collection("dependents").doc(d.id), d.data);
       sigDocs.forEach((d, i) => { if (!sigSnaps[i].exists) t.set(db.collection("waiverSignatures").doc(d.id), d.data); });
+      // Every other adult (and the buyer, if this order came from a page
+      // that didn't sign) gets a private link to sign their own waivers,
+      // for themselves and their children (2026-12-18).
+      let waiverToken = null;
+      if ((!grp.isBuyer || !g.signatures?.required) && (eventData.waiver || hasVenueWaiver(eventData))) {
+        waiverToken = randomBytes(24).toString("base64url");
+        t.set(db.collection("waiverLinks").doc(waiverToken), {
+          uid, eventId, hostOwnerId: eventData.hostOwnerId || null, guestCheckoutId: guestRef.id,
+          name: `${grp.firstName} ${grp.lastName}`, firstName: grp.firstName,
+          kids: kids.map((k) => ({ id: kidIds[k.key], fullName: `${k.firstName} ${k.lastName}` })),
+          createdAt: now,
+        });
+      }
       const keyOf = (tk) => (tk.key === grp.ownKey ? "self" : kidIds[tk.key]);
       const groupTickets = [own, ...kids].filter(Boolean);
       const attendeePicks = groupTickets.map((tk) => ({
@@ -9886,12 +9899,12 @@ async function handleGuestPaid(db, session) {
         if (discCodeSnap?.exists) t.update(discRefs.codeRef, { uses: (discCodeSnap.data().uses || 0) + 1 });
         t.set(discRefs.redemptionRef, { ownerId: disc.ownerId, key: disc.key, uid, count: (discRedSnap?.exists ? discRedSnap.data().count || 0 : 0) + 1, lastEventId: eventId, lastAt: now });
       }
-      return { skipped: false, code };
+      return { skipped: false, code, waiverToken };
     });
     if (out.skipped && !out.mine) {
       await recordPaymentIssue(db, session, { kind: "booking", reason: "bad_metadata", note: `Guest ${guestRef.id}: ${grp.email} already had a booking for this event; their part of the payment needs a refund or a move.` });
     }
-    results.push({ grp, uid, created, code: out.code || null, skipped: out.skipped });
+    results.push({ grp, uid, created, code: out.code || null, skipped: out.skipped, waiverToken: out.waiverToken || null });
   }
   await guestRef.update({ status: "done", doneAt: now });
 
@@ -9925,7 +9938,8 @@ async function handleGuestPaid(db, session) {
         people, code: r.code,
         amountPaidCents: r.grp.isBuyer ? g.money.totals.amountTotalCents : null,
         passwordLink, links: linkList,
-        waiversSigned: g.signatures?.required === true,
+        waiversSigned: g.signatures?.required === true && r.grp.isBuyer,
+        waiverLink: r.waiverToken ? waiverLinkUrl(r.waiverToken) : null,
       });
       const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: r.grp.email, subject: mail.subject, html: mail.html });
       if (error) console.error(`guest email ${r.grp.email}:`, error);
@@ -9934,6 +9948,78 @@ async function handleGuestPaid(db, session) {
     }
   }
 }
+
+// Waiver links (2026-12-18): the sign-in-free page at /sign/?t=<token>.
+// The token (192 random bits, waiverLinks/{token}, no client access) is the
+// only key: whoever has the email link can sign, the same as a forwarded
+// confirmation email could be used to sign in.
+async function loadWaiverLink(db, token) {
+  if (!isWaiverToken(token)) return null;
+  const ls = await db.collection("waiverLinks").doc(token).get();
+  if (!ls.exists) return null;
+  const link = ls.data();
+  const es = await db.collection("events").doc(link.eventId).get();
+  if (!es.exists) return null;
+  const eventData = es.data();
+  const steps = waiverStepsFor({ waiver: eventData.waiver || null, venueWaiver: hasVenueWaiver(eventData) ? eventData.venueWaiver : null, venueName: eventData.venueName || null });
+  return { link, eventData, steps };
+}
+async function waiverLinkStatus(db, { link, eventData, steps }) {
+  const owner = eventData.hostOwnerId ? (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {} : {};
+  const out = [];
+  for (const s of steps) {
+    const ids = waiverLinkSigIds({ uid: link.uid, eventId: link.eventId, kind: s.kind, kids: link.kids || [] });
+    const snaps = await db.getAll(...ids.map((id) => db.collection("waiverSignatures").doc(id)));
+    out.push({ ...s, signed: snaps.every((x) => x.exists) });
+  }
+  return {
+    ok: true,
+    canceled: eventData.canceled === true || eventData.deleted === true,
+    eventTitle: eventData.title || "your event",
+    eventDate: formatEventDateForEmail(eventData.date, eventData.endDate),
+    venue: [eventData.venueName || eventData.fieldName, [eventData.venueCity, eventData.venueState].filter(Boolean).join(", ")].filter(Boolean).join(" · "),
+    organizerName: owner.organizerName || eventData.hostName || null,
+    logoUrl: owner.organizerLogoUrl || eventData.hostLogoUrl || null,
+    name: link.name,
+    kids: (link.kids || []).map((k) => k.fullName),
+    steps: out,
+  };
+}
+
+export const getWaiverLink = onCall({ invoker: "public" }, async (request) => {
+  const db = getFirestore();
+  const loaded = await loadWaiverLink(db, String(request.data?.token || ""));
+  if (!loaded) return { ok: false };
+  return waiverLinkStatus(db, loaded);
+});
+
+export const signWaiverLink = onCall({ invoker: "public" }, async (request) => {
+  const db = getFirestore();
+  const loaded = await loadWaiverLink(db, String(request.data?.token || ""));
+  if (!loaded) throw new HttpsError("not-found", "This link isn't valid. Use the link in your latest Atlas email.");
+  const { link, eventData, steps } = loaded;
+  if (eventData.canceled || eventData.deleted) throw new HttpsError("failed-precondition", "This event was canceled.");
+  let s;
+  try {
+    s = readWaiverLinkSign(request.data, { link, steps });
+  } catch (err) {
+    throw guestHttpsError(err);
+  }
+  const ip = String(request.rawRequest?.headers?.["x-forwarded-for"] || request.rawRequest?.ip || "").split(",")[0].trim() || null;
+  const docs = waiverLinkDocs({
+    link, kind: s.kind, signedName: s.signedName, version: s.version,
+    hostOwnerId: eventData.hostOwnerId || null, fieldId: eventData.fieldId || null,
+    venueName: eventData.venueWaiver?.venueName || eventData.venueName || null,
+    signedAt: new Date(), ip, userAgent: String(request.rawRequest?.headers?.["user-agent"] || "").slice(0, 300),
+  });
+  // Signatures are immutable: create only what's missing (signing twice, or
+  // after signing in the app, changes nothing).
+  await db.runTransaction(async (t) => {
+    const snaps = await Promise.all(docs.map((d) => t.get(db.collection("waiverSignatures").doc(d.id))));
+    docs.forEach((d, i) => { if (!snaps[i].exists) t.set(db.collection("waiverSignatures").doc(d.id), d.data); });
+  });
+  return waiverLinkStatus(db, loaded);
+});
 
 // Phase C5: confirmation for a ticket imported by a script (bought on the
 // organizer's old ticket page). New accounts (never signed in) get a
@@ -10106,13 +10192,18 @@ export const sendGuestReminders = onSchedule(
           });
           if (!claimed || !t?.any) continue;
           const passwordLink = t.todo.setUp ? await atlasPasswordLink(t.email).catch(() => null) : null;
+          let waiverLink = null;
+          if (t.todo.waiver) {
+            const ls = await db.collection("waiverLinks").where("uid", "==", uid).where("eventId", "==", g.eventId).limit(1).get();
+            if (!ls.empty) waiverLink = waiverLinkUrl(ls.docs[0].id);
+          }
           const m = renderGuestReminderEmail({
             organizerName: ev.owner.organizerName || ev.ed.hostName,
             logoUrl: ev.owner.organizerLogoUrl || ev.ed.hostLogoUrl || null,
             eventTitle: ev.ed.title || "your event",
             eventDate: formatEventDateForEmail(ev.ed.date, ev.ed.endDate),
             recipientFirstName: grp.firstName,
-            todo: t.todo, passwordLink, kind,
+            todo: t.todo, passwordLink, kind, waiverLink,
           });
           const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: t.email, subject: m.subject, html: m.html });
           if (error) console.error(`guest reminder ${uid} ${g.eventId}:`, error); else sent += 1;
