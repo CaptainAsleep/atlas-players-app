@@ -23,7 +23,7 @@ import { SelectionError, resolveSelections, normalizeSelectionGroups, assertCapa
 import { TicketError, readTicketRequest, attendeeShape, roleKeysOf, resolveTicketAddons, ticketFees, ticketLineItems } from "./tickets.js";
 import { RegistrationError, checkTicketAnswers, registrationHasRequired } from "./registration.js";
 import { renderGuestButtonEmail } from "./guestButton.js";
-import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placeholderCallsign, renderGuestConfirmationEmail, renderGuestReminderEmail, guestReminderDue, dayNumber, accountProfileWrites, BUYER_KEY, normEmail, formatPhone } from "./guest.js";
+import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placeholderCallsign, renderGuestConfirmationEmail, renderGuestReminderEmail, guestReminderDue, dayNumber, accountProfileWrites, BUYER_KEY, normEmail, formatPhone, readGuestSignatures, guestSignatureDocs } from "./guest.js";
 import * as ownerAccounts from "./ownerAccounts.js";
 import { DISCOUNT_FLOOR_CENTS, discountKey, discountLabel, checkCodeUsable, applyDiscount } from "./discounts.js";
 import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit, answersDeleteBefore, renderMissingAnswersEmail } from "./answers.js";
@@ -9510,6 +9510,18 @@ export const createGuestCheckout = onCall({ secrets: [stripeSecretKey], invoker:
   } catch (err) {
     throw guestHttpsError(err);
   }
+  // Waivers signed on the page by the buyer for everyone (2026-12-18).
+  let sigs;
+  try {
+    sigs = readGuestSignatures(request.data, {
+      waiver: eventData.waiver || null,
+      venueWaiver: hasVenueWaiver(eventData) ? eventData.venueWaiver : null,
+      buyer: req.buyer,
+      groups: req.groups,
+    });
+  } catch (err) {
+    throw guestHttpsError(err);
+  }
   const nameOf = (t) => `${t.label} (${t.firstName})`;
   let purchase;
   try {
@@ -9592,6 +9604,13 @@ export const createGuestCheckout = onCall({ secrets: [stripeSecretKey], invoker:
     money,
     priceTier: purchase.priceTier || null,
     discount: discountResult.discountCents > 0 ? { key: discount.key, display: discount.display, ownerId: discount.ownerId, cents: discountResult.discountCents } : null,
+    // Signed waivers, written as waiverSignatures by the webhook once paid.
+    signatures: sigs.required ? {
+      ...sigs,
+      signedAt: new Date(),
+      ip,
+      userAgent: String(request.rawRequest?.headers?.["user-agent"] || "").slice(0, 300),
+    } : null,
     createdAt: new Date(),
     // For the cleanup: paid guest checkouts hold names, emails, phones and
     // birthdates, so they're deleted 6 months after the event, like answers.
@@ -9726,14 +9745,29 @@ async function handleGuestPaid(db, session) {
       // Children: reuse a matching child profile (same name + birthday), else make one.
       const existingDeps = depsSnap ? depsSnap.docs.map((d) => ({ id: d.id, ...d.data() })) : [];
       const kidIds = {};
+      const newDeps = [];
       for (const k of kids) {
         const fullName = `${k.firstName} ${k.lastName}`;
         const match = existingDeps.find((d) => !d.graduatedAt && d.dob === k.dob && String(d.fullName || "").trim().toLowerCase() === fullName.toLowerCase());
         if (match) { kidIds[k.key] = match.id; continue; }
         const id = `g${guestRef.id.slice(0, 12)}${k.key}`;
-        t.set(db.collection("users").doc(uid).collection("dependents").doc(id), { fullName, callsign: k.firstName, dob: k.dob, avatar: "shield", createdAt: now, source: "guest" });
+        newDeps.push({ id, data: { fullName, callsign: k.firstName, dob: k.dob, avatar: "shield", createdAt: now, source: "guest" } });
         kidIds[k.key] = id;
       }
+      // Waivers the buyer signed on the page (2026-12-18): read which docs
+      // already exist (an account that signed itself keeps its own), still
+      // in the read phase, before any write below.
+      const sigDocs = guestSignatureDocs({
+        sigs: g.signatures, uid, eventId, hostOwnerId: eventData.hostOwnerId, fieldId: eventData.fieldId || null,
+        venueName: eventData.venueWaiver?.venueName || eventData.venueName || null,
+        isBuyerGroup: grp.isBuyer, ownName: own ? `${own.firstName} ${own.lastName}` : null,
+        kids: kids.map((k) => ({ id: kidIds[k.key], fullName: `${k.firstName} ${k.lastName}` })),
+        signedAt: g.signatures?.signedAt || now, ip: g.signatures?.ip || null, userAgent: g.signatures?.userAgent || null,
+        buyerName: `${g.buyer.firstName} ${g.buyer.lastName}`,
+      });
+      const sigSnaps = await Promise.all(sigDocs.map((d) => t.get(db.collection("waiverSignatures").doc(d.id))));
+      for (const d of newDeps) t.set(db.collection("users").doc(uid).collection("dependents").doc(d.id), d.data);
+      sigDocs.forEach((d, i) => { if (!sigSnaps[i].exists) t.set(db.collection("waiverSignatures").doc(d.id), d.data); });
       const keyOf = (tk) => (tk.key === grp.ownKey ? "self" : kidIds[tk.key]);
       const groupTickets = [own, ...kids].filter(Boolean);
       const attendeePicks = groupTickets.map((tk) => ({
@@ -9862,6 +9896,7 @@ async function handleGuestPaid(db, session) {
         people, code: r.code,
         amountPaidCents: r.grp.isBuyer ? g.money.totals.amountTotalCents : null,
         passwordLink, links: linkList,
+        waiversSigned: g.signatures?.required === true,
       });
       const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: r.grp.email, subject: mail.subject, html: mail.html });
       if (error) console.error(`guest email ${r.grp.email}:`, error);
