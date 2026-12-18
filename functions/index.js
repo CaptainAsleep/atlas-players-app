@@ -99,6 +99,7 @@ import { movedBookingId, normalizeMoveEmail, planBookingMove, buildMovedBooking,
 import { profileChanged, todayInDetroit, collectProfileCopyUpdates, applyProfileCopyUpdates } from "./profileSync.js";
 import { STAFF_CAP, STAFF_INVITE_COOLDOWN_MS, STAFF_VERIFY_COOLDOWN_MS, normalizeStaffEmail, isValidEmail, cleanStaffName, cleanPermissions, jobsLabel, crewCollectionPath, eventOwnCrewScope, staffWindowFor, staffAccess, computeStaffSummary, sameSummary, assignmentChange } from "./staff.js";
 import { normalizeArea, sameArea, summarizeAreas } from "./playerAreas.js";
+import { summarizeSale, renderOrganizerSaleEmail } from "./saleAlert.js";
 import { statsDayKey, planView, planCheckoutStart, shouldSkipView, canReadEventStats, summarizeFunnel, normalizeFunnelRequest, isValidEventId } from "./eventStats.js";
 import { GRADUATION_TTL_MS, GRADUATION_RESEND_COOLDOWN_MS, GRADUATION_MAX_WRITES, newGraduationToken, hashGraduationToken, isWellFormedToken, isValidDependentId, maskEmail, formatGraduationExpiry, mirrorHasChildren, planChildClaim } from "./childGraduation.js";
 
@@ -2885,9 +2886,66 @@ async function routePaidSession(db, session) {
     case "skin": return handleSkinPurchasePaid(db, session);
     case "cardPhoto": return handleCardPhotoPaid(db, session);
     case "teamTickets": return handleTeamTicketsPaid(db, session);
-    case "booking": return handleBookingPaid(db, session);
-    case "guestBooking": return handleGuestPaid(db, session);
+    case "booking":
+      await handleBookingPaid(db, session);
+      return notifyOrganizerOfSale(db, session, "app");
+    case "guestBooking":
+      await handleGuestPaid(db, session);
+      return notifyOrganizerOfSale(db, session, "guest");
     default: return undefined;
+  }
+}
+
+// Organizer sale alert (2026-12-18): one email to a Major's organizer per
+// paid purchase (app or guest checkout). Runs only after the booking handler
+// returned, and reads the bookings it actually wrote (by Stripe session id),
+// so an amount mismatch or a skipped booking sends nothing. Claimed in
+// saleAlerts/{sessionId} first, so a redelivered webhook never emails twice.
+// Never throws: a failure here must not make Stripe retry the payment.
+async function notifyOrganizerOfSale(db, session, source) {
+  try {
+    const eventId = session.metadata?.eventId;
+    if (!eventId) return;
+    const eventRef = db.collection("events").doc(eventId);
+    const eventData = (await eventRef.get()).data();
+    if (!isMajorEvent(eventData)) return;
+    const snap = await eventRef.collection("bookings").where("stripeCheckoutSessionId", "==", session.id).get();
+    let buyerName = null;
+    if (source === "guest" && session.metadata?.guestCheckoutId) {
+      const g = (await db.collection("guestCheckouts").doc(String(session.metadata.guestCheckoutId)).get()).data();
+      if (g?.buyer) buyerName = `${g.buyer.firstName || ""} ${g.buyer.lastName || ""}`.trim() || null;
+    }
+    const sale = summarizeSale(snap.docs.map((d) => d.data()), { source, buyerName });
+    if (!sale) return;
+    try {
+      await db.collection("saleAlerts").doc(session.id).create({ eventId, hostOwnerId: eventData.hostOwnerId, source, tickets: sale.tickets, createdAt: new Date() });
+    } catch {
+      return; // already sent (or being sent) for this session
+    }
+    const owner = (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {};
+    const to = (await getAuth().getUser(eventData.hostOwnerId).catch(() => null))?.email || owner.email || null;
+    if (!to) {
+      console.warn(`notifyOrganizerOfSale: organizer ${eventData.hostOwnerId} has no email; session ${session.id}.`);
+      return;
+    }
+    const m = renderOrganizerSaleEmail({
+      sale,
+      eventTitle: eventData.title || "your event",
+      eventDate: formatEventDateForEmail(eventData.date, eventData.endDate),
+      organizerName: owner.organizerName || eventData.hostName || null,
+      soldCount: typeof eventData.bookedCount === "number" ? eventData.bookedCount : null,
+      majorUrl: MAJOR_APP_URL,
+    });
+    const resend = new Resend(resendApiKey.value());
+    const { error } = await resend.emails.send({ from: ATLAS_EMAIL_FROM, to, subject: m.subject, html: m.html }, { idempotencyKey: `sale-alert:${session.id}` });
+    if (error) {
+      console.error(`notifyOrganizerOfSale: Resend error for session ${session.id}:`, error);
+      await db.collection("saleAlerts").doc(session.id).update({ sendError: String(error.message || error) }).catch(() => {});
+      return;
+    }
+    await db.collection("saleAlerts").doc(session.id).update({ sentAt: new Date(), to }).catch(() => {});
+  } catch (err) {
+    console.error(`notifyOrganizerOfSale: failed for session ${session.id}:`, err?.message || err);
   }
 }
 
