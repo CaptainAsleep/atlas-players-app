@@ -3533,6 +3533,13 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             </div>
           )}
 
+          {ev.description && (
+            <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+              <Eyebrow>Event Details</Eyebrow>
+              <p className="text-[13px] leading-relaxed" style={{ ...body, color: T.ashDim }}>{ev.description}</p>
+            </div>
+          )}
+
           <MapCard sets={mapSets} onOpen={() => setMapViewerOpen(true)} />
 
           <ScheduleSection ev={ev} Eyebrow={Eyebrow} />
@@ -4011,13 +4018,6 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             myBooking && user
               ? <PackingListCard ev={ev} list={ev.packingList} user={user} myBooking={myBooking} />
               : <PackingListPreview list={ev.packingList} />
-          )}
-
-          {ev.description && (
-            <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
-              <Eyebrow>Event Details</Eyebrow>
-              <p className="text-[13px] leading-relaxed" style={{ ...body, color: T.ashDim }}>{ev.description}</p>
-            </div>
           )}
 
           {field?.about && (
