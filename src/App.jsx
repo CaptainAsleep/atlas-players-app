@@ -3542,6 +3542,21 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
 
           <MapCard sets={mapSets} onOpen={() => setMapViewerOpen(true)} />
 
+          {/* A field event shows this inside FieldFacts below; a Major has no field. */}
+          {ev.isMajor && youthRulesSummary(youth) && (
+            <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+              <Eyebrow>Age &amp; Safety</Eyebrow>
+              <div className="text-[13px]" style={{ ...body, color: T.ash }}>{youthRulesSummary(youth)}</div>
+            </div>
+          )}
+
+          {/* Packing List (Majors, 2026-11-28): public preview before booking, the player's own checklist after. */}
+          {ev.isMajor && hasPackingList(ev) && !ev.canceled && (
+            myBooking && user
+              ? <PackingListCard ev={ev} list={ev.packingList} user={user} myBooking={myBooking} />
+              : <PackingListPreview list={ev.packingList} />
+          )}
+
           <ScheduleSection ev={ev} Eyebrow={Eyebrow} />
 
           {majorRules.length > 0 && (
@@ -3569,14 +3584,6 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>{majorChrono.length > 0 ? "Chrono Limits" : `Chrono Limits · ${venueField.name}`}</Eyebrow>
               <ChronoGrid items={majorChrono.length > 0 ? majorChrono : venueChrono} />
-            </div>
-          )}
-
-          {/* A field event shows this inside FieldFacts below; a Major has no field. */}
-          {ev.isMajor && youthRulesSummary(youth) && (
-            <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
-              <Eyebrow>Age &amp; Safety</Eyebrow>
-              <div className="text-[13px]" style={{ ...body, color: T.ash }}>{youthRulesSummary(youth)}</div>
             </div>
           )}
 
@@ -4012,13 +4019,6 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           )}
 
           {teamTicketsSlot}
-
-          {/* Packing List (Majors, 2026-11-28): public preview before booking, the player's own checklist after. */}
-          {ev.isMajor && hasPackingList(ev) && !ev.canceled && (
-            myBooking && user
-              ? <PackingListCard ev={ev} list={ev.packingList} user={user} myBooking={myBooking} />
-              : <PackingListPreview list={ev.packingList} />
-          )}
 
           {field?.about && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
