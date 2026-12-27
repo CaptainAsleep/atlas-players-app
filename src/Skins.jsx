@@ -135,19 +135,19 @@ export function AppearanceScreen({ owned, ownedLoaded, onBack, onPreview, onBuy,
 
   return (
     <div className="h-full overflow-y-auto pb-28" style={{ background: T.void }}>
-      <div className="px-4 pt-3 pb-2 flex items-center gap-3">
+      <div className="px-4 lg:px-7 lg:pt-6 pt-3 pb-2 flex items-center gap-3">
         <button onClick={onBack} aria-label="Back" className="w-11 h-11 flex items-center justify-center" style={{ background: T.panel, borderRadius: 999, boxShadow: T.shadowMd }}>
           <ChevronLeft size={20} color={T.ash} />
         </button>
         <h1 className="text-[22px] font-semibold" style={{ ...display, color: T.ash }}>Appearance</h1>
       </div>
 
-      <div className="px-4 flex flex-col gap-6 mt-2">
+      <div className="px-4 lg:px-7 flex flex-col gap-6 mt-2">
         {equipError && <p className="text-[12px] px-3 py-2" style={{ ...body, color: T.alert, background: T.panel, borderRadius: T.rTight, border: `1px solid ${T.alert}` }}>{equipError}</p>}
 
         <section>
           <Eyebrow right={<span className="text-[11px]" style={{ ...mono, color: T.good }}>ALWAYS FREE</span>}>MODE</Eyebrow>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3">
             {FREE_LOOKS.map((l) => {
               const on = savedTheme === l.id;
               return (
@@ -181,7 +181,7 @@ export function AppearanceScreen({ owned, ownedLoaded, onBack, onPreview, onBuy,
         {mine.length > 0 && (
           <section>
             <Eyebrow right={<span className="text-[11px]" style={{ ...mono, color: T.ashFaint }}>KEPT FOREVER</span>}>YOUR SKINS</Eyebrow>
-            <div className="flex flex-col gap-2.5">
+            <div className="flex flex-col gap-2.5 lg:grid lg:grid-cols-2 xl:grid-cols-3">
               {mine.map((s) => {
                 const on = savedTheme === s.id;
                 return (
@@ -229,7 +229,7 @@ export function AppearanceScreen({ owned, ownedLoaded, onBack, onPreview, onBuy,
                 </button>
               )}
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3">
               {core.map((s) => <SkinCard key={s.id} s={s} />)}
             </div>
           </section>
@@ -242,7 +242,7 @@ export function AppearanceScreen({ owned, ownedLoaded, onBack, onPreview, onBuy,
               <Eyebrow right={ends ? <span className="text-[11px] font-semibold px-2 py-1" style={{ ...mono, background: T.alert, color: T.inverse, borderRadius: 999 }}>LEAVES {fmtSaleEnd(ends).toUpperCase()}</span> : null}>
                 {(COLLECTIONS[g.id]?.name || "Limited drop").toUpperCase()}
               </Eyebrow>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3">
                 {g.skins.map((s) => <SkinCard key={s.id} s={s} />)}
               </div>
             </section>
@@ -285,7 +285,7 @@ export function SkinPreviewChrome({ owned, onExit, onBuy, onEquip }) {
   const glass = { background: "rgba(12,13,15,0.90)", border: "1px solid rgba(255,255,255,0.16)", backdropFilter: "blur(18px)", WebkitBackdropFilter: "blur(18px)", color: "#FFFFFF" };
   return (
     <>
-      <div className="fixed left-3 right-3 z-[1100] p-3.5 flex flex-col gap-3" style={{ ...glass, bottom: 92, borderRadius: 22, boxShadow: "0 24px 48px -12px rgba(0,0,0,0.6)" }}>
+      <div className="fixed left-3 right-3 bottom-[92px] lg:left-auto lg:right-6 lg:bottom-6 lg:w-[380px] z-[1100] p-3.5 flex flex-col gap-3" style={{ ...glass, borderRadius: 22, boxShadow: "0 24px 48px -12px rgba(0,0,0,0.6)" }}>
         <div className="flex items-center justify-between -mt-1 -mr-1">
           <span className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ fontFamily: "'IBM Plex Mono', monospace", letterSpacing: "0.12em", color: "rgba(255,255,255,0.8)" }}>
             <Eye size={14} /> PREVIEW

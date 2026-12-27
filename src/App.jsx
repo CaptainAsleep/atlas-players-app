@@ -446,6 +446,7 @@ function Tag({ children, tone = "neutral" }) {
     good: { border: "transparent", color: T.inverse, bg: T.good },
     live: { border: "transparent", color: T.inverse, bg: T.alert },
     alert: { border: "transparent", color: T.inverse, bg: T.alert },
+    accentOnFill: { border: "transparent", color: deskFill(T).btnFg, bg: deskFill(T).btnBg },
   };
   const s = map[tone];
   return (
@@ -468,8 +469,8 @@ function Tag({ children, tone = "neutral" }) {
 function ScreenHeader({ title }) {
   const { T, display, body, mono } = useTheme();
   return (
-    <div className="px-6 pt-2 pb-4 text-center border-b" style={{ borderColor: T.line }}>
-      <h1 className="text-[18px] font-semibold" style={{ ...display, color: T.ash, letterSpacing: "-0.01em" }}>
+    <div className="px-6 pt-2 pb-4 text-center border-b lg:px-7 lg:pt-6 lg:pb-3 lg:text-left lg:border-b-0" style={{ borderColor: T.line }}>
+      <h1 className="text-[18px] lg:text-[28px] font-semibold" style={{ ...display, color: T.ash, letterSpacing: "-0.01em" }}>
         {title}
       </h1>
     </div>
@@ -478,6 +479,8 @@ function ScreenHeader({ title }) {
 
 function Eyebrow({ children }) {
   const { T, display, body, mono } = useTheme();
+  const isDesktop = useIsDesktop();
+  if (isDesktop) return <div className="text-[16px] font-semibold mb-2" style={{ ...display, color: T.ash }}>{children}</div>;
   return (
     <div className="text-[10px] font-semibold uppercase mb-2" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.08em" }}>
       {children}
@@ -490,9 +493,157 @@ function Eyebrow({ children }) {
 // many BottomNav call sites don't each need a new prop.
 const SocialBadgeContext = React.createContext(0);
 
+// ── Desktop shell (2026-12-27, project doc claude/atlas-desktop-ui-scope.md) ──
+// 1024px and up: the bottom nav becomes a left rail, matching the Owners and
+// Major apps. Below that nothing changes. DESKTOP_SPLIT_QUERY is where a
+// detail page shown beside a list has room for its own two columns.
+const DESKTOP_QUERY = "(min-width: 1024px)";
+const DESKTOP_SPLIT_QUERY = "(min-width: 1360px)";
+function useMedia(q) {
+  const [is, setIs] = useState(() => typeof window !== "undefined" && !!window.matchMedia && window.matchMedia(q).matches);
+  useEffect(() => {
+    if (!window.matchMedia) return undefined;
+    const mq = window.matchMedia(q);
+    const on = () => setIs(mq.matches);
+    on();
+    mq.addEventListener ? mq.addEventListener("change", on) : mq.addListener(on);
+    return () => (mq.removeEventListener ? mq.removeEventListener("change", on) : mq.removeListener(on));
+  }, [q]);
+  return is;
+}
+const useIsDesktop = () => useMedia(DESKTOP_QUERY);
+
+// Solid feature-panel colors that work in every look: the navy/olive button
+// color in light looks, a card surface in dark ones (where the button color
+// is a bright accent that would shout at this size).
+const deskFill = (T) => (T.isDark ? { bg: T.panelAlt, fg: T.ash, btnBg: T.cta, btnFg: T.inverse } : { bg: T.cta, fg: T.inverse, btnBg: T.inverse, btnFg: T.cta });
+
+function DeskButton({ icon: Icon, onClick, children, active = false, ...rest }) {
+  const { T, body } = useTheme();
+  return (
+    <button onClick={onClick} className="px-4 inline-flex items-center gap-2 text-[13px] font-semibold" style={{ ...body, height: 44, background: T.panel, border: `1px solid ${T.line}`, borderRadius: T.rPill, color: active ? T.accent : T.ash }} {...rest}>
+      {Icon && <Icon size={16} color={active ? T.accent : T.ash} fill={active && Icon === Heart ? T.accent : "none"} />}{children}
+    </button>
+  );
+}
+
+// Back / Save / Share row above a desktop event or field page.
+function DeskTopBar({ onBack, backLabel, favorited, onToggleFavorite, onShare, shareState, title }) {
+  const { T, body } = useTheme();
+  return (
+    <div className="flex items-center justify-between gap-4 px-7 pt-5 pb-3 flex-shrink-0">
+      {onBack ? (
+        <button onClick={onBack} className="inline-flex items-center gap-1.5 text-[14px] font-semibold min-w-0" style={{ ...body, height: 44, color: T.ash }}>
+          <ChevronLeft size={18} color={T.ash} /> {backLabel}
+        </button>
+      ) : <span className="text-[14px]">{title}</span>}
+      <div className="flex gap-2">
+        <DeskButton icon={Heart} active={favorited} aria-pressed={!!favorited} onClick={onToggleFavorite}>{favorited ? "Saved" : "Save"}</DeskButton>
+        <DeskButton icon={shareState === "copied" ? Check : Share2} onClick={onShare}>{shareState === "copied" ? "Link copied" : "Share"}</DeskButton>
+      </div>
+    </div>
+  );
+}
+
+// The player's soonest booking that hasn't ended. Shared by Home's
+// next-game card and the desktop rail.
+function findNextGame(events, myBookings, fields, now = Date.now()) {
+  const today = localDateStr();
+  const ids = new Set((myBookings || []).map((b) => b.eventId));
+  const stillOn = (e) => {
+    const endMs = checkInCardEndMs(e, e.isMajor ? e.venueState : stateFromCity(fields.find((f) => f.id === e.fieldId)?.city));
+    return endMs == null ? (e.endDate || e.date) >= today : now < endMs;
+  };
+  return events
+    .filter((e) => ids.has(e.id) && !e.canceled && (e.endDate || e.date) >= today && stillOn(e))
+    .sort((a, b) => a.date.localeCompare(b.date))[0] || null;
+}
+
+function RailNextGame({ ev, imageUrl, onOpen }) {
+  const { T, display, body, mono } = useTheme();
+  const today = localDateStr();
+  const days = Math.round((new Date(`${ev.date}T12:00:00`) - new Date(`${today}T12:00:00`)) / 86400000);
+  const when = days <= 0 ? "TODAY" : days === 1 ? "TOMORROW" : `${days} DAYS`;
+  // A skin with a texture wears it here too, the same way Home's next-game
+  // card does on phones.
+  const skin = !!T.texture;
+  const fill = skin ? { bg: T.heroBg, fg: T.ash, btnBg: T.cta, btnFg: T.inverse } : deskFill(T);
+  return (
+    <section aria-label="Your next game" className="overflow-hidden flex-shrink-0" style={{ position: "relative", zIndex: 0, background: fill.bg, border: T.heroBorder, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+      {skin && <SkinTexture T={T} width={220} height={260} seedOffset={7} style={{ zIndex: -1 }} />}
+      {T.heroScrim && <div aria-hidden="true" style={{ position: "absolute", inset: 0, background: T.heroScrim, zIndex: -1, pointerEvents: "none" }} />}
+      {imageUrl && <div className="rail-banner" role="img" aria-label={`${ev.title} banner`} style={{ height: 104, backgroundImage: `url("${imageUrl}")`, backgroundSize: "cover", backgroundPosition: "center" }} />}
+      <div className="p-3.5">
+        <div className="text-[11px] font-semibold" style={{ ...mono, color: fill.fg, opacity: 0.8, letterSpacing: "0.06em" }}>NEXT GAME · {when}</div>
+        <div className="text-[15px] font-semibold mt-1 leading-snug" style={{ ...display, color: fill.fg }}>{ev.title}</div>
+        <div className="text-[12px] mt-0.5" style={{ ...body, color: fill.fg, opacity: 0.85 }}>{formatDate(ev.date, ev.endDate)}</div>
+        <button onClick={onOpen} className="w-full mt-3 text-[13px] font-semibold" style={{ ...body, height: 42, background: fill.btnBg, color: fill.btnFg, borderRadius: T.rPill }}>{days <= 0 ? "Ticket & check-in" : "View details"}</button>
+      </div>
+    </section>
+  );
+}
+
+// List on the left, the picked item beside it (Schedule, Favorites).
+function DeskSplit({ list, detail, detailKey, empty, onEmptyAction }) {
+  const { T, display, body } = useTheme();
+  return (
+    <div className="h-full flex" style={{ backgroundColor: T.void }}>
+      <div className="flex-shrink-0 h-full" style={{ width: "clamp(290px, 26%, 400px)", borderRight: `1px solid ${T.line}` }}>{list}</div>
+      <div key={detailKey || "none"} className="flex-1 min-w-0 h-full relative screen-transition">
+        {detail || (empty && (
+          <div className="h-full flex flex-col items-center justify-center gap-4 px-8 text-center">
+            <Compass size={34} color={T.ashFaint} strokeWidth={1.6} />
+            <p className="text-[15px]" style={{ ...body, color: T.ashDim }}>{empty}</p>
+            <button onClick={onEmptyAction} className="px-5 text-[14px] font-semibold" style={{ ...display, height: 44, background: T.cta, color: T.inverse, borderRadius: T.rPill }}>Find a game</button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function SideRail({ active, onNavigate, nextGame, nextGameImage, onOpenNextGame }) {
+  const { T, display, body } = useTheme();
+  const socialBadge = React.useContext(SocialBadgeContext);
+  const tabs = [
+    { key: "home", label: "Explore", icon: Compass },
+    { key: "favorites", label: "Favorites", icon: Heart },
+    { key: "schedule", label: "Schedule", icon: Calendar },
+    { key: "inbox", label: "Social", icon: Users },
+    { key: "profile", label: "Profile", icon: User },
+    { key: "settings", label: "Settings", icon: Settings },
+  ];
+  return (
+    <nav aria-label="Main" className="flex-shrink-0 h-full flex flex-col gap-1.5 overflow-y-auto" style={{ position: "relative", zIndex: 0, width: 232, background: T.panel, borderRight: `1px solid ${T.line}`, padding: "24px 14px" }}>
+      <SkinHeaderBand T={{ ...T, void: T.panel }} height={150} />
+      <div className="flex items-center gap-2.5" style={{ padding: "0 8px 18px" }}>
+        <img src={`${import.meta.env.BASE_URL}icon-192.png`} alt="" width={38} height={38} style={{ borderRadius: 10 }} />
+        <div className="text-[19px] font-bold leading-none" style={{ ...display, color: T.ash }}>Atlas</div>
+      </div>
+      {tabs.map((t) => {
+        const Icon = t.icon;
+        const on = active === t.key;
+        return (
+          <button key={t.key} onClick={() => onNavigate(t.key)} aria-current={on ? "page" : undefined} className="rail-item flex items-center gap-3 text-left text-[14px] flex-shrink-0" style={{ ...body, height: 44, padding: "0 12px", borderRadius: 10, background: on ? T.tint : undefined, color: on ? T.accent : T.ash, fontWeight: on ? 600 : 400, "--rail-hover": T.navActive }}>
+            <Icon size={18} strokeWidth={2} />
+            <span className="flex-1">{t.label}</span>
+            {t.key === "inbox" && socialBadge > 0 && (
+              <span aria-label={`${socialBadge} new`} className="flex items-center justify-center text-[11px] font-bold" style={{ minWidth: 20, height: 20, padding: "0 6px", borderRadius: 999, background: T.alert, color: T.inverse }}>{socialBadge > 9 ? "9+" : socialBadge}</span>
+            )}
+          </button>
+        );
+      })}
+      <div className="flex-1" style={{ minHeight: 20 }} />
+      {nextGame && <RailNextGame ev={nextGame} imageUrl={nextGameImage} onOpen={onOpenNextGame} />}
+    </nav>
+  );
+}
+
 function BottomNav({ active, onNavigate }) {
   const { T, display, body, mono } = useTheme();
+  const isDesktop = useIsDesktop();
   const socialBadge = React.useContext(SocialBadgeContext);
+  if (isDesktop) return null; // SideRail, in AppShell
   const tabs = [
     { key: "home", label: "Explore", icon: Compass },
     { key: "favorites", label: "Favorites", icon: Heart },
@@ -965,6 +1116,60 @@ function makePinIcon(color) {
 // marker, not worth wiring up to the theme for. Matches LIGHT_T.alert.
 const fieldPinIcon = makePinIcon("#BC3327");
 
+// Desktop Community Spotlight: the same ranked events as the phone
+// carousel, one at a time, banner beside the details.
+function DeskSpotlight({ events, fields, onOpenEvent }) {
+  const { T, display, body, mono } = useTheme();
+  const [i, setI] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const n = events.length;
+  useEffect(() => {
+    if (n < 2 || paused || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return undefined;
+    const id = setInterval(() => { if (document.visibilityState === "visible") setI((x) => (x + 1) % n); }, 6000);
+    return () => clearInterval(id);
+  }, [n, paused]);
+  if (n === 0) return null;
+  const at = i % n;
+  const ev = events[at];
+  const field = fields.find((f) => f.id === ev.fieldId);
+  const img = ev.imageUrl || field?.imageUrl;
+  const fill = deskFill(T);
+  const arrow = { width: 44, height: 44, borderRadius: 999, border: `1px solid ${fill.fg}`, color: fill.fg, background: "transparent" };
+  return (
+    <section aria-label="Community Spotlight" onMouseEnter={() => setPaused(true)} onMouseLeave={() => setPaused(false)} onFocus={() => setPaused(true)} onBlur={() => setPaused(false)} className="flex overflow-hidden mb-6" style={{ background: fill.bg, border: T.heroBorder, borderRadius: T.rHero, boxShadow: T.shadowLg, height: 224 }}>
+      <button onClick={() => onOpenEvent(ev)} aria-label={`Open ${ev.title}`} className="min-w-0" style={{ flex: "1.1 1 0", ...(img ? { backgroundImage: `url("${img}")`, backgroundSize: "cover", backgroundPosition: "center" } : heroStyle(null, ev.id)) }} />
+      <div className="min-w-0 px-6 py-5 flex flex-col justify-center" style={{ flex: "1 1 0" }}>
+        <div className="text-[11px] font-semibold flex items-center gap-1.5" style={{ ...mono, color: fill.fg, opacity: 0.8, letterSpacing: "0.06em" }}><Flame size={13} color={fill.fg} /> SPOTLIGHT{n > 1 ? ` · ${at + 1} OF ${n}` : ""}</div>
+        <div className="text-[21px] font-semibold leading-tight mt-2 line-clamp-2" style={{ ...display, color: fill.fg }}>{ev.title}</div>
+        <div className="text-[13px] mt-1 truncate" style={{ ...body, color: fill.fg, opacity: 0.85 }}>{[ev.fieldName, formatDate(ev.date, ev.endDate)].filter(Boolean).join(" · ")}</div>
+        <div className="flex items-center gap-2 mt-4">
+          <button onClick={() => onOpenEvent(ev)} className="px-5 text-[13px] font-semibold whitespace-nowrap" style={{ ...display, height: 44, background: fill.btnBg, color: fill.btnFg, borderRadius: T.rPill }}>View event</button>
+          {n > 1 && <>
+            <button aria-label="Previous" onClick={() => setI((at - 1 + n) % n)} className="flex items-center justify-center flex-shrink-0" style={arrow}><ChevronLeft size={18} /></button>
+            <button aria-label="Next" onClick={() => setI((at + 1) % n)} className="flex items-center justify-center flex-shrink-0" style={arrow}><ChevronRight size={18} /></button>
+          </>}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// Map tiles for every look. Dark looks used CARTO's dark tiles until CARTO
+// began requiring an API key (late Aug 2026) and stamping "API KEY REQUIRED"
+// across them. They now use the same OpenStreetMap tiles as Light, darkened
+// by .atlas-dark-tiles in index.css, so there's no key to manage.
+function MapTiles() {
+  const { T } = useTheme();
+  return (
+    <TileLayer
+      key={T.isDark ? "dark" : "light"}
+      url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+      attribution="&copy; OpenStreetMap contributors"
+      className={T.isDark ? "atlas-dark-tiles" : ""}
+    />
+  );
+}
+
 // Recenters the map whenever the set of visible pins changes (e.g. after a
 // search or category filter), instead of leaving the view stuck wherever it
 // started.
@@ -1003,10 +1208,7 @@ function FieldsMap({ fields, onOpenField, userLocation }) {
   return (
     <div className="mx-6 mb-4 h-72 overflow-hidden" style={{ borderRadius: 6, border: `1px solid ${T.line}` }}>
       <MapContainer center={center} zoom={9} style={{ width: "100%", height: "100%", background: T.void }} zoomControl={false} markerZoomAnimation={false}>
-        <TileLayer
-          url={T.isDark ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png" : "https://tile.openstreetmap.org/{z}/{x}/{y}.png"}
-          attribution={T.isDark ? "&copy; OpenStreetMap contributors &copy; CARTO" : "&copy; OpenStreetMap contributors"}
-        />
+        <MapTiles />
         <FitToPins points={pins} />
         <MarkerClusterGroup chunkedLoading spiderfyOnMaxZoom={false} showCoverageOnHover={false} maxClusterRadius={60}>
           {pins.map((f) => (
@@ -1020,6 +1222,47 @@ function FieldsMap({ fields, onOpenField, userLocation }) {
         </MarkerClusterGroup>
       </MapContainer>
     </div>
+  );
+}
+
+// ── Desktop Explore map (2026-12-27) ──
+// Fills its panel and stays put while the player browses: it only refits
+// when the set of pins to fit changes, never on hover. The hovered/picked
+// field's pin is drawn outside the clusters so it always shows.
+const fieldPinActiveIcon = makePinIcon("#1554B8");
+function MapFit({ points }) {
+  const map = useMap();
+  const key = points.map((p) => p.id).sort().join("|");
+  useEffect(() => {
+    if (points.length === 1) map.setView([points[0].lat, points[0].lng], 10, { animate: false });
+    else if (points.length > 1) map.fitBounds(points.map((p) => [p.lat, p.lng]), { padding: [50, 50], maxZoom: 11, animate: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, map]);
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const ro = new ResizeObserver(() => map.invalidateSize());
+    ro.observe(map.getContainer());
+    return () => ro.disconnect();
+  }, [map]);
+  return null;
+}
+function ExploreMap({ fields, fitFields, userLocation, active, onPick }) {
+  const { T, body } = useTheme();
+  const located = (f) => typeof f.lat === "number" && typeof f.lng === "number";
+  const pins = fields.filter(located);
+  const fit = fitFields.filter(located);
+  const center = userLocation ? [userLocation.lat, userLocation.lng] : pins.length ? [pins[0].lat, pins[0].lng] : [43.3, -84.5];
+  return (
+    <MapContainer center={center} zoom={7} style={{ width: "100%", height: "100%", background: T.panelAlt }} markerZoomAnimation={false}>
+      <MapTiles />
+      <MapFit points={fit.length ? fit : pins} />
+      <MarkerClusterGroup chunkedLoading spiderfyOnMaxZoom={false} showCoverageOnHover={false} maxClusterRadius={50}>
+        {pins.map((f) => (
+          <Marker key={f.id} position={[f.lat, f.lng]} icon={fieldPinIcon} title={f.name} eventHandlers={{ click: () => onPick(f) }} />
+        ))}
+      </MarkerClusterGroup>
+      {active && located(active) && <Marker position={[active.lat, active.lng]} icon={fieldPinActiveIcon} zIndexOffset={1000} interactive={false} />}
+    </MapContainer>
   );
 }
 
@@ -1067,7 +1310,8 @@ function ChronoGrid({ items }) {
 // rules / chrono cards below (which fall back to DEMO placeholders) don't
 // apply — only its add-ons list is shown. A Major's own chrono limits
 // (event.chrono) show on the event page itself, above this.
-function FieldFacts({ field, rentalPick, rentalsOnly = false }) {
+// only: "facts" | "rentals" shows just that half (desktop event page).
+function FieldFacts({ field, rentalPick, rentalsOnly = false, only = null }) {
   const { T, display, body, mono } = useTheme();
   const hasRealAmenities = Array.isArray(field?.amenities) && field.amenities.length > 0;
   const hasRealRules = Array.isArray(field?.rules) && field.rules.length > 0;
@@ -1089,7 +1333,7 @@ function FieldFacts({ field, rentalPick, rentalsOnly = false }) {
 
   return (
     <>
-      {!rentalsOnly && (
+      {!rentalsOnly && only !== "rentals" && (
       <>
       <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
         <div className="flex items-center justify-between mb-2">
@@ -1156,7 +1400,7 @@ function FieldFacts({ field, rentalPick, rentalsOnly = false }) {
       </>
       )}
 
-      {Array.isArray(field?.rentals) && field.rentals.length > 0 && (() => {
+      {only !== "facts" && Array.isArray(field?.rentals) && field.rentals.length > 0 && (() => {
         const pickable = new Set((rentalPick?.options || []).map((o) => o.id));
         const canPick = pickable.size > 0;
         return (
@@ -1318,10 +1562,7 @@ function LocationCard({ label, name, claimed, address, lat, lng, phone }) {
             doubleClickZoom={false}
             touchZoom={false}
           >
-            <TileLayer
-              url={T.isDark ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png" : "https://tile.openstreetmap.org/{z}/{x}/{y}.png"}
-              attribution={T.isDark ? "&copy; OpenStreetMap contributors &copy; CARTO" : "&copy; OpenStreetMap contributors"}
-            />
+            <MapTiles />
             <Marker position={[lat, lng]} icon={fieldPinIcon} />
           </MapContainer>
         </div>
@@ -1430,6 +1671,15 @@ function HomeScreen({
   sortBy, setSortBy,
 }) {
   const { T, display, body, mono, theme } = useTheme();
+  const isDesktop = useIsDesktop();
+  // Desktop map: open by default when there's room for it beside the list;
+  // the player's own choice is remembered on this device.
+  const roomyMap = useMedia("(min-width: 1280px)");
+  const [mapChoice, setMapChoice] = useState(() => { try { return localStorage.getItem("atlas-desktop-map"); } catch { return null; } });
+  const mapOpen = mapChoice ? mapChoice === "on" : roomyMap;
+  const toggleMap = (on) => { setMapChoice(on ? "on" : "off"); try { localStorage.setItem("atlas-desktop-map", on ? "on" : "off"); } catch { /* storage blocked */ } };
+  const [hoverFieldId, setHoverFieldId] = useState(null);
+  const [pickedFieldId, setPickedFieldId] = useState(null);
 
   // Pull-to-refresh. Fields/events are already live via Firestore listeners
   // — nothing here is genuinely stale — so this is honestly about the
@@ -1498,7 +1748,7 @@ function HomeScreen({
   };
 
   useEffect(() => {
-    if (viewMode === "map" || stateDetectAttempted) return;
+    if ((viewMode === "map" && !isDesktop) || stateDetectAttempted) return;
     setStateDetectAttempted(true);
     if (userLocation) {
       reverseGeocodeState(userLocation).then((name) => {
@@ -1521,7 +1771,7 @@ function HomeScreen({
     } else {
       setSelectedState("Michigan");
     }
-  }, [viewMode, stateDetectAttempted, userLocation]);
+  }, [viewMode, stateDetectAttempted, userLocation, isDesktop]);
 
   const today = localDateStr();
   const isLiveToday = (ev) => ev.date <= today && (ev.endDate || ev.date) >= today;
@@ -1532,7 +1782,6 @@ function HomeScreen({
   // never actually booked, and the check-in scanner would correctly
   // reject a QR code generated for one, since there's no real booking to
   // check in against.
-  const myEventBookingIds = myBookings.map((b) => b.eventId);
   // Re-checked every minute so the card leaves on its own at the event's
   // end time (checkInCardEndMs) without a reload.
   const [cardNow, setCardNow] = useState(() => Date.now());
@@ -1540,13 +1789,7 @@ function HomeScreen({
     const id = setInterval(() => setCardNow(Date.now()), 60000);
     return () => clearInterval(id);
   }, []);
-  const cardStillOn = (e) => {
-    const endMs = checkInCardEndMs(e, e.isMajor ? e.venueState : stateFromCity(fields.find((f) => f.id === e.fieldId)?.city));
-    return endMs == null ? (e.endDate || e.date) >= today : cardNow < endMs;
-  };
-  const nextGame = events
-    .filter((e) => myEventBookingIds.includes(e.id) && !e.canceled && (e.endDate || e.date) >= today && cardStillOn(e))
-    .sort((a, b) => a.date.localeCompare(b.date))[0] || null;
+  const nextGame = findNextGame(events, myBookings, fields, cardNow);
   const nextGameIsToday = nextGame ? isLiveToday(nextGame) : false;
 
   const [showCheckIn, setShowCheckIn] = useState(false);
@@ -1717,8 +1960,7 @@ function HomeScreen({
   // what makes a field with zero scheduled events still show up here, in
   // the Fields list and on the Map, instead of only being reachable through
   // an event that happens to link to it.
-  const filteredFields = fields
-    .filter((f) => {
+  const fieldPasses = (f, ignoreState = viewMode === "map" && !isDesktop) => {
       // A relocated field has no location worth showing — its old address
       // is defunct, and surfacing it here would send someone toward a
       // place that no longer runs games. It's still reachable directly
@@ -1752,34 +1994,27 @@ function HomeScreen({
       // selected in the (hidden-while-on-map) dropdown. Every other filter
       // above (category, search, nearby, date/price) still applies to the
       // map exactly as before.
-      if (viewMode !== "map" && selectedState && stateNameFromCity(f.city) !== selectedState) return false;
+      if (!ignoreState && selectedState && stateNameFromCity(f.city) !== selectedState) return false;
       return true;
-    })
+  };
+  const filteredFields = fields
+    .filter((f) => fieldPasses(f))
     .sort((a, b) =>
       nearbyOnly ? (fieldDistance(a) ?? Infinity) - (fieldDistance(b) ?? Infinity) : a.name.localeCompare(b.name)
     );
 
-  return (
-    <div
-      ref={scrollRef}
-      onTouchStart={handleTouchStart}
-      onTouchMove={handleTouchMove}
-      onTouchEnd={handleTouchEnd}
-      className="h-full overflow-y-auto pb-24"
-      style={{ backgroundColor: T.void }}
-    >
-      {/* Positioned wrapper for the skin band. It must NOT be the scroller
-          itself: BottomNav is absolute, and a positioned scroller makes it
-          anchor to the scrolling content instead of the screen. */}
-      <div style={{ position: "relative", zIndex: 0 }}>
-      {/* Skins with a texture fade it in behind the greeting (z -1, under everything). */}
-      <SkinHeaderBand T={T} />
+  const hPull = (
+    <>
       <div
         className="flex items-center justify-center overflow-hidden"
         style={{ height: pullDistance, transition: refreshing ? "none" : "height 200ms ease-out" }}
       >
         <RefreshCw size={18} color={T.ashDim} className={refreshing ? "ptr-spin" : ""} style={{ transform: refreshing ? "none" : `rotate(${pullDistance * 3}deg)` }} />
       </div>
+    </>
+  );
+  const hGreeting = (
+    <>
       <div className="px-6 pt-2 pb-4 flex items-center justify-between">
         <div>
           <div className="text-[12px]" style={{ ...body, color: T.ashDim }}>{timeBasedGreeting()},</div>
@@ -1801,7 +2036,10 @@ function HomeScreen({
           )}
         </button>
       </div>
-
+    </>
+  );
+  const hYir = (
+    <>
       {isReviewWindow() && hasYearInReview(myBookings) && (
         <button
           onClick={onOpenYearInReview}
@@ -1815,9 +2053,10 @@ function HomeScreen({
           <ChevronRight size={16} color="#FFFFFF" />
         </button>
       )}
-
-      {ticketOffersSlot}
-
+    </>
+  );
+  const hNext = (
+    <>
       {nextGame ? (
         <div
           className="mx-6 p-4 mb-4"
@@ -1943,7 +2182,10 @@ function HomeScreen({
           </p>
         </div>
       )}
-
+    </>
+  );
+  const hSearch = (
+    <>
       <div className="mx-6 mb-4 flex items-center gap-2 px-4 py-3" style={{ background: T.panel, borderRadius: T.rPill, boxShadow: T.shadowMd }}>
         <Search size={16} color={T.ashFaint} />
         <input
@@ -1960,12 +2202,15 @@ function HomeScreen({
           )}
         </button>
       </div>
-
+    </>
+  );
+  const hFilters = (
+    <>
       {showFilters && (
         <div className="mx-6 mb-4 p-4 flex flex-col gap-4 overflow-hidden" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
           <div>
             <div className="text-[11px] font-semibold uppercase mb-2" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.04em" }}>Date Range</div>
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-2 lg:flex-row lg:[&>div]:flex-1">
               <div>
                 <label className="text-[10px] block mb-1" style={{ ...body, color: T.ashFaint }}>Start Date</label>
                 <input
@@ -2074,7 +2319,185 @@ function HomeScreen({
           </div>
         </div>
       )}
+    </>
+  );
+  const hLocErr = (
+    <>
+      {locationStatus === "error" && (
+        <div className="mx-6 mb-4 px-3 py-2" style={{ background: "rgba(240,85,74,0.1)", border: `1px solid ${T.alert}`, borderRadius: 4 }}>
+          <p className="text-[11px]" style={{ ...body, color: T.ashDim }}>
+            Couldn't get your location — check that location access is allowed for this site in your browser settings.
+          </p>
+        </div>
+      )}
+    </>
+  );
+  const hCats = (
+    <>
+      <div className="flex gap-2 px-6 mb-5 overflow-x-auto">
+        {cats.map((cat) => {
+          const Icon = cat.icon;
+          const active = activeCat === cat.key;
+          return (
+            <button
+              key={cat.key}
+              onClick={() => setActiveCat(cat.key)}
+              className="flex items-center gap-1.5 flex-shrink-0 px-3.5 py-2.5 transition-transform duration-100 active:scale-95"
+              style={{ background: active ? T.cta : T.panel, borderRadius: T.rPill, boxShadow: active ? "0 3px 10px -3px rgba(0,44,72,0.35)" : T.shadowSm }}
+            >
+              <Icon size={15} color={active ? T.inverse : T.ashDim} strokeWidth={1.9} />
+              <span className="text-[12px] font-medium" style={{ ...body, color: active ? T.inverse : T.ashDim }}>{cat.key}</span>
+            </button>
+          );
+        })}
+      </div>
+    </>
+  );
+  // ── Desktop (2026-12-27): list beside an always-on map ──
+  if (isDesktop) {
+    const showFields = viewMode === "fields";
+    const mapFields = fields.filter((f) => fieldPasses(f, true));
+    const fitFields = selectedState ? mapFields.filter((f) => stateNameFromCity(f.city) === selectedState) : [];
+    const activeMapField = fields.find((f) => f.id === (hoverFieldId || pickedFieldId)) || null;
+    const fieldNext = (f) => events.filter((e) => e.fieldId === f.id && !e.canceled && (e.endDate || e.date) >= today).sort((x, y) => x.date.localeCompare(y.date))[0];
+    const pill = (on) => ({ ...body, height: 44, borderRadius: T.rPill, border: on ? "1px solid transparent" : `1px solid ${T.line}`, background: on ? T.alert : T.panel, color: on ? T.inverse : T.ash });
+    return (
+      <div className="h-full flex" style={{ backgroundColor: T.void }}>
+        <div ref={scrollRef} className="flex-1 min-w-0 h-full overflow-y-auto">
+          <div className="px-7 pt-6 pb-8" style={{ position: "relative", zIndex: 0 }}>
+            <SkinHeaderBand T={T} />
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-3 mb-4">
+              <h1 className="text-[28px] font-semibold" style={{ ...display, color: T.ash, letterSpacing: "-0.02em" }}>Explore</h1>
+              <label className="flex items-center gap-2.5 px-5" style={{ flex: "1 1 240px", height: 48, background: T.panel, borderRadius: T.rPill, boxShadow: T.shadowMd }}>
+                <Search size={17} color={T.ashDim} />
+                <span className="sr-only">Search events and fields</span>
+                <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Where would you like to pew?" className="flex-1 min-w-0 text-[14px] bg-transparent outline-none" style={{ ...body, color: T.ash }} />
+              </label>
+              <div className="flex" role="group" aria-label="Show" style={{ background: T.panelAlt, borderRadius: T.rPill, padding: 3 }}>
+                {[["list", "Events"], ["fields", "Fields"]].map(([key, label]) => {
+                  const on = showFields === (key === "fields");
+                  return <button key={key} aria-pressed={on} onClick={() => setViewMode(key)} className="px-5 text-[13px] font-semibold" style={{ ...body, height: 42, background: on ? T.cta : "transparent", color: on ? T.inverse : T.ashDim, borderRadius: T.rPill }}>{label}</button>;
+                })}
+              </div>
+              {!mapOpen && <button onClick={() => toggleMap(true)} className="px-4 text-[13px] font-semibold flex items-center gap-2" style={pill(false)}><MapPin size={15} /> Show map</button>}
+            </div>
+            <div className="flex flex-wrap gap-2 mb-5">
+              {cats.map((cat) => {
+                const Icon = cat.icon;
+                const on = activeCat === cat.key;
+                return (
+                  <button key={cat.key} aria-pressed={on} onClick={() => setActiveCat(cat.key)} className="flex items-center gap-1 px-2.5 text-[13px] font-medium" style={{ ...body, height: 44, background: on ? T.cta : T.panel, color: on ? T.inverse : T.ashDim, borderRadius: T.rPill, boxShadow: T.shadowSm }}>
+                    <Icon size={14} strokeWidth={1.9} /> {cat.key}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="-mx-6">
+              {ticketOffersSlot}
+              {/* Game day only: the check-in card, so its QR is never out of
+                  reach on a big tablet. Other days it's in the side rail. */}
+              {nextGame && nextGameIsToday && hNext}
+              {hLocErr}
+            </div>
+            {!showFields && !eventsLoading && <DeskSpotlight events={spotlightEvents} fields={fields} onOpenEvent={onOpenEvent} />}
+            <div className="flex flex-wrap items-center gap-2 mb-4">
+              <h2 className="text-[18px] font-semibold flex-1" style={{ ...display, color: T.ash, minWidth: 130 }}>{showFields ? "All Fields" : "Events Feed"}</h2>
+              <button aria-pressed={activeTodayOnly} onClick={() => setActiveTodayOnly(!activeTodayOnly)} className="px-4 text-[13px] font-semibold" style={pill(activeTodayOnly)}>Active Today</button>
+              <select aria-label="State" value={selectedState || ""} onChange={(e) => setSelectedState(e.target.value)} className="px-4 text-[13px] font-medium outline-none" style={{ ...pill(false), colorScheme: T.isDark ? "dark" : "light" }}>
+                {!selectedState && <option value="">Detecting…</option>}
+                {Object.values(US_STATES).sort().map((name) => <option key={name} value={name}>{name}</option>)}
+              </select>
+              <button aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)} className="px-4 text-[13px] font-semibold flex items-center gap-2" style={{ ...pill(false), color: advancedFiltersActive ? T.accent : T.ash }}><SlidersHorizontal size={15} /> Filters{advancedFiltersActive ? " on" : ""}</button>
+            </div>
+            <div className="-mx-6">{hFilters}</div>
+            {showFields ? (
+              filteredFields.length === 0 ? (
+                <div className="text-[13px] py-10 text-center" style={{ ...body, color: T.ashFaint }}>
+                  {selectedState && !search.trim() && activeCat === "Featured" ? `No fields loaded for ${selectedState} yet.` : `No fields match "${search || activeCat}".`}
+                </div>
+              ) : (
+                <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))" }}>
+                  {filteredFields.map((f) => (
+                    <button key={f.id} onClick={() => onOpenField(f)} onMouseEnter={() => setHoverFieldId(f.id)} onMouseLeave={() => setHoverFieldId(null)} onFocus={() => setHoverFieldId(f.id)} onBlur={() => setHoverFieldId(null)}
+                      className="p-3 flex items-center gap-3 text-left" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: hoverFieldId === f.id ? `0 0 0 2px ${T.accent}` : T.shadowMd }}>
+                      <div className="w-16 h-16 flex-shrink-0" style={{ ...heroStyle(f.imageUrl, f.id), borderRadius: 10 }} />
+                      <div className="flex-1 min-w-0">
+                        <div className="text-[15px] font-semibold" style={{ ...display, color: T.ash }}>{f.name}<ClaimedBadge claimed={f.ownerId} size={14} /></div>
+                        <div className="text-[12px]" style={{ ...body, color: T.ashDim }}>{f.city}</div>
+                      </div>
+                      <ChevronRight size={16} color={T.ashFaint} />
+                    </button>
+                  ))}
+                </div>
+              )
+            ) : eventsLoading ? (
+              <div className="text-[13px] py-10 text-center" style={{ ...body, color: T.ashFaint }}>Loading events…</div>
+            ) : filteredEvents.length === 0 ? (
+              <div className="text-[13px] py-10 text-center" style={{ ...body, color: T.ashFaint }}>
+                {selectedState && !search.trim() && activeCat === "Featured" ? `No upcoming events in ${selectedState} yet. Pick another state, or check the map.` : `No events match "${search || activeCat}".`}
+              </div>
+            ) : (
+              <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(270px, 1fr))" }}>
+                {filteredEvents.map((ev) => {
+                  const pinId = ev.fieldId || ev.venueFieldId || null;
+                  return (
+                    <div key={ev.id} onMouseEnter={() => setHoverFieldId(pinId)} onMouseLeave={() => setHoverFieldId(null)} onFocus={() => setHoverFieldId(pinId)} onBlur={() => setHoverFieldId(null)} className="desk-event-card" style={{ borderRadius: T.rHero, "--hl": T.accent }}>
+                      <EventCard
+                        ev={ev}
+                        fallbackImageUrl={fields.find((f) => f.id === ev.fieldId)?.imageUrl}
+                        distanceMi={nearbyOnly ? eventDistance(ev) ?? undefined : undefined}
+                        claimed={!!fields.find((f) => f.id === ev.fieldId)?.ownerId}
+                        priceState={eventStateFor(ev, fields.find((f) => f.id === ev.fieldId))}
+                        onClick={() => onOpenEvent(ev)}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+        {mapOpen && (
+          <section aria-label="Map of fields" className="flex-shrink-0 h-full relative" style={{ width: "clamp(300px, 34%, 620px)", borderLeft: `1px solid ${T.line}`, zIndex: 0 }}>
+            <ExploreMap fields={mapFields} fitFields={fitFields} userLocation={userLocation} active={activeMapField} onPick={(f) => setPickedFieldId(f.id)} />
+            <button onClick={() => toggleMap(false)} className="absolute px-4 text-[13px] font-semibold" style={{ ...body, top: 20, right: 20, height: 44, zIndex: 1000, background: T.panel, color: T.ash, borderRadius: T.rPill, boxShadow: T.shadowFloat }}>Hide map</button>
+            {activeMapField && (
+              <div className="absolute p-4 flex items-center gap-3" style={{ left: 20, right: 20, bottom: 24, zIndex: 1000, background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowFloat }}>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[16px] font-semibold" style={{ ...display, color: T.ash }}>{activeMapField.name}<ClaimedBadge claimed={activeMapField.ownerId} size={14} /></div>
+                  <div className="text-[12px]" style={{ ...body, color: T.ashDim }}>{activeMapField.city}{fieldNext(activeMapField) ? ` · Next: ${formatDate(fieldNext(activeMapField).date)}` : ""}</div>
+                </div>
+                <button onClick={() => onOpenField(activeMapField)} className="px-5 text-[13px] font-semibold flex-shrink-0" style={{ ...display, height: 44, background: T.cta, color: T.inverse, borderRadius: T.rPill }}>View field</button>
+              </div>
+            )}
+          </section>
+        )}
+      </div>
+    );
+  }
 
+  return (
+    <div
+      ref={scrollRef}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+      className="h-full overflow-y-auto pb-24"
+      style={{ backgroundColor: T.void }}
+    >
+      {/* Positioned wrapper for the skin band. It must NOT be the scroller
+          itself: BottomNav is absolute, and a positioned scroller makes it
+          anchor to the scrolling content instead of the screen. */}
+      <div style={{ position: "relative", zIndex: 0 }}>
+      {/* Skins with a texture fade it in behind the greeting (z -1, under everything). */}
+      <SkinHeaderBand T={T} />
+      {hPull}
+      {hGreeting}
+      {hYir}
+      {ticketOffersSlot}
+      {hNext}
+      {hSearch}
+      {hFilters}
       <div className="mx-6 mb-2 flex items-center gap-2">
         <button
           onClick={() => setActiveTodayOnly(!activeTodayOnly)}
@@ -2115,37 +2538,11 @@ function HomeScreen({
           </button>
         </div>
       </div>
-
-      {locationStatus === "error" && (
-        <div className="mx-6 mb-4 px-3 py-2" style={{ background: "rgba(240,85,74,0.1)", border: `1px solid ${T.alert}`, borderRadius: 4 }}>
-          <p className="text-[11px]" style={{ ...body, color: T.ashDim }}>
-            Couldn't get your location — check that location access is allowed for this site in your browser settings.
-          </p>
-        </div>
-      )}
-
-      <div className="flex gap-2 px-6 mb-5 overflow-x-auto">
-        {cats.map((cat) => {
-          const Icon = cat.icon;
-          const active = activeCat === cat.key;
-          return (
-            <button
-              key={cat.key}
-              onClick={() => setActiveCat(cat.key)}
-              className="flex items-center gap-1.5 flex-shrink-0 px-3.5 py-2.5 transition-transform duration-100 active:scale-95"
-              style={{ background: active ? T.cta : T.panel, borderRadius: T.rPill, boxShadow: active ? "0 3px 10px -3px rgba(0,44,72,0.35)" : T.shadowSm }}
-            >
-              <Icon size={15} color={active ? T.inverse : T.ashDim} strokeWidth={1.9} />
-              <span className="text-[12px] font-medium" style={{ ...body, color: active ? T.inverse : T.ashDim }}>{cat.key}</span>
-            </button>
-          );
-        })}
-      </div>
-
+      {hLocErr}
+      {hCats}
       {viewMode === "list" && !eventsLoading && (
         <CommunitySpotlight events={spotlightEvents} fields={fields} onOpenEvent={onOpenEvent} />
       )}
-
       <div className="px-6 flex items-center justify-between mb-3">
         <span className="text-[15px] font-semibold" style={{ ...display, color: T.ash }}>
           {viewMode === "map" ? "Fields on Map" : viewMode === "fields" ? "All Fields" : "Events Feed"}
@@ -2166,7 +2563,6 @@ function HomeScreen({
           </select>
         )}
       </div>
-
       {viewMode === "map" ? (
         <FieldsMap fields={filteredFields} onOpenField={onOpenField} userLocation={userLocation} />
       ) : viewMode === "fields" ? (
@@ -2496,8 +2892,12 @@ function ImageViewer({ src, alt = "", onClose, children = null }) {
 function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favorited, onToggleFavorite, user, profile, signature, signWaiver, dependents = [], signedDependentIds = [], signedAbsentDependentIds = [],
   venueSignature = null, signedVenueDependentIds = [], signAbsentAck,
   myBooking, myBookingLoading, whosGoing, whosGoingLoading, whosInterested, whosInterestedLoading, bookEvent, cancelBooking, createBookingCheckout,
-  fieldVouchers, redeemVoucher, teamTicketsSlot = null, venueField = null }) {
+  fieldVouchers, redeemVoucher, teamTicketsSlot = null, venueField = null, embedded = false }) {
   const { T, display, body, mono, theme } = useTheme();
+  // embedded = shown beside the Schedule list on desktop.
+  const isDesktop = useIsDesktop();
+  const roomy = useMedia(DESKTOP_SPLIT_QUERY);
+  const wide = embedded ? roomy : isDesktop;
   const statusLabel = field ? STATUS_LABEL[field.status] : null;
   // Major event rules + links (2026-12-07, scope: claude/atlas-major-event-rules-links-scope.md).
   // Field rules show too when the venue is a claimed Atlas field the event is
@@ -3360,67 +3760,8 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     }
   };
 
-  return (
-    <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
-      {mapViewerOpen && mapSets.length > 0 && (
-        <MapViewer sets={mapSets} onClose={() => setMapViewerOpen(false)} />
-      )}
-      {heroViewerOpen && heroImageUrl && (
-        <ImageViewer src={heroImageUrl} alt={ev.title || "Event banner"} onClose={() => setHeroViewerOpen(false)} />
-      )}
-      <div className="flex-1 overflow-y-auto pb-24">
-        <div className="h-60 relative" style={heroStyle(ev.imageUrl || field?.imageUrl, ev.id || ev.title)}>
-          {heroImageUrl && (
-            <button
-              onClick={() => setHeroViewerOpen(true)}
-              aria-label="View banner full size"
-              className="absolute inset-0 w-full h-full"
-              style={{ background: "transparent", cursor: "zoom-in" }}
-            />
-          )}
-          {T.heroMotif === "radar" && (
-            // Night Ops radar motif — dark mode only, matches the concept
-            // artboard's Event Detail hero. Purely decorative.
-            <svg width="300" height="300" viewBox="0 0 300 300" style={{ position: "absolute", left: "50%", top: -20, transform: "translateX(-50%)", opacity: 0.3, pointerEvents: "none" }}>
-              <circle cx="150" cy="150" r="140" stroke={T.motifColor} strokeWidth="1" strokeDasharray="2 7" fill="none" />
-              <circle cx="150" cy="150" r="98" stroke={T.motifColor} strokeWidth="1" strokeDasharray="2 7" fill="none" opacity="0.7" />
-              <circle cx="150" cy="150" r="56" stroke={T.motifColor} strokeWidth="1" fill="none" opacity="0.5" />
-            </svg>
-          )}
-          <div className="absolute top-0 left-0 right-0 flex items-center justify-between px-5 pt-3">
-            <button onClick={onBack} className="w-9 h-9 flex items-center justify-center" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
-              <ChevronLeft color={T.ash} size={19} />
-            </button>
-            <div className="flex gap-2">
-              <button onClick={onToggleFavorite} className="w-9 h-9 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
-                <Heart size={17} color={favorited ? T.alert : T.ash} fill={favorited ? T.alert : "none"} />
-              </button>
-              <button onClick={handleShare} className="w-9 h-9 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
-                {shareState === "copied" ? <Check size={17} color={T.good} /> : <Share2 size={16} color={T.ash} />}
-              </button>
-            </div>
-          </div>
-          {heroImageUrl && (
-            <div className="absolute bottom-4 right-5 w-8 h-8 flex items-center justify-center pointer-events-none" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill }}>
-              <Maximize2 size={14} color={T.ash} />
-            </div>
-          )}
-          <div className={`absolute bottom-4 left-5 ${heroImageUrl ? "right-16" : "right-5"} pointer-events-none`}>
-            <div className="flex gap-2 mb-2">
-              {eventTypeTag(ev.type) && <Tag>{eventTypeTag(ev.type)}</Tag>}
-              {(ev.isMajor || ev.showMajorTag) && <Tag>MAJOR</Tag>}
-              {statusLabel && <Tag tone="live">{statusLabel}</Tag>}
-            </div>
-            <div
-              className="text-[24px] font-semibold"
-              style={{ ...display, color: "#FFFFFF", textShadow: "0 1px 4px rgba(0,0,0,0.65)", WebkitTextStroke: "0.4px rgba(0,0,0,0.35)" }}
-            >
-              {ev.title}
-            </div>
-          </div>
-        </div>
-
-        <div className="px-5 mt-4 flex flex-col gap-3">
+  const eSales = (
+    <>
           {salesCutLabel && !bookingClosed && !ev.canceled && (
             salesCutPassed ? (
               <div className="p-4" style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: 6 }}>
@@ -3436,6 +3777,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </div>
             )
           )}
+    </>
+  );
+  const eCapacity = (
+    <>
           {capacityReached && (
             <div className="p-4" style={{ background: "rgba(21,84,184,0.08)", border: `1px solid ${T.accent}`, borderRadius: 6 }}>
               <div className="text-[13px] font-semibold mb-1" style={{ ...display, color: T.accent }}>Event capacity reached</div>
@@ -3444,6 +3789,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </p>
             </div>
           )}
+    </>
+  );
+  const eOpen = (
+    <>
           {awaitingPayoutSetup ? (
             <div className="p-4" style={{ background: "rgba(21,84,184,0.08)", border: `1px solid ${T.accent}`, borderRadius: 6 }}>
               <p className="text-[13px] font-medium" style={{ ...body, color: T.accent }}>
@@ -3466,19 +3815,30 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </div>
             )
           )}
+    </>
+  );
+  const eCanceled = (
+    <>
           {ev.canceled && (
             <div className="p-4" style={{ background: "rgba(188,51,39,0.1)", border: `1px solid ${T.alert}`, borderRadius: 6 }}>
               <div className="text-[13px] font-semibold mb-1" style={{ ...display, color: T.alert }}>This event has been canceled</div>
               <p className="text-[12px] leading-relaxed" style={{ ...body, color: T.ashDim }}>The field owner has canceled this event. If you had reserved or were interested, no action is needed on your end.</p>
             </div>
           )}
+    </>
+  );
+  const eStatus = (
+    <>
           {statusLabel && field?.notes && (
             <div className="p-4" style={{ background: "rgba(240,85,74,0.1)", border: `1px solid ${T.alert}`, borderRadius: 6 }}>
               <div className="text-[12px] font-semibold mb-1" style={{ ...display, color: T.alert }}>{statusLabel}</div>
               <p className="text-[12px] leading-relaxed" style={{ ...body, color: T.ashDim }}>{field.notes}</p>
             </div>
           )}
-
+    </>
+  );
+  const eWhen = (
+    <>
           <div className="p-4 flex flex-col gap-3" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
             <div className="flex gap-3 items-start">
               <Calendar size={17} color={T.ashDim} className="mt-0.5" />
@@ -3514,7 +3874,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </>
             )}
           </div>
-
+    </>
+  );
+  const eOrganizer = (
+    <>
           {(ev.hostName || eventLinkPills.length > 0) && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Organizer</Eyebrow>
@@ -3532,16 +3895,25 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               )}
             </div>
           )}
-
+    </>
+  );
+  const eDetails = (
+    <>
           {ev.description && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Event Details</Eyebrow>
               <p className="text-[13px] leading-relaxed" style={{ ...body, color: T.ashDim }}>{ev.description}</p>
             </div>
           )}
-
+    </>
+  );
+  const eMap = (
+    <>
           <MapCard sets={mapSets} onOpen={() => setMapViewerOpen(true)} />
-
+    </>
+  );
+  const eYouth = (
+    <>
           {/* A field event shows this inside FieldFacts below; a Major has no field. */}
           {ev.isMajor && youthRulesSummary(youth) && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
@@ -3549,16 +3921,25 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               <div className="text-[13px]" style={{ ...body, color: T.ash }}>{youthRulesSummary(youth)}</div>
             </div>
           )}
-
+    </>
+  );
+  const ePacking = (
+    <>
           {/* Packing List (Majors, 2026-11-28): public preview before booking, the player's own checklist after. */}
           {ev.isMajor && hasPackingList(ev) && !ev.canceled && (
             myBooking && user
               ? <PackingListCard ev={ev} list={ev.packingList} user={user} myBooking={myBooking} />
               : <PackingListPreview list={ev.packingList} />
           )}
-
+    </>
+  );
+  const eSchedule = (
+    <>
           <ScheduleSection ev={ev} Eyebrow={Eyebrow} />
-
+    </>
+  );
+  const eRules = (
+    <>
           {majorRules.length > 0 && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Event Rules</Eyebrow>
@@ -3570,7 +3951,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </ul>
             </div>
           )}
-
+    </>
+  );
+  const eVenueRules = (
+    <>
           {venueRules.length > 0 && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Field Rules · {venueField.name}</Eyebrow>
@@ -3579,14 +3963,20 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </ul>
             </div>
           )}
-
+    </>
+  );
+  const eChrono = (
+    <>
           {(majorChrono.length > 0 || venueChrono.length > 0) && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>{majorChrono.length > 0 ? "Chrono Limits" : `Chrono Limits · ${venueField.name}`}</Eyebrow>
               <ChronoGrid items={majorChrono.length > 0 ? majorChrono : venueChrono} />
             </div>
           )}
-
+    </>
+  );
+  const eLocation = (
+    <>
           <LocationCard
             label="Event Location"
             name={ev.venueName || field?.name}
@@ -3602,7 +3992,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             lat={typeof ev.lat === "number" ? ev.lat : field?.lat}
             lng={typeof ev.lng === "number" ? ev.lng : field?.lng}
           />
-
+    </>
+  );
+  const eGoing = (
+    <>
           {!whosGoingLoading && whosGoingEntries.length > 0 && (
             <button onClick={() => setShowAttendees(true)} className="p-4 text-left w-full" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Who's Going ({whosGoingEntries.length})</Eyebrow>
@@ -3624,7 +4017,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </div>
             </button>
           )}
-
+    </>
+  );
+  const bGroups = (
+    <>
           {!ticketMode && activeGroups.length > 0 && !myBooking && !salesClosed && !ev.canceled && activeGroups.map((g) => (
             <div key={g.id} className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, outline: missingGroup?.id === g.id ? `1.5px solid ${T.accent}` : "none", outlineOffset: -1 }}>
               <Eyebrow>{groupTitle(g)}{g.required ? "" : " (optional)"}</Eyebrow>
@@ -3656,7 +4052,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               )}
             </div>
           ))}
-
+    </>
+  );
+  const bPrice = (
+    <>
           {priceOptions?.choices?.length > 0 && !myBooking && !salesClosed && !ev.canceled && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, outline: choiceMissing ? `1.5px solid ${T.accent}` : "none", outlineOffset: -1 }}>
               <Eyebrow>{priceOptions.label}{priceOptions.required ? "" : " (optional)"}</Eyebrow>
@@ -3681,7 +4080,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               )}
             </div>
           )}
-
+    </>
+  );
+  const bAttending = (
+    <>
           {dependents.length > 0 && !myBooking && !salesClosed && !ev.canceled && !fieldUnclaimed && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Who's attending?</Eyebrow>
@@ -3797,7 +4199,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               )}
             </div>
           )}
-
+    </>
+  );
+  const bTickets = (
+    <>
           {ticketMode && user && !myBooking && !salesClosed && !ev.canceled && !checkoutOpenedInfo && ticketViews.map((v) => (
             <TicketCard
               key={v.key}
@@ -3848,7 +4253,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               disabled={bookingBusy}
             />
           ))}
-
+    </>
+  );
+  const bCode = (
+    <>
           {ticketMode && user && !myBooking && !salesClosed && !ev.canceled && !checkoutOpenedInfo && ticketViews.length > 0 && orderTicketsCents + orderAddonsCents + orderDiscountCents > 0 && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Discount code</Eyebrow>
@@ -3882,7 +4290,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               )}
             </div>
           )}
-
+    </>
+  );
+  const bRulesAgree = (
+    <>
           {ticketMode && user && !myBooking && !salesClosed && !ev.canceled && !checkoutOpenedInfo && ticketViews.length > 0 && majorRules.length > 0 && (
             <button id="checkout-rules-agree" onClick={() => setRulesAgreed((x) => !x)} disabled={bookingBusy}
               className="w-full p-4 flex items-start gap-3 text-left"
@@ -3895,11 +4306,17 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </div>
             </button>
           )}
-
+    </>
+  );
+  const bAnswers = (
+    <>
           {ev.isMajor && myBooking && user && !ev.canceled && (
             <MyAnswersCard ev={ev} user={user} dependents={dependents} salesClosed={salesCutPassed} eventOver={bookingClosed} organizerName={ev.hostName} />
           )}
-
+    </>
+  );
+  const bCheckIn = (
+    <>
           {myBooking && myBookingCode && !isPast && !ev.canceled && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Check-in Code</Eyebrow>
@@ -3913,7 +4330,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </p>
             </div>
           )}
-
+    </>
+  );
+  const bParty = (
+    <>
           {(myBooking?.attendees?.length > 1 || (myBooking?.guardianPlaying === false && myBooking?.attendees?.length > 0)) && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>{myBooking.guardianPlaying === false ? `Booked For (${myBooking.attendees.length})` : `Your Party (${myBooking.attendees.length})`}</Eyebrow>
@@ -3931,7 +4351,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </p>
             </div>
           )}
-
+    </>
+  );
+  const bVoucher = (
+    <>
           {bestFieldVoucher && !myBooking && !salesClosed && !ev.canceled && (entryPriceCents > 0 || choiceMissing) && (
             voucherCoversCost ? (
               // A toggle, not a second action button — applying the
@@ -3974,7 +4397,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </div>
             )
           )}
-
+    </>
+  );
+  const bWaiverDue = (
+    <>
           {needsWaiverAfterBooking && (
             <div className="p-3" style={{ background: T.panel, border: `1px solid ${T.alert}`, borderRadius: 6 }}>
               <div className="flex items-center gap-2 mb-1">
@@ -3997,7 +4423,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </button>
             </div>
           )}
-
+    </>
+  );
+  const bWaiver = (
+    <>
           {(ev.waiver || venueWaiverOn) && !needsWaiverAfterBooking && (
             (!venueWaiverOn || venueSignature) && (!ev.waiver || signature) ? (
               <div className="p-3 flex items-center gap-2" style={{ background: "rgba(52,211,153,0.08)", border: `1px solid ${T.good}`, borderRadius: 6 }}>
@@ -4017,16 +4446,25 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </div>
             )
           )}
-
+    </>
+  );
+  const bTeam = (
+    <>
           {teamTicketsSlot}
-
+    </>
+  );
+  const eAbout = (
+    <>
           {field?.about && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>About {field.name}</Eyebrow>
               <p className="text-[13px] leading-relaxed" style={{ ...body, color: T.ashDim }}>{field.about}</p>
             </div>
           )}
-
+    </>
+  );
+  const ePatch = (
+    <>
           {ev.checkInPatch?.imageUrl && (
             <div className="p-4 flex items-center gap-3" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <button onClick={() => setShowPatchViewer(true)} className="w-14 h-14 flex-shrink-0 flex items-center justify-center overflow-hidden" style={{ background: T.panelAlt, borderRadius: T.rPill }}>
@@ -4039,7 +4477,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </div>
             </div>
           )}
-
+    </>
+  );
+  const eFacts = (
+    <>
           {/* DEMO/PLACEHOLDER DATA — not scraped or owner-provided yet.
               Kept here for showcase purposes per explicit request; swap for
               real field-owner-entered data once that flow exists. */}
@@ -4053,11 +4494,17 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               onSetQty: setRentalCount,
             }}
           />
-
+    </>
+  );
+  const bSkins = (
+    <>
           {skinAddonOn && !fieldUnclaimed && !checkoutOpenedInfo && user && (
             <SkinAddonPanel owned={ownedSkinsHere} value={skinPick} onChange={setSkinPick} />
           )}
-
+    </>
+  );
+  const eSource = (
+    <>
           {ev.sourceUrl && (
             <a
               href={ev.sourceUrl}
@@ -4070,10 +4517,77 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               <ArrowRight size={16} color={T.ashDim} />
             </a>
           )}
+    </>
+  );
+  const eHero = (
+        <div className={wide ? "relative overflow-hidden" : "h-60 relative"} style={{ ...heroStyle(ev.imageUrl || field?.imageUrl, ev.id || ev.title), ...(wide ? { height: 300, borderRadius: T.rHero } : {}) }}>
+          {heroImageUrl && (
+            <button
+              onClick={() => setHeroViewerOpen(true)}
+              aria-label="View banner full size"
+              className="absolute inset-0 w-full h-full"
+              style={{ background: "transparent", cursor: "zoom-in" }}
+            />
+          )}
+          {T.heroMotif === "radar" && (
+            // Night Ops radar motif — dark mode only, matches the concept
+            // artboard's Event Detail hero. Purely decorative.
+            <svg width="300" height="300" viewBox="0 0 300 300" style={{ position: "absolute", left: "50%", top: -20, transform: "translateX(-50%)", opacity: 0.3, pointerEvents: "none" }}>
+              <circle cx="150" cy="150" r="140" stroke={T.motifColor} strokeWidth="1" strokeDasharray="2 7" fill="none" />
+              <circle cx="150" cy="150" r="98" stroke={T.motifColor} strokeWidth="1" strokeDasharray="2 7" fill="none" opacity="0.7" />
+              <circle cx="150" cy="150" r="56" stroke={T.motifColor} strokeWidth="1" fill="none" opacity="0.5" />
+            </svg>
+          )}
+          {!wide && <div className="absolute top-0 left-0 right-0 flex items-center justify-between px-5 pt-3">
+            <button onClick={onBack} className={`w-9 h-9 flex items-center justify-center ${embedded ? "invisible" : ""}`} style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
+              <ChevronLeft color={T.ash} size={19} />
+            </button>
+            <div className="flex gap-2">
+              <button onClick={onToggleFavorite} className="w-9 h-9 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
+                <Heart size={17} color={favorited ? T.alert : T.ash} fill={favorited ? T.alert : "none"} />
+              </button>
+              <button onClick={handleShare} className="w-9 h-9 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
+                {shareState === "copied" ? <Check size={17} color={T.good} /> : <Share2 size={16} color={T.ash} />}
+              </button>
+            </div>
+          </div>}
+          {heroImageUrl && (
+            <div className="absolute bottom-4 right-5 w-8 h-8 flex items-center justify-center pointer-events-none" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill }}>
+              <Maximize2 size={14} color={T.ash} />
+            </div>
+          )}
+          <div className={`absolute bottom-4 left-5 ${heroImageUrl ? "right-16" : "right-5"} pointer-events-none`}>
+            <div className="flex gap-2 mb-2">
+              {eventTypeTag(ev.type) && <Tag>{eventTypeTag(ev.type)}</Tag>}
+              {(ev.isMajor || ev.showMajorTag) && <Tag>MAJOR</Tag>}
+              {statusLabel && <Tag tone="live">{statusLabel}</Tag>}
+            </div>
+            <div
+              className="text-[24px] font-semibold"
+              style={{ ...display, color: "#FFFFFF", textShadow: "0 1px 4px rgba(0,0,0,0.65)", WebkitTextStroke: "0.4px rgba(0,0,0,0.35)" }}
+            >
+              {ev.title}
+            </div>
+          </div>
         </div>
-      </div>
-
-      <div className="absolute bottom-4 left-4 right-4 px-5 py-3 flex items-center justify-between" style={{ background: T.glassFill, backdropFilter: T.glassBlur, WebkitBackdropFilter: T.glassBlur, border: T.glassBorder, borderRadius: T.rFloat, boxShadow: T.shadowFloat, zIndex: 1000 }}>
+  );
+  const eViewers = (
+    <>
+      {mapViewerOpen && mapSets.length > 0 && (
+        <MapViewer sets={mapSets} onClose={() => setMapViewerOpen(false)} />
+      )}
+      {heroViewerOpen && heroImageUrl && (
+        <ImageViewer src={heroImageUrl} alt={ev.title || "Event banner"} onClose={() => setHeroViewerOpen(false)} />
+      )}
+    </>
+  );
+  const eBar = (
+      <div
+        className={wide ? "px-5 py-4 flex items-center justify-between gap-3 flex-shrink-0" : "absolute bottom-4 left-4 right-4 px-5 py-3 flex items-center justify-between"}
+        style={wide
+          ? { background: T.panel, borderRadius: T.rHero, boxShadow: T.shadowLg, border: T.heroBorder }
+          : { background: T.glassFill, backdropFilter: T.glassBlur, WebkitBackdropFilter: T.glassBlur, border: T.glassBorder, borderRadius: T.rFloat, boxShadow: T.shadowFloat, zIndex: 1000 }}
+      >
         <div>
           {fieldUnclaimed ? (
             <>
@@ -4217,13 +4731,16 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           </button>
         )}
       </div>
+  );
+  const eBarNotes = (
+    <>
       {bookingError && (
-        <div className="absolute bottom-20 left-0 right-0 px-5">
+        <div className={wide ? "flex-shrink-0 mb-2" : "absolute bottom-20 left-0 right-0 px-5"}>
           <p className="text-[12px] text-center py-2" style={{ ...body, color: T.alert, background: T.panel, borderRadius: 4, border: `1px solid ${T.alert}` }}>{bookingError}</p>
         </div>
       )}
       {checkoutOpenedInfo && !myBooking && (
-        <div className="absolute bottom-20 left-0 right-0 px-5">
+        <div className={wide ? "flex-shrink-0 mb-2" : "absolute bottom-20 left-0 right-0 px-5"}>
           <p className="text-[12px] text-center py-2 px-2" style={{ ...body, color: T.ash, background: T.panel, borderRadius: 4, border: `1px solid ${T.line}` }}>
             {paymentTabOpened
               ? "Complete your payment in the new tab — this page will update on its own once it's confirmed."
@@ -4238,7 +4755,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           </button>
         </div>
       )}
-
+    </>
+  );
+  const eOverlays = (
+    <>
       {showWaiver && currentWaiver && (
         <div
           onClick={() => !signing && setShowWaiver(false)}
@@ -4333,7 +4853,6 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           </div>
         </div>
       )}
-
       {showAttendees && (
         <div
           onClick={() => setShowAttendees(false)}
@@ -4403,7 +4922,6 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           </div>
         </div>
       )}
-
       {showPatchViewer && ev.checkInPatch?.imageUrl && (
         <div
           onClick={() => setShowPatchViewer(false)}
@@ -4428,6 +4946,122 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           </div>
         </div>
       )}
+    </>
+  );
+  // Desktop (2026-12-27): the event on the left, everything to do with the
+  // booking on the right, with the price and Reserve button always in view.
+  // Same blocks as the phone page below, so both always offer the same things.
+  if (wide) {
+    const facts = ev.isMajor ? null : <FieldFacts field={field} only="facts" />;
+    return (
+      <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+        {eViewers}
+        <DeskTopBar onBack={embedded ? null : onBack} backLabel="Back" favorited={favorited} onToggleFavorite={onToggleFavorite} onShare={handleShare} shareState={shareState} title={embedded ? null : ev.title} />
+        <div className="flex-1 min-h-0 flex">
+          <div className="flex-1 min-w-0 overflow-y-auto pl-7 pr-3 pb-8">
+            {ev.isMajor && heroImageUrl ? (
+              // A Major's banner usually has its own title art, so the title
+              // sits beside it instead of on top.
+              <div className="flex flex-wrap overflow-hidden" style={{ background: deskFill(T).bg, border: T.heroBorder, borderRadius: T.rHero, boxShadow: T.shadowLg }}>
+                <button onClick={() => setHeroViewerOpen(true)} aria-label="View banner full size" className="relative min-w-0" style={{ flex: "1.15 1 380px", minHeight: 280, cursor: "zoom-in", backgroundImage: `url("${heroImageUrl}")`, backgroundSize: "cover", backgroundPosition: "center" }} />
+                <div className="min-w-0 p-6 flex flex-col justify-center" style={{ flex: "1 1 280px" }}>
+                  <div className="flex flex-wrap gap-2 mb-3">
+                    <Tag tone="accentOnFill">MAJOR</Tag>
+                    {statusLabel && <Tag tone="live">{statusLabel}</Tag>}
+                  </div>
+                  <h1 className="text-[28px] font-semibold leading-tight" style={{ ...display, color: deskFill(T).fg, letterSpacing: "-0.02em" }}>{ev.title}</h1>
+                  <div className="text-[14px] leading-relaxed mt-2" style={{ ...body, color: deskFill(T).fg, opacity: 0.85 }}>
+                    <div>{formatDate(ev.date, ev.endDate)}{ev.startTime ? ` · ${formatTimeStr(ev.startTime)}` : ""}</div>
+                    <div>{[ev.venueName || ev.fieldName, ev.venueCity, ev.venueState].filter(Boolean).join(", ")}</div>
+                    {ev.hostName && <div>Hosted by {ev.hostName}</div>}
+                  </div>
+                </div>
+              </div>
+            ) : eHero}
+            <div className="flex flex-col gap-4 mt-4 empty:hidden">{eSales}{eCapacity}{eCanceled}{eStatus}{eOpen}</div>
+            <div className="grid gap-4 mt-4 items-start" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))" }}>
+              <div className="flex flex-col gap-4 min-w-0">{eWhen}{eDetails}{eSchedule}{eRules}{eVenueRules}{eGoing}{eOrganizer}{eAbout}{eSource}</div>
+              <div className="flex flex-col gap-4 min-w-0">{eMap}{ePacking}{eYouth}{eChrono}{eLocation}{ePatch}{facts}</div>
+            </div>
+          </div>
+          <aside aria-label="Your booking" className="flex-shrink-0 flex flex-col min-h-0 pl-1 pr-7 pb-6" style={{ width: "clamp(330px, 31%, 440px)" }}>
+            <div className="min-h-0 overflow-y-auto flex flex-col gap-3 pb-3 px-1">
+              {bWaiverDue}{bCheckIn}{bParty}{bAnswers}{bGroups}{bPrice}{bAttending}{bTickets}
+              {/* While picking tickets for a Major, add-ons are inside each ticket. */}
+              {!(ticketMode && ticketViews.length > 0 && !myBooking && !salesClosed && !ev.canceled) && (
+              <FieldFacts
+                field={ev.isMajor ? { rentals: ev.rentals } : field}
+                rentalsOnly={!!ev.isMajor}
+                only="rentals"
+                rentalPick={{
+                  options: !ticketMode && rentalOptions.length > 0 && !myBooking && !salesClosed && !ev.canceled && !usingVoucher ? rentalOptions : [],
+                  quantities: rentalQty,
+                  caps: rentalCaps,
+                  onSetQty: setRentalCount,
+                }}
+              />
+              )}
+              {bCode}{bVoucher}{bWaiver}{bRulesAgree}{bTeam}{bSkins}
+            </div>
+            <div className="px-1 flex flex-col min-h-0 flex-shrink-0">
+              {eBarNotes}
+              {eBar}
+            </div>
+          </aside>
+        </div>
+        {eOverlays}
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+      {eViewers}
+      <div className="flex-1 overflow-y-auto pb-24">
+        {eHero}
+
+        <div className="px-5 mt-4 flex flex-col gap-3">
+          {eSales}
+          {eCapacity}
+          {eOpen}
+          {eCanceled}
+          {eStatus}
+          {eWhen}
+          {eOrganizer}
+          {eDetails}
+          {eMap}
+          {eYouth}
+          {ePacking}
+          {eSchedule}
+          {eRules}
+          {eVenueRules}
+          {eChrono}
+          {eLocation}
+          {eGoing}
+          {bGroups}
+          {bPrice}
+          {bAttending}
+          {bTickets}
+          {bCode}
+          {bRulesAgree}
+          {bAnswers}
+          {bCheckIn}
+          {bParty}
+          {bVoucher}
+          {bWaiverDue}
+          {bWaiver}
+          {bTeam}
+          {eAbout}
+          {ePatch}
+          {eFacts}
+          {bSkins}
+          {eSource}
+        </div>
+      </div>
+
+      {eBar}
+      {eBarNotes}
+      {eOverlays}
     </div>
   );
 }
@@ -4471,8 +5105,11 @@ function FieldPatchStrip({ rows, signedIn }) {
   );
 }
 
-function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = false, pastLoading = false, onShowMorePast, relocatedField, onBack, onNavigate, onOpenEvent, onOpenField, favorited, onToggleFavorite, fieldsLoading, fieldPatchRows, signedIn }) {
+function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = false, pastLoading = false, onShowMorePast, relocatedField, onBack, onNavigate, onOpenEvent, onOpenField, favorited, onToggleFavorite, fieldsLoading, fieldPatchRows, signedIn, embedded = false }) {
   const { T, display, body, mono } = useTheme();
+  const isDesktop = useIsDesktop();
+  const roomy = useMedia(DESKTOP_SPLIT_QUERY);
+  const wide = embedded ? roomy : isDesktop;
   const [showPastEvents, setShowPastEvents] = useState(false);
   const [shareState, setShareState] = useState(null);
   const [heroViewerOpen, setHeroViewerOpen] = useState(false);
@@ -4544,59 +5181,8 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
     { label: "TikTok", url: field.tiktok },
   ].filter((l) => l.url);
 
-  return (
-    <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
-      {mapViewerOpen && fieldMapSets.length > 0 && (
-        <MapViewer sets={fieldMapSets} onClose={() => setMapViewerOpen(false)} />
-      )}
-      {heroViewerOpen && field.imageUrl && (
-        <ImageViewer src={field.imageUrl} alt={field.name || "Field banner"} onClose={() => setHeroViewerOpen(false)} />
-      )}
-      <div className="flex-1 overflow-y-auto pb-24">
-        <div className="h-60 relative" style={heroStyle(field.imageUrl, field.id)}>
-          {field.imageUrl && (
-            <button
-              onClick={() => setHeroViewerOpen(true)}
-              aria-label="View banner full size"
-              className="absolute inset-0 w-full h-full"
-              style={{ background: "transparent", cursor: "zoom-in" }}
-            />
-          )}
-          <div className="absolute top-0 left-0 right-0 flex items-center justify-between px-5 pt-3">
-            <button onClick={onBack} className="w-9 h-9 flex items-center justify-center" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
-              <ChevronLeft color={T.ash} size={19} />
-            </button>
-            <div className="flex gap-2">
-              <button onClick={onToggleFavorite} className="w-9 h-9 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
-                <Heart size={17} color={favorited ? T.alert : T.ash} fill={favorited ? T.alert : "none"} />
-              </button>
-              <button onClick={handleShare} className="w-9 h-9 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
-                {shareState === "copied" ? <Check size={17} color={T.good} /> : <Share2 size={16} color={T.ash} />}
-              </button>
-            </div>
-          </div>
-          {field.imageUrl && (
-            <div className="absolute bottom-4 right-5 w-8 h-8 flex items-center justify-center pointer-events-none" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill }}>
-              <Maximize2 size={14} color={T.ash} />
-            </div>
-          )}
-          <div className={`absolute bottom-4 left-5 ${field.imageUrl ? "right-16" : "right-5"} pointer-events-none`}>
-            <div className="flex gap-2 mb-2">
-              {field.indoorOutdoor && <Tag>{field.indoorOutdoor.toUpperCase()}</Tag>}
-              {statusLabel && <Tag tone="live">{statusLabel}</Tag>}
-              {!statusLabel && field.status === "active" && <Tag tone="good">ACTIVE</Tag>}
-              {!statusLabel && field.status === "private-booking" && <Tag tone="accent">PRIVATE BOOKING</Tag>}
-            </div>
-            <div
-              className="text-[24px] font-semibold"
-              style={{ ...display, color: "#FFFFFF", textShadow: "0 1px 4px rgba(0,0,0,0.65)", WebkitTextStroke: "0.4px rgba(0,0,0,0.35)" }}
-            >
-              {field.name}<ClaimedBadge claimed={field.ownerId} size={20} ring />
-            </div>
-          </div>
-        </div>
-
-        <div className="px-5 mt-4 flex flex-col gap-3">
+  const fNotes = (
+    <>
           {field.notes && (
             <div className="p-4" style={{ background: statusLabel ? "rgba(240,85,74,0.1)" : T.panel, border: `1px solid ${statusLabel ? T.alert : T.line}`, borderRadius: 6 }}>
               <p className="text-[12px] leading-relaxed mb-2" style={{ ...body, color: T.ashDim }}>{field.notes}</p>
@@ -4614,7 +5200,10 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
               )}
             </div>
           )}
-
+    </>
+  );
+  const fHomeTeam = (
+    <>
           {field.homeTeam && (
             <div className="p-4 flex items-center gap-3" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <div className="w-14 h-14 flex-shrink-0 flex items-center justify-center" style={{ background: T.panelAlt, borderRadius: 4 }}>
@@ -4631,20 +5220,35 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
               </div>
             </div>
           )}
-
+    </>
+  );
+  const fAbout = (
+    <>
           {field.about && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>About the Field</Eyebrow>
               <p className="text-[13px] leading-relaxed" style={{ ...body, color: T.ashDim }}>{field.about}</p>
             </div>
           )}
-
+    </>
+  );
+  const fFacts = (
+    <>
           <FieldFacts field={field} />
-
+    </>
+  );
+  const fMap = (
+    <>
           <MapCard sets={fieldMapSets} onOpen={() => setMapViewerOpen(true)} />
-
+    </>
+  );
+  const fPatches = (
+    <>
           <FieldPatchStrip rows={fieldPatchRows} signedIn={signedIn} />
-
+    </>
+  );
+  const fUpcoming = (
+    <>
           <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
             <Eyebrow>Scheduled Events</Eyebrow>
             {fieldEvents.length === 0 ? (
@@ -4699,7 +5303,10 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
               </div>
             )}
           </div>
-
+    </>
+  );
+  const fPast = (
+    <>
           {pastFieldEvents.length > 0 && (
             <div style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, overflow: "hidden" }}>
               <button
@@ -4741,9 +5348,15 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
               )}
             </div>
           )}
-
+    </>
+  );
+  const fLocation = (
+    <>
           <LocationCard label="Field Location" address={fullAddress(field)} lat={field.lat} lng={field.lng} />
-
+    </>
+  );
+  const fPhone = (
+    <>
           {field.phone && (
             <a
               href={`tel:${field.phone.replace(/[^\d+]/g, "")}`}
@@ -4756,7 +5369,10 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
               <span className="text-[11px] font-semibold" style={{ ...display, color: T.accent }}>Call</span>
             </a>
           )}
-
+    </>
+  );
+  const fLinks = (
+    <>
           {links.length > 0 && (
             <div className="flex flex-col gap-2">
               {links.map((l) => (
@@ -4773,6 +5389,102 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
               ))}
             </div>
           )}
+    </>
+  );
+  const fHero = (
+        <div className={wide ? "relative flex-shrink-0 overflow-hidden" : "h-60 relative"} style={{ ...heroStyle(field.imageUrl, field.id), ...(wide ? { height: 300, borderRadius: T.rHero } : {}) }}>
+          {field.imageUrl && (
+            <button
+              onClick={() => setHeroViewerOpen(true)}
+              aria-label="View banner full size"
+              className="absolute inset-0 w-full h-full"
+              style={{ background: "transparent", cursor: "zoom-in" }}
+            />
+          )}
+          {!wide && <div className="absolute top-0 left-0 right-0 flex items-center justify-between px-5 pt-3">
+            <button onClick={onBack} className={`w-9 h-9 flex items-center justify-center ${embedded ? "invisible" : ""}`} style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
+              <ChevronLeft color={T.ash} size={19} />
+            </button>
+            <div className="flex gap-2">
+              <button onClick={onToggleFavorite} className="w-9 h-9 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
+                <Heart size={17} color={favorited ? T.alert : T.ash} fill={favorited ? T.alert : "none"} />
+              </button>
+              <button onClick={handleShare} className="w-9 h-9 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
+                {shareState === "copied" ? <Check size={17} color={T.good} /> : <Share2 size={16} color={T.ash} />}
+              </button>
+            </div>
+          </div>}
+          {field.imageUrl && (
+            <div className="absolute bottom-4 right-5 w-8 h-8 flex items-center justify-center pointer-events-none" style={{ background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill }}>
+              <Maximize2 size={14} color={T.ash} />
+            </div>
+          )}
+          <div className={`absolute bottom-4 left-5 ${field.imageUrl ? "right-16" : "right-5"} pointer-events-none`}>
+            <div className="flex gap-2 mb-2">
+              {field.indoorOutdoor && <Tag>{field.indoorOutdoor.toUpperCase()}</Tag>}
+              {statusLabel && <Tag tone="live">{statusLabel}</Tag>}
+              {!statusLabel && field.status === "active" && <Tag tone="good">ACTIVE</Tag>}
+              {!statusLabel && field.status === "private-booking" && <Tag tone="accent">PRIVATE BOOKING</Tag>}
+            </div>
+            <div
+              className="text-[24px] font-semibold"
+              style={{ ...display, color: "#FFFFFF", textShadow: "0 1px 4px rgba(0,0,0,0.65)", WebkitTextStroke: "0.4px rgba(0,0,0,0.35)" }}
+            >
+              {field.name}<ClaimedBadge claimed={field.ownerId} size={20} ring />
+            </div>
+          </div>
+        </div>
+  );
+  const fViewers = (
+    <>
+      {mapViewerOpen && fieldMapSets.length > 0 && (
+        <MapViewer sets={fieldMapSets} onClose={() => setMapViewerOpen(false)} />
+      )}
+      {heroViewerOpen && field.imageUrl && (
+        <ImageViewer src={field.imageUrl} alt={field.name || "Field banner"} onClose={() => setHeroViewerOpen(false)} />
+      )}
+    </>
+  );
+  // Desktop (2026-12-27): events and story on the left, where-and-how on the right.
+  if (wide) {
+    return (
+      <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+        {fViewers}
+        <DeskTopBar onBack={embedded ? null : onBack} backLabel="Back" favorited={favorited} onToggleFavorite={onToggleFavorite} onShare={handleShare} shareState={shareState} title={embedded ? null : field.name} />
+        <div className="flex-1 min-h-0 overflow-y-auto px-7 pb-8">
+          {fHero}
+          <div className="flex items-start gap-4 mt-4">
+            <div className="flex-1 min-w-0 flex flex-col gap-4">
+              {fNotes}{fUpcoming}{fAbout}{fPatches}{fPast}
+              <div className="grid gap-4 items-start" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>{fFacts}</div>
+            </div>
+            <div className="flex-shrink-0 flex flex-col gap-4" style={{ width: "clamp(280px, 34%, 420px)" }}>
+              {fLocation}{fMap}{fHomeTeam}{fPhone}{fLinks}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+      {fViewers}
+      <div className="flex-1 overflow-y-auto pb-24">
+        {fHero}
+
+        <div className="px-5 mt-4 flex flex-col gap-3">
+          {fNotes}
+          {fHomeTeam}
+          {fAbout}
+          {fFacts}
+          {fMap}
+          {fPatches}
+          {fUpcoming}
+          {fPast}
+          {fLocation}
+          {fPhone}
+          {fLinks}
         </div>
       </div>
       <BottomNav active="home" onNavigate={onNavigate} />
@@ -4780,15 +5492,15 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
   );
 }
 
-function FavoritesScreen({ onNavigate, favorites, favoritesLoading, fields, onOpenField }) {
+function FavoritesScreen({ onNavigate, favorites, favoritesLoading, fields, onOpenField, onSelect = null, selectedId = null }) {
   const { T, display, body, mono } = useTheme();
   const savedFieldIds = favorites.filter((f) => f.type === "field").map((f) => f.refId);
   const savedFields = fields.filter((f) => savedFieldIds.includes(f.id));
 
   return (
-    <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
+    <div className="h-full overflow-y-auto pb-24 lg:pb-8" style={{ backgroundColor: T.void }}>
       <ScreenHeader title="Favorites" />
-      <div className="px-6 pt-5">
+      <div className="px-6 pt-5 lg:pt-1">
         {favoritesLoading ? (
           <div className="text-[13px] py-6 text-center" style={{ ...body, color: T.ashFaint }}>Loading favorites…</div>
         ) : (
@@ -4806,9 +5518,10 @@ function FavoritesScreen({ onNavigate, favorites, favoritesLoading, fields, onOp
                 {savedFields.map((f) => (
                   <button
                     key={f.id}
-                    onClick={() => onOpenField(f)}
+                    onClick={() => (onSelect || onOpenField)(f)}
+                    aria-current={onSelect && selectedId === f.id ? "true" : undefined}
                     className="p-3 flex items-center gap-3 text-left"
-                    style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}
+                    style={{ background: T.panel, borderRadius: T.rCard, boxShadow: onSelect && selectedId === f.id ? `0 0 0 2px ${T.accent}` : T.shadowMd }}
                   >
                     <div className="w-14 h-14" style={{ ...heroStyle(f.imageUrl, f.id), borderRadius: 4 }} />
                     <div className="flex-1">
@@ -4828,13 +5541,9 @@ function FavoritesScreen({ onNavigate, favorites, favoritesLoading, fields, onOp
   );
 }
 
-function ScheduleScreen({ onNavigate, favorites, events, onOpenEvent, myBookings, myBookingsLoading, tab, setTab, fields }) {
-  const { T, display, body, mono } = useTheme();
-  // tab (booked | interested | past) now lives in AppShell as scheduleTab,
-  // passed down as a prop — see the homeSearch/homeActiveCat/etc. pattern
-  // above for why: this component only renders while screen === "schedule",
-  // so a local useState here would reset every time a player opened an
-  // event from this list and came back.
+// Reserved / Interested / Past for the Schedule screen. Shared with AppShell,
+// which picks what to show beside the list on desktop.
+function scheduleLists({ favorites, events, myBookings }) {
   const today = localDateStr();
   const savedEventIds = favorites.filter((f) => f.type === "event").map((f) => f.refId);
 
@@ -4870,6 +5579,20 @@ function ScheduleScreen({ onNavigate, favorites, events, onOpenEvent, myBookings
       if (ev && (ev.endDate || ev.date) < today) pastMap.set(ev.id, { ...ev, checkedIn: true });
     });
   const past = [...pastMap.values()].sort((a, b) => b.date.localeCompare(a.date));
+  return { booked, interested, past };
+}
+
+// onSelect + selectedId: desktop, where the picked event opens beside this
+// list instead of on top of it.
+function ScheduleScreen({ onNavigate, favorites, events, onOpenEvent, myBookings, myBookingsLoading, tab, setTab, fields, onSelect = null, selectedId = null }) {
+  const { T, display, body, mono } = useTheme();
+  // tab (booked | interested | past) now lives in AppShell as scheduleTab,
+  // passed down as a prop — see the homeSearch/homeActiveCat/etc. pattern
+  // above for why: this component only renders while screen === "schedule",
+  // so a local useState here would reset every time a player opened an
+  // event from this list and came back.
+  const today = localDateStr();
+  const { booked, interested, past } = scheduleLists({ favorites, events, myBookings });
 
   const TABS = [
     { key: "booked", label: "Reserved" },
@@ -4884,9 +5607,10 @@ function ScheduleScreen({ onNavigate, favorites, events, onOpenEvent, myBookings
         return (
           <button
             key={ev.id}
-            onClick={() => onOpenEvent(ev)}
+            onClick={() => (onSelect || onOpenEvent)(ev)}
+            aria-current={onSelect && selectedId === ev.id ? "true" : undefined}
             className="p-3 flex items-center gap-3 text-left w-full"
-            style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, opacity: isPastEv ? 0.65 : 1 }}
+            style={{ background: T.panel, borderRadius: T.rCard, boxShadow: onSelect && selectedId === ev.id ? `0 0 0 2px ${T.accent}` : T.shadowMd, opacity: isPastEv && selectedId !== ev.id ? 0.65 : 1 }}
           >
             <div className="w-12 h-12" style={{ ...heroStyle(ev.imageUrl || fields.find((f) => f.id === ev.fieldId)?.imageUrl, ev.id || ev.title), borderRadius: 4 }} />
             <div className="flex-1">
@@ -4902,10 +5626,10 @@ function ScheduleScreen({ onNavigate, favorites, events, onOpenEvent, myBookings
   );
 
   return (
-    <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
+    <div className="h-full overflow-y-auto pb-24 lg:pb-8" style={{ backgroundColor: T.void }}>
       <ScreenHeader title="Schedule" />
 
-      <div className="px-6 pt-3 pb-1 flex gap-1" style={{ borderBottom: `1px solid ${T.line}` }}>
+      <div className="px-6 pt-3 pb-1 flex gap-1 lg:pt-0" style={{ borderBottom: `1px solid ${T.line}` }}>
         {TABS.map((t) => (
           <button
             key={t.key}
@@ -4979,6 +5703,71 @@ function SocialScreen({ onNavigate, onOpenTeam, onOpenPlayer, profile, user, cre
   // component only renders while screen === "inbox", so a local useState
   // here would reset every time a player opened a friend/team and came back.
 
+  const isDesktop = useIsDesktop();
+  const threeUp = useMedia("(min-width: 1280px)");
+  const feedTab = (
+        <FeedTabContent
+          user={user}
+          items={feed?.feedItems || []}
+          loading={!!feed?.feedLoading}
+          unseenCount={feed?.unseenCount || 0}
+          markSeen={feed?.markSeen || (() => {})}
+          react={feed?.react || (() => {})}
+          friendsCount={(friends || []).length}
+          incomingCount={(incomingRequests || []).length}
+          onShowFriends={() => setTab("friends")}
+          events={events}
+          onOpenPlayer={onOpenPlayer}
+          onOpenEvent={onOpenEvent}
+          onOpenField={onOpenField}
+          onOpenTeam={onOpenTeam}
+        />
+  );
+  const friendsTab = (
+        <FriendsTabContent
+          onOpenPlayer={onOpenPlayer}
+          user={user}
+          friends={friends}
+          friendsLoading={friendsLoading}
+          incomingRequests={incomingRequests}
+          outgoingRequestUids={outgoingRequestUids}
+          sendRequest={sendRequest}
+          acceptRequest={acceptRequest}
+          declineRequest={declineRequest}
+          cancelOrUnfriend={cancelOrUnfriend}
+          profile={profile}
+        />
+  );
+  const teamsTab = (
+        <TeamsTabContent onOpenTeam={onOpenTeam} profile={profile} user={user} createTeam={createTeam} />
+  );
+
+  // Desktop (2026-12-27): all three at once instead of tabs. Each column
+  // scrolls on its own, so a long feed never pushes friends out of reach.
+  if (isDesktop) {
+    const teamsCol = <><TeamInvitesBlock invites={teamInvites} user={user} profile={profile} onOpenTeam={onOpenTeam} />{teamsTab}</>;
+    const col = (label, node, style) => (
+      <section aria-label={label} className="desk-social h-full min-w-0 overflow-y-auto pb-8" style={style}>
+        <h2 className="text-[18px] font-semibold px-3 sticky top-0 py-2" style={{ ...display, color: T.ash, background: T.void, zIndex: 2 }}>{label}</h2>
+        {node}
+      </section>
+    );
+    return (
+      <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+        <ScreenHeader title="Social" />
+        <div className="flex-1 min-h-0 grid gap-2 px-4" style={{ gridTemplateColumns: threeUp ? "minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr)" : "minmax(0, 1.2fr) minmax(0, 1fr)" }}>
+          {col("Feed", feedTab)}
+          {threeUp ? <>{col("Friends", friendsTab)}{col("Teams", teamsCol)}</> : (
+            <div className="h-full min-w-0 overflow-y-auto">
+              {col("Friends", friendsTab, { height: "auto", overflow: "visible" })}
+              {col("Teams", teamsCol, { height: "auto", overflow: "visible" })}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
       <ScreenHeader title="Social" />
@@ -4997,38 +5786,11 @@ function SocialScreen({ onNavigate, onOpenTeam, onOpenPlayer, profile, user, cre
       </div>
 
       {tab === "feed" ? (
-        <FeedTabContent
-          user={user}
-          items={feed?.feedItems || []}
-          loading={!!feed?.feedLoading}
-          unseenCount={feed?.unseenCount || 0}
-          markSeen={feed?.markSeen || (() => {})}
-          react={feed?.react || (() => {})}
-          friendsCount={(friends || []).length}
-          incomingCount={(incomingRequests || []).length}
-          onShowFriends={() => setTab("friends")}
-          events={events}
-          onOpenPlayer={onOpenPlayer}
-          onOpenEvent={onOpenEvent}
-          onOpenField={onOpenField}
-          onOpenTeam={onOpenTeam}
-        />
+        feedTab
       ) : tab === "friends" ? (
-        <FriendsTabContent
-          onOpenPlayer={onOpenPlayer}
-          user={user}
-          friends={friends}
-          friendsLoading={friendsLoading}
-          incomingRequests={incomingRequests}
-          outgoingRequestUids={outgoingRequestUids}
-          sendRequest={sendRequest}
-          acceptRequest={acceptRequest}
-          declineRequest={declineRequest}
-          cancelOrUnfriend={cancelOrUnfriend}
-          profile={profile}
-        />
+        friendsTab
       ) : (
-        <TeamsTabContent onOpenTeam={onOpenTeam} profile={profile} user={user} createTeam={createTeam} />
+        teamsTab
       )}
 
       <BottomNav active="inbox" onNavigate={onNavigate} />
@@ -5303,6 +6065,7 @@ function FeedCard({ item, myUid, actor, liveEvent, nameFor, onReact, onOpenPlaye
 function FeedTabContent({ user, items, loading, unseenCount, markSeen, react, friendsCount, incomingCount, onShowFriends,
   events, onOpenPlayer, onOpenEvent, onOpenField, onOpenTeam }) {
   const { T, display, body } = useTheme();
+  const isDesktop = useIsDesktop(); // Friends is already on screen beside the feed
 
   // Opening Feed (or new items arriving while it's open) clears the badge.
   useEffect(() => {
@@ -5334,7 +6097,7 @@ function FeedTabContent({ user, items, loading, unseenCount, markSeen, react, fr
   return (
     <div className="px-6 pt-4 pb-6">
       <style>{`@keyframes atlasFeedPop{0%{transform:scale(.4);opacity:0}35%{transform:scale(1.1);opacity:1}75%{transform:scale(1);opacity:1}100%{transform:translateY(-8px) scale(.9);opacity:0}} .atlas-feed-pop{animation:atlasFeedPop .75s ease-out forwards}`}</style>
-      {incomingCount > 0 && (
+      {incomingCount > 0 && !isDesktop && (
         <button onClick={onShowFriends} className="w-full mb-3 px-3 py-2.5 flex items-center gap-2 text-[13px] text-left" style={{ ...body, background: T.panel, color: T.ash, borderRadius: T.rTight, outline: `1.5px solid ${T.accent}`, outlineOffset: -1 }}>
           <UserPlus size={15} color={T.accent} />
           <span className="flex-1">{incomingCount} friend request{incomingCount > 1 ? "s" : ""}</span>
@@ -5349,9 +6112,9 @@ function FeedTabContent({ user, items, loading, unseenCount, markSeen, react, fr
           <Users size={28} color={T.ashFaint} />
           <p className="text-[14px]" style={{ ...display, color: T.ash }}>Your feed fills up as you add friends</p>
           <p className="text-[13px] max-w-[260px]" style={{ ...body, color: T.ashDim }}>See the games they book, the patches they earn, and the teams they join.</p>
-          <button onClick={onShowFriends} className="mt-1 px-4 py-2 text-[13px] font-semibold" style={{ ...display, background: T.cta, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowSm }}>
+          {!isDesktop && <button onClick={onShowFriends} className="mt-1 px-4 py-2 text-[13px] font-semibold" style={{ ...display, background: T.cta, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowSm }}>
             Find friends
-          </button>
+          </button>}
         </div>
       ) : visible.length === 0 ? (
         <p className="text-[13px] py-10 text-center max-w-[280px] mx-auto" style={{ ...body, color: T.ashFaint }}>
@@ -5756,8 +6519,8 @@ function PlayerProfileScreen({ uid, onBack, currentUser, currentProfile, current
   }
 
   return (
-    <div className="h-full overflow-y-auto pb-6" style={{ backgroundColor: T.void }}>
-      <div className="px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
+    <div className="h-full overflow-y-auto pb-6 lg:grid lg:content-start lg:items-start lg:[grid-template-columns:minmax(280px,340px)_minmax(0,1fr)]" style={{ backgroundColor: T.void }}>
+      <div className="desk-head lg:col-span-2 px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
         <button onClick={onBack} className="w-9 h-9 -ml-2 flex items-center justify-center">
           <ChevronLeft size={20} color={T.ash} />
         </button>
@@ -5816,7 +6579,7 @@ function PlayerProfileScreen({ uid, onBack, currentUser, currentProfile, current
         )}
       </div>
 
-      <div className="px-6">
+      <div className="px-6 lg:pt-5">
         <div className="grid grid-cols-2 gap-2 mb-5">
           <div className="p-3 text-center" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
             <div className="text-[16px] font-semibold" style={{ ...display, color: T.ash }}>
@@ -5833,7 +6596,7 @@ function PlayerProfileScreen({ uid, onBack, currentUser, currentProfile, current
         {theirPatches.length > 0 && (
           <>
             <Eyebrow>Patches</Eyebrow>
-            <div className="grid grid-cols-4 gap-2 mb-5">
+            <div className="grid grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-2 mb-5">
               {theirPatches.map((p) => (
                 <div key={p.id} className="aspect-square flex items-center justify-center" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
                   <img src={p.imageUrl} alt={p.name} className="w-full h-full" style={{ objectFit: "contain", padding: 6 }} />
@@ -7304,6 +8067,7 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
   requestOfficer, deleteOfficerRequest, approveOfficerRequest, requestToJoin, deleteJoinRequest, approveJoinRequest, atlasEvents, onOpenEvent, highlightEventId,
   publicChildren = [], onChildTeamAction }) {
   const { T, display, body, mono } = useTheme();
+  const isDesktop = useIsDesktop();
   // Public Child Profiles: the parent's public kids and where they stand on
   // this team, for the "Who's joining?" sheet.
   const hasPublicKids = publicChildren.length > 0;
@@ -7518,110 +8282,13 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
     );
   }
 
-  return (
-    <div className="h-full overflow-y-auto pb-6" style={{ backgroundColor: T.void }}>
-      <div className="px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
-        <button onClick={onBack} className="w-9 h-9 -ml-2 flex items-center justify-center">
-          <ChevronLeft size={20} color={T.ash} />
-        </button>
-        <h1 className="flex-1 text-center text-[18px] font-semibold mr-9" style={{ ...display, color: T.ash }}>{team.name}</h1>
-      </div>
-
-      <div className="px-6 pt-5 flex flex-col items-center text-center">
-        <input ref={fileInputRef} type="file" accept="image/*" onChange={handlePatchSelected} className="hidden" />
-        <button
-          onClick={isOfficer ? handlePatchPick : undefined}
-          disabled={!isOfficer || patchUploading}
-          className="relative w-24 h-24 mb-3 flex items-center justify-center"
-          style={{ background: T.panelAlt, borderRadius: 8 }}
-        >
-          {team.patchUrl ? (
-            <img src={team.patchUrl} alt={team.name} className="w-full h-full" style={{ objectFit: "contain" }} />
-          ) : (
-            <Shield size={32} color={T.ashDim} />
-          )}
-          {isOfficer && (
-            <div className="absolute -bottom-1 -right-1 w-7 h-7 flex items-center justify-center" style={{ background: T.cta, borderRadius: 14, border: `2px solid ${T.void}` }}>
-              {patchUploading ? <span className="text-[9px]" style={{ ...mono, color: T.inverse }}>…</span> : <Camera size={13} color={T.inverse} strokeWidth={2.5} />}
-            </div>
-          )}
-        </button>
-
-        {!editing ? (
-          <>
-            {team.description && <p className="text-[13px] max-w-xs mb-3" style={{ ...body, color: T.ashDim }}>{team.description}</p>}
-            {isOfficer ? (
-              <button
-                type="button"
-                role="switch"
-                aria-checked={team.joinPolicy === "approval"}
-                onClick={handleTogglePolicy}
-                disabled={policyBusy}
-                className="w-full flex items-center gap-3 px-3 py-2.5 mb-3 text-left"
-                style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: 4, opacity: policyBusy ? 0.6 : 1 }}
-              >
-                <div className="flex-1">
-                  <div className="text-[13px] font-medium" style={{ ...body, color: T.ash }}>Require approval to join</div>
-                  <div className="text-[11px]" style={{ ...body, color: T.ashFaint }}>
-                    {team.joinPolicy === "approval" ? "Officers approve each request" : "Anyone can join"}
-                  </div>
-                </div>
-                <div
-                  className="relative flex-shrink-0"
-                  style={{ width: 40, height: 22, borderRadius: 11, background: team.joinPolicy === "approval" ? T.cta : T.line, transition: "background 0.15s" }}
-                >
-                  <div
-                    className="absolute"
-                    style={{ top: 2, left: team.joinPolicy === "approval" ? 20 : 2, width: 18, height: 18, borderRadius: 9, background: T.inverse, transition: "left 0.15s" }}
-                  />
-                </div>
-              </button>
-            ) : (
-              team.joinPolicy === "approval" && (
-                <p className="text-[11px] mb-3" style={{ ...body, color: T.ashFaint }}>Officer approval required to join</p>
-              )
-            )}
-            {isOfficer && (
-              <button onClick={startEdit} className="text-[12px] font-medium mb-2" style={{ ...body, color: T.accent }}>
-                Edit team info
-              </button>
-            )}
-          </>
-        ) : (
-          <div className="w-full px-0 mb-3">
-            <input
-              value={editName}
-              onChange={(e) => setEditName(e.target.value)}
-              className="w-full px-3 py-2.5 text-[14px] bg-transparent outline-none mb-2"
-              style={{ ...body, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 4, color: T.ash }}
-            />
-            <textarea
-              value={editDesc}
-              onChange={(e) => setEditDesc(e.target.value)}
-              rows={2}
-              className="w-full px-3 py-2.5 text-[13px] bg-transparent outline-none mb-2"
-              style={{ ...body, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 4, color: T.ash, resize: "none" }}
-            />
-            <div className="flex gap-2">
-              <button onClick={() => setEditing(false)} className="flex-1 py-2 text-[12px] font-medium" style={{ ...body, border: `1px solid ${T.line}`, color: T.ashDim, borderRadius: T.rPill }}>
-                Cancel
-              </button>
-              <button
-                onClick={handleSaveInfo}
-                disabled={saving}
-                className="flex-1 py-2 text-[12px] font-semibold"
-                style={{ ...display, background: T.cta, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowMd, opacity: saving ? 0.6 : 1 }}
-              >
-                {saving ? "Saving…" : "Save"}
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      <div className="px-6 pt-2">
+  const t0 = (
+    <>
         {actionError && <p className="text-[12px] mb-3 text-center" style={{ ...body, color: T.alert }}>{actionError}</p>}
-
+    </>
+  );
+  const t1 = (
+    <>
         {showWhosJoining && (
           <WhosJoiningSheet
             team={team}
@@ -7637,6 +8304,10 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             onClose={() => setShowWhosJoining(false)}
           />
         )}
+    </>
+  );
+  const t2 = (
+    <>
         {!isMember && team.joinPolicy !== "approval" && (
           <button
             onClick={hasPublicKids ? () => setShowWhosJoining(true) : handleJoin}
@@ -7646,6 +8317,10 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             Join Team
           </button>
         )}
+    </>
+  );
+  const t3 = (
+    <>
         {!isMember && team.joinPolicy === "approval" && !myJoinRequest && (
           <button
             onClick={hasPublicKids ? () => setShowWhosJoining(true) : handleRequestToJoin}
@@ -7656,6 +8331,10 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             {joinBusy ? "…" : "Request to Join"}
           </button>
         )}
+    </>
+  );
+  const t4 = (
+    <>
         {!isMember && team.joinPolicy === "approval" && myJoinRequest && (
           <div className="mb-5 text-center">
             <div
@@ -7671,6 +8350,10 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             )}
           </div>
         )}
+    </>
+  );
+  const t5 = (
+    <>
         {hasPublicKids && (isMember || myJoinRequest) && (
           <button
             onClick={() => setShowWhosJoining(true)}
@@ -7680,6 +8363,10 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             {kidsHere > 0 ? "Your kids on this team" : publicChildren.length === 1 ? `Add ${publicChildren[0].callsign} to this team` : "Add your kids to this team"}
           </button>
         )}
+    </>
+  );
+  const t6 = (
+    <>
         {isMember && (shownOnProfile ? (
           <div className="mb-5 flex items-center justify-center gap-1.5 text-[12px] font-medium" style={{ ...body, color: T.accent }}>
             <Check size={14} color={T.accent} /> Shown on your profile
@@ -7694,13 +8381,26 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             {displayBusy ? "…" : "Display this team on my profile"}
           </button>
         ))}
-
+    </>
+  );
+  const t7 = (
+    <>
         <TeamLinksSection team={team} isOfficer={isOfficer} />
-
+    </>
+  );
+  const t8 = (
+    <>
         {/* Children have no account to hold team patches (Public Child Profiles). */}
         <TeamPatchesSection team={team} members={members.filter((m) => m.kind !== "child")} isOfficer={isOfficer} user={user} />
-
+    </>
+  );
+  const t9 = (
+    <>
         <Eyebrow>Home Field</Eyebrow>
+    </>
+  );
+  const t10 = (
+    <>
         {team.homeFieldName ? (
           <div className="mb-4 p-3 flex items-center justify-between" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
             <div className="flex items-center gap-2">
@@ -7722,7 +8422,10 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
         ) : (
           <p className="text-[12px] mb-4" style={{ ...body, color: T.ashFaint }}>No home field set yet.</p>
         )}
-
+    </>
+  );
+  const t11 = (
+    <>
         {showFieldPicker && (
           <div className="mb-4 p-3" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
             <input
@@ -7750,9 +8453,15 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             <button onClick={() => setShowFieldPicker(false)} className="text-[11px] font-medium mt-1" style={{ ...body, color: T.ashFaint }}>Cancel</button>
           </div>
         )}
-
+    </>
+  );
+  const t12 = (
+    <>
         <TeamCalendarSection team={team} user={user} profile={profile} isMember={isMember} isOfficer={isOfficer} fields={fields} atlasEvents={atlasEvents} onOpenEvent={onOpenEvent} highlightEventId={highlightEventId} />
-
+    </>
+  );
+  const t13 = (
+    <>
         {isOfficer && officerRequests.length > 0 && (
           <>
             <Eyebrow>Pending Officer Requests ({officerRequests.length})</Eyebrow>
@@ -7791,11 +8500,17 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             </div>
           </>
         )}
-
+    </>
+  );
+  const t14 = (
+    <>
         {isOfficer && team && (
           <TeamInviteSection team={team} user={user} members={members} />
         )}
-
+    </>
+  );
+  const t15 = (
+    <>
         {isOfficer && joinRequests.length > 0 && (
           <>
             <Eyebrow>Pending Join Requests ({joinRequests.length})</Eyebrow>
@@ -7834,12 +8549,25 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             </div>
           </>
         )}
-
+    </>
+  );
+  const t16 = (
+    <>
         <TeamRanksSection team={team} user={user} members={members} ranks={ranks} isOfficer={isOfficer} />
-
+    </>
+  );
+  const t17 = (
+    <>
         <TeamRolesSection team={team} user={user} members={members} roles={roles} isOfficer={isOfficer} />
-
+    </>
+  );
+  const t18 = (
+    <>
         <Eyebrow>Roster ({members.length})</Eyebrow>
+    </>
+  );
+  const t19 = (
+    <>
         <div className="flex flex-col gap-2 mb-5">
           {members.map((m) => (
             <div key={m.uid} className="p-3 relative" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
@@ -7984,7 +8712,10 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             </div>
           ))}
         </div>
-
+    </>
+  );
+  const t20 = (
+    <>
         {isMember && !isOfficer && (
           <button
             onClick={myOfficerRequest ? handleCancelOfficerRequest : handleRequestOfficer}
@@ -8001,7 +8732,10 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             {officerRequestBusy ? "…" : myOfficerRequest ? "Officer Request Pending — Cancel" : "Request Officer"}
           </button>
         )}
-
+    </>
+  );
+  const t21 = (
+    <>
         {isMember && (
           <button
             onClick={handleLeave}
@@ -8011,7 +8745,141 @@ function TeamScreen({ team, members, teamLoading, myOfficerRequest, officerReque
             Leave Team
           </button>
         )}
+    </>
+  );
+  return (
+    <div className="h-full overflow-y-auto pb-6" style={{ backgroundColor: T.void }}>
+      <div className="desk-head px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
+        <button onClick={onBack} className="w-9 h-9 -ml-2 flex items-center justify-center">
+          <ChevronLeft size={20} color={T.ash} />
+        </button>
+        <h1 className="flex-1 text-center text-[18px] font-semibold mr-9" style={{ ...display, color: T.ash }}>{team.name}</h1>
       </div>
+
+      <div className="px-6 pt-5 flex flex-col items-center text-center">
+        <input ref={fileInputRef} type="file" accept="image/*" onChange={handlePatchSelected} className="hidden" />
+        <button
+          onClick={isOfficer ? handlePatchPick : undefined}
+          disabled={!isOfficer || patchUploading}
+          className="relative w-24 h-24 mb-3 flex items-center justify-center"
+          style={{ background: T.panelAlt, borderRadius: 8 }}
+        >
+          {team.patchUrl ? (
+            <img src={team.patchUrl} alt={team.name} className="w-full h-full" style={{ objectFit: "contain" }} />
+          ) : (
+            <Shield size={32} color={T.ashDim} />
+          )}
+          {isOfficer && (
+            <div className="absolute -bottom-1 -right-1 w-7 h-7 flex items-center justify-center" style={{ background: T.cta, borderRadius: 14, border: `2px solid ${T.void}` }}>
+              {patchUploading ? <span className="text-[9px]" style={{ ...mono, color: T.inverse }}>…</span> : <Camera size={13} color={T.inverse} strokeWidth={2.5} />}
+            </div>
+          )}
+        </button>
+
+        {!editing ? (
+          <>
+            {team.description && <p className="text-[13px] max-w-xs mb-3" style={{ ...body, color: T.ashDim }}>{team.description}</p>}
+            {isOfficer ? (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={team.joinPolicy === "approval"}
+                onClick={handleTogglePolicy}
+                disabled={policyBusy}
+                className="w-full flex items-center gap-3 px-3 py-2.5 mb-3 text-left"
+                style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: 4, opacity: policyBusy ? 0.6 : 1 }}
+              >
+                <div className="flex-1">
+                  <div className="text-[13px] font-medium" style={{ ...body, color: T.ash }}>Require approval to join</div>
+                  <div className="text-[11px]" style={{ ...body, color: T.ashFaint }}>
+                    {team.joinPolicy === "approval" ? "Officers approve each request" : "Anyone can join"}
+                  </div>
+                </div>
+                <div
+                  className="relative flex-shrink-0"
+                  style={{ width: 40, height: 22, borderRadius: 11, background: team.joinPolicy === "approval" ? T.cta : T.line, transition: "background 0.15s" }}
+                >
+                  <div
+                    className="absolute"
+                    style={{ top: 2, left: team.joinPolicy === "approval" ? 20 : 2, width: 18, height: 18, borderRadius: 9, background: T.inverse, transition: "left 0.15s" }}
+                  />
+                </div>
+              </button>
+            ) : (
+              team.joinPolicy === "approval" && (
+                <p className="text-[11px] mb-3" style={{ ...body, color: T.ashFaint }}>Officer approval required to join</p>
+              )
+            )}
+            {isOfficer && (
+              <button onClick={startEdit} className="text-[12px] font-medium mb-2" style={{ ...body, color: T.accent }}>
+                Edit team info
+              </button>
+            )}
+          </>
+        ) : (
+          <div className="w-full px-0 mb-3">
+            <input
+              value={editName}
+              onChange={(e) => setEditName(e.target.value)}
+              className="w-full px-3 py-2.5 text-[14px] bg-transparent outline-none mb-2"
+              style={{ ...body, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 4, color: T.ash }}
+            />
+            <textarea
+              value={editDesc}
+              onChange={(e) => setEditDesc(e.target.value)}
+              rows={2}
+              className="w-full px-3 py-2.5 text-[13px] bg-transparent outline-none mb-2"
+              style={{ ...body, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 4, color: T.ash, resize: "none" }}
+            />
+            <div className="flex gap-2">
+              <button onClick={() => setEditing(false)} className="flex-1 py-2 text-[12px] font-medium" style={{ ...body, border: `1px solid ${T.line}`, color: T.ashDim, borderRadius: T.rPill }}>
+                Cancel
+              </button>
+              <button
+                onClick={handleSaveInfo}
+                disabled={saving}
+                className="flex-1 py-2 text-[12px] font-semibold"
+                style={{ ...display, background: T.cta, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowMd, opacity: saving ? 0.6 : 1 }}
+              >
+                {saving ? "Saving…" : "Save"}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {isDesktop ? (
+        // Desktop (2026-12-27): team info and calendar beside the roster.
+        <div className="px-6 pt-2 grid gap-6 items-start" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
+          <div className="min-w-0">{t0}{t1}{t2}{t3}{t4}{t5}{t6}{t7}{t9}{t10}{t11}{t12}{t8}</div>
+          <div className="min-w-0">{t13}{t14}{t15}{t18}{t19}{t16}{t17}{t20}{t21}</div>
+        </div>
+      ) : (
+      <div className="px-6 pt-2">
+        {t0}
+        {t1}
+        {t2}
+        {t3}
+        {t4}
+        {t5}
+        {t6}
+        {t7}
+        {t8}
+        {t9}
+        {t10}
+        {t11}
+        {t12}
+        {t13}
+        {t14}
+        {t15}
+        {t16}
+        {t17}
+        {t18}
+        {t19}
+        {t20}
+        {t21}
+      </div>
+      )}
     </div>
   );
 }
@@ -8201,7 +9069,7 @@ function ActiveAchievementsScreen({ onBack, rows, loading, fields }) {
   const { T, display, body, mono } = useTheme();
   return (
     <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
-      <div className="px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
+      <div className="desk-head px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
         <button onClick={onBack} className="w-9 h-9 -ml-2 flex items-center justify-center">
           <ChevronLeft size={20} color={T.ash} />
         </button>
@@ -8215,7 +9083,7 @@ function ActiveAchievementsScreen({ onBack, rows, loading, fields }) {
             Nothing in progress right now. Check in to games to start working toward new patches.
           </p>
         ) : (
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-3 lg:grid lg:grid-cols-2 xl:grid-cols-3 lg:items-start">
             {rows.map(({ patch, paths }) => {
               const fieldName = patch.fieldId ? fields.find((f) => f.id === patch.fieldId)?.name : null;
               return (
@@ -8264,7 +9132,7 @@ function PatchesScreen({ profile, user, onBack, patches, patchesLoading, setFeat
 
   return (
     <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
-      <div className="px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
+      <div className="desk-head px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
         <button onClick={onBack} className="w-9 h-9 -ml-2 flex items-center justify-center">
           <ChevronLeft size={20} color={T.ash} />
         </button>
@@ -8285,7 +9153,7 @@ function PatchesScreen({ profile, user, onBack, patches, patchesLoading, setFeat
         {patchesLoading ? (
           <div className="text-[13px] py-6 text-center" style={{ ...body, color: T.ashFaint }}>Loading…</div>
         ) : (
-          <div className="grid grid-cols-2 gap-3 mb-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-6 gap-3 mb-4">
             {patches.map((patch, i) => {
               const isFeatured = featuredImageUrl === patch.imageUrl;
               const { title, subtitle } = splitPatchDisplay(patch);
@@ -8812,7 +9680,7 @@ function ChildProfilesScreen({ profile, dependents, dependentsLoading, addDepend
 
   return (
     <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
-      <div className="px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
+      <div className="desk-head px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
         <button onClick={editingId ? closeForm : viewingDep ? () => setViewingId(null) : onBack} className="w-9 h-9 -ml-2 flex items-center justify-center">
           <ChevronLeft size={20} color={T.ash} />
         </button>
@@ -8832,8 +9700,8 @@ function ChildProfilesScreen({ profile, dependents, dependentsLoading, addDepend
           publicId={publicIds[viewingDep.id] || null}
         />
       ) : !editingId ? (
-        <div className="px-6 pt-5 flex flex-col gap-3">
-          <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>
+        <div className="px-6 pt-5 flex flex-col gap-3 lg:grid lg:grid-cols-2 xl:grid-cols-3 lg:items-start">
+          <p className="text-[12px] lg:col-span-full" style={{ ...body, color: T.ashDim }}>
             A child profile isn't a separate account — you book, sign waivers, and manage everything from yours. Your child's legal name and avatar are only visible to you and the field you book with.
           </p>
 
@@ -9362,7 +10230,7 @@ function ChildPublicProfileScreen({ publicId, profile, onBack }) {
   const callsign = profile.callsign || "Player";
   return (
     <div className="h-full overflow-y-auto pb-6" style={{ backgroundColor: T.void }}>
-      <div className="px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
+      <div className="desk-head px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
         <button onClick={onBack} className="w-9 h-9 -ml-2 flex items-center justify-center">
           <ChevronLeft size={20} color={T.ash} />
         </button>
@@ -9657,7 +10525,7 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
 
   return (
     <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
-      <div className="px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
+      <div className="desk-head px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
         <button onClick={onBack} className="w-9 h-9 -ml-2 flex items-center justify-center">
           <ChevronLeft size={20} color={T.ash} />
         </button>
@@ -9689,7 +10557,7 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
         {avatarError && <p className="text-[11px] mb-2" style={{ ...body, color: T.alert }}>{avatarError}</p>}
       </div>
 
-      <div className="px-6 pt-4 flex flex-col gap-3">
+      <div className="px-6 pt-4 flex flex-col gap-3 lg:grid lg:grid-cols-2 lg:gap-4 lg:items-start">
         {[
           { label: "Callsign / Username", value: callsign, setter: setCallsign },
           { label: "First Name", value: firstName, setter: setFirstName },
@@ -9886,8 +10754,9 @@ function FeedbackPanel() {
 // player's identity + collection; account, preferences and support moved to
 // SettingsScreen (gear in the header), and the referral QR moved into
 // InviteSheet so it no longer takes the second-biggest block on the page.
-function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildProfiles, dependents = [], onOpenPatches, onOpenActiveAchievements, achievementRows = [], onOpenYearInReview, onOpenSecretPatchQR, onOpenScanRedeem, onOpenMyCard, uploadAvatar, favorites, events, patches, vouchers, myBookings = [] }) {
+function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildProfiles, dependents = [], onOpenPatches, onOpenActiveAchievements, achievementRows = [], onOpenYearInReview, onOpenSecretPatchQR, onOpenScanRedeem, onOpenMyCard, uploadAvatar, favorites, events, patches, vouchers, myBookings = [], onOpenAccount, onOpenEvent, onOpenPastEvents }) {
   const { T, display, body, mono } = useTheme();
+  const isDesktop = useIsDesktop();
   const initial = (profile?.callsign || user?.email || "?").charAt(0).toUpperCase();
   const fileInputRef = useRef(null);
   const [avatarUploading, setAvatarUploading] = useState(false);
@@ -9962,20 +10831,13 @@ function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildP
   const rankName = rank ? myCard?.rankName || rank.label.charAt(0) + rank.label.slice(1).toLowerCase() : null;
   const cardSubtitle = [rankName && `${rankName} rank`, deckCount != null && `${deckCount} in deck`].filter(Boolean).join(" · ") || "Your trading card";
 
-  return (
-    <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
-      <div className="px-4 pt-2 pb-3 flex items-center justify-between border-b" style={{ borderColor: T.line }}>
-        <button onClick={onOpenScanRedeem} aria-label="Scan a code" className="w-10 h-10 flex items-center justify-center transition-transform duration-100 active:scale-90" style={iconBtnStyle}>
-          <ScanLine size={18} color={T.ash} />
-        </button>
-        <h1 className="text-[18px] font-semibold" style={{ ...display, color: T.ash, letterSpacing: "-0.01em" }}>Profile</h1>
-        <button onClick={() => onOpenSettings()} aria-label="Settings" className="w-10 h-10 flex items-center justify-center transition-transform duration-100 active:scale-90" style={iconBtnStyle}>
-          <Settings size={18} color={T.ash} />
-        </button>
-      </div>
-      <div className="px-6 pt-4">
+  const pCardPrompt = (
+    <>
         {cardBeta && myCard && !myCard.hiRes && <CardPhotoPrompt onUpload={handleAvatarPick} />}
-
+    </>
+  );
+  const pVerify = (
+    <>
         {profile && profile.verified !== true && (
           <button onClick={() => onOpenSettings(true)} className="w-full flex items-center gap-3 px-3.5 py-3 mb-4 text-left" style={{ background: T.tint, borderRadius: T.rCard }}>
             <BadgeCheck size={20} color={T.accent} className="flex-shrink-0" />
@@ -9983,7 +10845,10 @@ function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildP
             <span className="text-[13px] font-semibold" style={{ ...display, color: T.accent }}>Verify</span>
           </button>
         )}
-
+    </>
+  );
+  const pIdentity = (
+    <>
         {/* Identity */}
         <div className="p-5 mb-2" style={{ background: T.heroBg, border: T.heroBorder, borderRadius: T.rHero, boxShadow: T.shadowLg }}>
           <input ref={fileInputRef} type="file" accept="image/*" onChange={handleFileSelected} className="hidden" />
@@ -10059,9 +10924,15 @@ function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildP
             </div>
           </div>
         </div>
+    </>
+  );
+  const pAvatarError = (
+    <>
         {avatarError && <p className="text-[11px] mb-2" style={{ ...body, color: T.alert }}>{avatarError}</p>}
-        <div className="mb-3" />
-
+    </>
+  );
+  const pInvite = (
+    <>
         {/* Invite: one CTA; the QR lives in the sheet */}
         <button
           onClick={() => setShowInvite(true)}
@@ -10077,9 +10948,16 @@ function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildP
           </span>
           <ChevronRight size={17} color={T.inverse} />
         </button>
-
+    </>
+  );
+  const pCollLabel = (
+    <>
         {/* Collection */}
         <Eyebrow>Collection</Eyebrow>
+    </>
+  );
+  const pCollection = (
+    <>
         <div className="flex flex-col gap-2.5 mb-5">
           <button onClick={onOpenPatches} className="w-full p-4 text-left transition-transform duration-100 active:scale-[0.98]" style={cardStyle}>
             <div className="flex items-center justify-between mb-3">
@@ -10144,7 +11022,10 @@ function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildP
             </button>
           )}
         </div>
-
+    </>
+  );
+  const pWallet = (
+    <>
         {vouchers && vouchers.length > 0 && (
           <>
             <Eyebrow>Wallet</Eyebrow>
@@ -10190,8 +11071,15 @@ function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildP
             {givingVoucher && <GiveVoucherSheet voucher={givingVoucher} onClose={() => setGivingVoucher(null)} />}
           </>
         )}
-
+    </>
+  );
+  const pFamilyLabel = (
+    <>
         <Eyebrow>Family</Eyebrow>
+    </>
+  );
+  const pFamily = (
+    <>
         <button onClick={onOpenChildProfiles} className="w-full flex items-center gap-3 px-4 py-3.5 mb-5 text-left transition-transform duration-100 active:scale-[0.98]" style={cardStyle}>
           {dependents.length > 0 ? (
             <span className="flex flex-shrink-0">
@@ -10218,12 +11106,174 @@ function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildP
           </span>
           <ChevronRight size={16} color={T.ashFaint} />
         </button>
-
+    </>
+  );
+  const pSecret = (
+    <>
         {isOwner && (
           <button onClick={onOpenSecretPatchQR} className="w-full flex items-center justify-center gap-2 py-3 mb-5 text-[13px] font-medium" style={{ ...body, color: T.ashDim, border: `1px dashed ${T.line}`, borderRadius: T.rCard }}>
             <Shield size={15} color={T.ashDim} /> Secret Agent QR
           </button>
         )}
+    </>
+  );
+  // ── Desktop only (2026-12-27): the same data as the phone tiles below,
+  // opened up to fill the width. ──
+  const deskPastEvents = isDesktop ? [...new Map((myBookings || [])
+    .filter((b) => b.checkedIn && isPlayedBooking(b))
+    .map((b) => events.find((e) => e.id === b.eventId))
+    .filter((e) => e && (e.endDate || e.date) < localDateStr())
+    .map((e) => [e.id, e])).values()].sort((x, y) => y.date.localeCompare(x.date)) : [];
+  const deskCardHead = (title, action, onClick) => (
+    <div className="flex items-center justify-between mb-3">
+      <span className="text-[16px] font-semibold" style={{ ...display, color: T.ash }}>{title}</span>
+      {action && <button onClick={onClick} className="inline-flex items-center gap-0.5 text-[13px] font-semibold" style={{ ...display, color: T.accent }}>{action}<ChevronRight size={14} color={T.accent} /></button>}
+    </div>
+  );
+  const deskPatches = (
+    <div className="p-5 mb-5" style={cardStyle}>
+      {deskCardHead("Patches", patchCount > 0 ? `All ${patchCount}` : "View", onOpenPatches)}
+      {patchCount > 0 ? (
+        <button onClick={onOpenPatches} aria-label="Open your patches" className="w-full grid gap-4 text-center overflow-hidden" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(104px, 1fr))", gridTemplateRows: "auto auto", gridAutoRows: 0, rowGap: 14 }}>
+          {(patches || []).slice(0, 20).map((p, i) => (
+            <span key={p.id || i} className="min-w-0 flex flex-col items-center gap-1.5 overflow-hidden">
+              <img src={p.imageUrl} alt="" style={{ width: 88, height: 88, objectFit: "contain" }} />
+              <span className="text-[12px] w-full truncate" style={{ ...body, color: T.ashDim }}>{splitPatchDisplay(p).title}</span>
+            </span>
+          ))}
+        </button>
+      ) : (
+        <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>No patches yet. Check in at a game to earn your first.</p>
+      )}
+    </div>
+  );
+  const deskAchievements = (
+    <div className="p-5 mb-5" style={cardStyle}>
+      {deskCardHead("Achievements", inProgress > 0 ? `All ${inProgress}` : null, onOpenActiveAchievements)}
+      {inProgress === 0 ? (
+        <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>Nothing in progress. Check in to games to start working toward new patches.</p>
+      ) : (
+        <div className="flex flex-col gap-4">
+          {[...achievementRows]
+            .map((r) => ({ patch: r.patch, best: (r.paths || []).filter((x) => x.target > 0).sort((x, y) => y.current / y.target - x.current / x.target)[0] }))
+            .filter((r) => r.best)
+            .sort((x, y) => y.best.current / y.best.target - x.best.current / x.best.target)
+            .slice(0, 6)
+            .map(({ patch, best }) => (
+              <div key={patch.grantDocId || patch.id || patch.name}>
+                <div className="flex justify-between gap-3 mb-1.5">
+                  <span className="text-[13px] font-medium truncate" style={{ ...body, color: T.ash }}>{patch.name}</span>
+                  <span className="text-[12px] flex-shrink-0" style={{ ...mono, color: T.ashDim }}>{best.current} / {best.target}</span>
+                </div>
+                <span className="block h-1.5 w-full overflow-hidden" style={{ background: T.panelAlt, borderRadius: T.rPill }}>
+                  <span className="block h-1.5" style={{ width: `${Math.round(Math.min(1, best.current / best.target) * 100)}%`, background: T.good, borderRadius: T.rPill }} />
+                </span>
+              </div>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+  const deskTiles = (
+    <>
+      {showYearInReview && (
+        <button onClick={onOpenYearInReview} className="w-full p-5 mb-5 text-left" style={{ background: "linear-gradient(135deg, #1554B8, #0B2E5C)", borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+          <span className="block text-[18px] font-semibold" style={{ ...display, color: "#FFFFFF" }}>Your {reviewYear()} Year in Review</span>
+          <span className="flex items-center gap-1 mt-1 text-[13px]" style={{ ...body, color: "rgba(255,255,255,0.85)" }}>See what you got into <ChevronRight size={14} color="#FFFFFF" /></span>
+        </button>
+      )}
+      {cardBeta && (
+        <button onClick={onOpenMyCard} className="w-full flex items-center gap-4 p-5 mb-5 text-left" style={cardStyle}>
+          {myCard?.photoUrl ? (
+            <div className="flex-shrink-0" style={{ width: 84, height: 116, backgroundImage: `url("${myCard.photoUrl}")`, backgroundSize: "cover", backgroundPosition: "center", borderRadius: 10, boxShadow: T.shadowMd }} />
+          ) : (
+            <div className="flex-shrink-0 flex items-center justify-center text-[12px] font-semibold" style={{ ...mono, width: 84, height: 116, background: T.cta, color: T.inverse, borderRadius: 10 }}>ATLAS</div>
+          )}
+          <span className="flex-1 min-w-0 flex flex-col gap-1">
+            <span className="text-[16px] font-semibold" style={{ ...display, color: T.ash }}>My Card &amp; Deck</span>
+            <span className="text-[13px]" style={{ ...body, color: T.ashDim }}>{cardSubtitle}</span>
+          </span>
+          <ChevronRight size={16} color={T.ashFaint} />
+        </button>
+      )}
+    </>
+  );
+  const deskPast = (
+    <div className="p-5 mb-5" style={cardStyle}>
+      {deskCardHead("Past Events", deskPastEvents.length > 0 ? `All ${pastEventsCount}` : null, onOpenPastEvents)}
+      {deskPastEvents.length === 0 ? (
+        <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>Games you check in to will show up here once they're over.</p>
+      ) : deskPastEvents.slice(0, 6).map((ev, i) => (
+        <button key={ev.id} onClick={() => onOpenEvent(ev)} className="w-full flex items-center gap-3 py-2.5 text-left" style={{ borderTop: i ? `1px solid ${T.line}` : "none" }}>
+          <div className="w-11 h-11 flex-shrink-0" style={{ ...heroStyle(ev.imageUrl, ev.id), borderRadius: 8 }} />
+          <span className="flex-1 min-w-0">
+            <span className="block text-[13px] font-medium truncate" style={{ ...body, color: T.ash }}>{ev.title}</span>
+            <span className="block text-[12px] truncate" style={{ ...mono, color: T.ashDim }}>{formatDate(ev.date, ev.endDate)}</span>
+          </span>
+          <Check size={15} color={T.good} strokeWidth={2.6} />
+        </button>
+      ))}
+    </div>
+  );
+  if (isDesktop) {
+    return (
+      <div className="h-full overflow-y-auto" style={{ backgroundColor: T.void }}>
+        <div className="flex items-center justify-between gap-3 px-7 pt-6 pb-4">
+          <h1 className="text-[28px] font-semibold" style={{ ...display, color: T.ash, letterSpacing: "-0.02em" }}>Profile</h1>
+          <div className="flex gap-2">
+            <DeskButton icon={ScanLine} onClick={onOpenScanRedeem}>Scan a code</DeskButton>
+            <DeskButton icon={User} onClick={onOpenAccount}>Edit account</DeskButton>
+          </div>
+        </div>
+        <div className="flex items-start gap-5 px-7 pb-8">
+          <div className="flex-shrink-0" style={{ width: "clamp(300px, 28%, 400px)" }}>
+            {pCardPrompt}
+            {pVerify}
+            {pIdentity}
+            {pAvatarError}
+            <div className="mb-3" />
+            {pInvite}
+            {pFamilyLabel}
+            {pFamily}
+            {pSecret}
+          </div>
+          <div className="flex-1 min-w-0">
+            {deskPatches}
+            <div className="grid gap-5 items-start" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))" }}>
+              <div className="min-w-0">{deskAchievements}{deskPast}</div>
+              <div className="min-w-0">{deskTiles}{pWallet}</div>
+            </div>
+          </div>
+        </div>
+        {showInvite && <InviteSheet referralUrl={referralUrl} onClose={() => setShowInvite(false)} />}
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
+      <div className="px-4 pt-2 pb-3 flex items-center justify-between border-b" style={{ borderColor: T.line }}>
+        <button onClick={onOpenScanRedeem} aria-label="Scan a code" className="w-10 h-10 flex items-center justify-center transition-transform duration-100 active:scale-90" style={iconBtnStyle}>
+          <ScanLine size={18} color={T.ash} />
+        </button>
+        <h1 className="text-[18px] font-semibold" style={{ ...display, color: T.ash, letterSpacing: "-0.01em" }}>Profile</h1>
+        <button onClick={() => onOpenSettings()} aria-label="Settings" className="w-10 h-10 flex items-center justify-center transition-transform duration-100 active:scale-90" style={iconBtnStyle}>
+          <Settings size={18} color={T.ash} />
+        </button>
+      </div>
+      <div className="px-6 pt-4">
+        {pCardPrompt}
+        {pVerify}
+        {pIdentity}
+        {pAvatarError}
+        <div className="mb-3" />
+        {pInvite}
+        {pCollLabel}
+        {pCollection}
+        {pWallet}
+        {pFamilyLabel}
+        {pFamily}
+        {pSecret}
       </div>
       {showInvite && <InviteSheet referralUrl={referralUrl} onClose={() => setShowInvite(false)} />}
       <BottomNav active="profile" onNavigate={onNavigate} />
@@ -10419,13 +11469,14 @@ function SettingsScreen({ profile, user, onBack, onOpenAccount, onOpenAppearance
 
   return (
     <div className="h-full overflow-y-auto pb-24" style={{ backgroundColor: T.void }}>
-      <div className="px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
+      <div className="desk-head px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
         <button onClick={onBack} aria-label="Back" className="w-9 h-9 -ml-2 flex items-center justify-center">
           <ChevronLeft size={20} color={T.ash} />
         </button>
         <h1 className="flex-1 text-center text-[18px] font-semibold mr-9" style={{ ...display, color: T.ash }}>Settings</h1>
       </div>
-      <div className="px-6 pt-4">
+      <div className="px-6 pt-4 lg:grid lg:grid-cols-2 lg:gap-x-6 lg:items-start">
+        <div>
         <Eyebrow>Account</Eyebrow>
         <div className="px-4 mb-5" style={cardStyle}>
           <SettingsRow first icon={User} label="My Account" value={profile?.callsign} onClick={onOpenAccount} />
@@ -10520,6 +11571,8 @@ function SettingsScreen({ profile, user, onBack, onOpenAccount, onOpenAppearance
           )}
         </div>
 
+        </div>
+        <div>
         <Eyebrow>Preferences</Eyebrow>
         <div className="px-4 mb-5" style={cardStyle}>
           <SettingsRow first icon={Palette} label="Appearance" value={lookName(savedTheme)} onClick={onOpenAppearance} />
@@ -10551,11 +11604,15 @@ function SettingsScreen({ profile, user, onBack, onOpenAccount, onOpenAppearance
           </div>
         </div>
 
+        </div>
+        <div className="lg:col-start-2">
         <Eyebrow>Support</Eyebrow>
         <div className="px-4 mb-2.5" style={cardStyle}>
           <SettingsRow first icon={AlertTriangle} label="Report a concern" value="Discord" href="https://discord.gg/4FFyd2qAs" />
         </div>
         <FeedbackPanel />
+        </div>
+        <div className="lg:col-start-1 lg:row-start-2">
 
         <button
           onClick={onLogout}
@@ -10564,6 +11621,7 @@ function SettingsScreen({ profile, user, onBack, onOpenAccount, onOpenAppearance
         >
           <LogOut size={15} /> Log out
         </button>
+        </div>
       </div>
     </div>
   );
@@ -12203,9 +13261,138 @@ function AppShell() {
     setStack(["home"]); // reset navigation so the next sign-in starts clean
   };
 
+  // ── Desktop (2026-12-27) ─────────────────────────────────────────────
+  // Schedule and Favorites show the picked item beside the list. The pick
+  // is just activeEventId / activeFieldId, so everything the event and field
+  // pages already load (booking, waivers, who's going, past events) follows
+  // it. Nothing here runs below 1024px.
+  const isDesktop = useIsDesktop();
+  const scheduleReady = !myBookingsLoading && !favoritesLoading && !eventsLoading && myHistoryEventsReady;
+  const deskScheduleList = useMemo(
+    () => (isDesktop && screen === "schedule" ? scheduleLists({ favorites, events, myBookings })[scheduleTab] || [] : []),
+    [isDesktop, screen, favorites, events, myBookings, scheduleTab]
+  );
+  const deskFavFields = useMemo(() => {
+    if (!isDesktop || screen !== "favorites") return [];
+    const ids = new Set(favorites.filter((f) => f.type === "field").map((f) => f.refId));
+    return fields.filter((f) => ids.has(f.id));
+  }, [isDesktop, screen, favorites, fields]);
+  useEffect(() => {
+    if (!isDesktop || screen !== "schedule" || !scheduleReady) return;
+    if (activeFieldId) setActiveFieldId(null); // the pane's field comes from its event
+    if (!deskScheduleList.some((e) => e.id === activeEventId)) setActiveEventId(deskScheduleList[0]?.id || null);
+  }, [isDesktop, screen, scheduleReady, deskScheduleList, activeEventId, activeFieldId]);
+  useEffect(() => {
+    if (!isDesktop || screen !== "favorites" || favoritesLoading || fieldsLoading) return;
+    if (!deskFavFields.some((f) => f.id === activeFieldId)) setActiveFieldId(deskFavFields[0]?.id || null);
+  }, [isDesktop, screen, favoritesLoading, fieldsLoading, deskFavFields, activeFieldId]);
+  const [railNow, setRailNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isDesktop) return undefined;
+    const id = setInterval(() => setRailNow(Date.now()), 60000);
+    return () => clearInterval(id);
+  }, [isDesktop]);
+  const railNextGame = useMemo(
+    () => (isDesktop ? findNextGame(events, myBookings, fields, railNow) : null),
+    [isDesktop, events, myBookings, fields, railNow]
+  );
+  const railNavigate = (key) => {
+    if (key === "settings") { setSettingsVerifyOpen(false); setStack(["profile", "settings"]); } else goTab(key);
+  };
+  const splitScreen = isDesktop && (screen === "schedule" || screen === "favorites");
+
   // Local only, not persisted — see WelcomeSplashScreen's own comment for
   // why that's the right call here.
   const [welcomeDismissed, setWelcomeDismissed] = useState(false);
+
+  const eventEl = (embedded) => (
+      <EventDetailScreen
+        embedded={embedded}
+        ev={activeEvent}
+        field={activeField}
+        venueField={activeEvent.isMajor && activeEvent.venueLinked === true && activeEvent.venueFieldId ? fields.find((f) => f.id === activeEvent.venueFieldId) || null : null}
+        fieldsLoading={fieldsLoading}
+        onBack={pop}
+        onOpenField={() => openField(activeField)}
+        favorited={isFavorited("event", activeEvent.id)}
+        onToggleFavorite={() => toggleFavorite("event", activeEvent.id)}
+        user={user}
+        profile={profile}
+        signature={signature}
+        signWaiver={signWaiver}
+        dependents={dependents}
+        signedDependentIds={signedDependentIds}
+        signedAbsentDependentIds={signedAbsentDependentIds}
+        venueSignature={venueSignature}
+        signedVenueDependentIds={signedVenueDependentIds}
+        signAbsentAck={signAbsentAck}
+        myBooking={myBooking}
+        myBookingLoading={myBookingLoading}
+        whosGoing={whosGoing}
+        whosGoingLoading={whosGoingLoading}
+        whosInterested={whosInterested}
+        whosInterestedLoading={whosInterestedLoading}
+        bookEvent={bookEvent}
+        cancelBooking={cancelBooking}
+        createBookingCheckout={createBookingCheckout}
+        fieldVouchers={activeEvent ? myVouchers.filter((v) =>
+          // Host-scoped for Atlas Major events (voucher carries hostOwnerId,
+          // fieldId null); field-scoped otherwise. The !!v.fieldId guard stops
+          // null === null from matching a Major voucher to every fieldless event.
+          (activeEvent.hostOwnerId
+            ? v.hostOwnerId === activeEvent.hostOwnerId
+            : (!v.hostOwnerId && !!v.fieldId && v.fieldId === activeEvent.fieldId)) &&
+          !(v.expiresAt && v.expiresAt.toDate() < new Date()) &&
+          v.excludedEventId !== activeEvent.id
+        ) : []}
+        redeemVoucher={redeemVoucher}
+        teamTicketsSlot={
+          <EventTeamTickets
+            ev={activeEvent}
+            field={activeField}
+            user={user}
+            profile={profile}
+            myBooking={myBooking}
+            holdings={ticketHoldings}
+            myTickets={myEventTeamTickets}
+            dependents={dependents}
+            signature={signature}
+            signedDependentIds={signedDependentIds}
+            signedAbsentDependentIds={signedAbsentDependentIds}
+            venueSignature={venueSignature}
+            signedVenueDependentIds={signedVenueDependentIds}
+            signAbsentAck={signAbsentAck}
+            signWaiver={signWaiver}
+            guardianNoticeText={GUARDIAN_NOTICE_TEXT}
+            guardianAbsentNoticeText={guardianAbsentNoticeText}
+          />
+        }
+      />
+  );
+  const fieldEl = (embedded) => {
+    const relocatedField = activeField?.relocatedTo ? fields.find((f) => f.id === activeField.relocatedTo) : null;
+    return (
+      <FieldDetailScreen
+        embedded={embedded}
+        field={activeField}
+        fieldsLoading={fieldsLoading}
+        fieldEvents={activeFieldEvents}
+        pastFieldEvents={activeFieldPastEvents}
+        pastHasMore={fieldPast.hasMore}
+        pastLoading={fieldPast.loading}
+        onShowMorePast={fieldPast.showMore}
+        relocatedField={relocatedField}
+        onBack={pop}
+        onNavigate={goTab}
+        onOpenEvent={openEvent}
+        onOpenField={openField}
+        favorited={activeField ? isFavorited("field", activeField.id) : false}
+        onToggleFavorite={() => activeField && toggleFavorite("field", activeField.id)}
+        fieldPatchRows={activeFieldPatchRows}
+        signedIn={!!user}
+      />
+    );
+  };
 
   let content;
   if (installGate === null) {
@@ -12273,93 +13460,34 @@ function AppShell() {
       />
     );
   } else if (screen === "event") {
-    content = activeEvent ? (
-      <EventDetailScreen
-        ev={activeEvent}
-        field={activeField}
-        venueField={activeEvent.isMajor && activeEvent.venueLinked === true && activeEvent.venueFieldId ? fields.find((f) => f.id === activeEvent.venueFieldId) || null : null}
-        fieldsLoading={fieldsLoading}
-        onBack={pop}
-        onOpenField={() => openField(activeField)}
-        favorited={isFavorited("event", activeEvent.id)}
-        onToggleFavorite={() => toggleFavorite("event", activeEvent.id)}
-        user={user}
-        profile={profile}
-        signature={signature}
-        signWaiver={signWaiver}
-        dependents={dependents}
-        signedDependentIds={signedDependentIds}
-        signedAbsentDependentIds={signedAbsentDependentIds}
-        venueSignature={venueSignature}
-        signedVenueDependentIds={signedVenueDependentIds}
-        signAbsentAck={signAbsentAck}
-        myBooking={myBooking}
-        myBookingLoading={myBookingLoading}
-        whosGoing={whosGoing}
-        whosGoingLoading={whosGoingLoading}
-        whosInterested={whosInterested}
-        whosInterestedLoading={whosInterestedLoading}
-        bookEvent={bookEvent}
-        cancelBooking={cancelBooking}
-        createBookingCheckout={createBookingCheckout}
-        fieldVouchers={activeEvent ? myVouchers.filter((v) =>
-          // Host-scoped for Atlas Major events (voucher carries hostOwnerId,
-          // fieldId null); field-scoped otherwise. The !!v.fieldId guard stops
-          // null === null from matching a Major voucher to every fieldless event.
-          (activeEvent.hostOwnerId
-            ? v.hostOwnerId === activeEvent.hostOwnerId
-            : (!v.hostOwnerId && !!v.fieldId && v.fieldId === activeEvent.fieldId)) &&
-          !(v.expiresAt && v.expiresAt.toDate() < new Date()) &&
-          v.excludedEventId !== activeEvent.id
-        ) : []}
-        redeemVoucher={redeemVoucher}
-        teamTicketsSlot={
-          <EventTeamTickets
-            ev={activeEvent}
-            field={activeField}
-            user={user}
-            profile={profile}
-            myBooking={myBooking}
-            holdings={ticketHoldings}
-            myTickets={myEventTeamTickets}
-            dependents={dependents}
-            signature={signature}
-            signedDependentIds={signedDependentIds}
-            signedAbsentDependentIds={signedAbsentDependentIds}
-            venueSignature={venueSignature}
-            signedVenueDependentIds={signedVenueDependentIds}
-            signAbsentAck={signAbsentAck}
-            signWaiver={signWaiver}
-            guardianNoticeText={GUARDIAN_NOTICE_TEXT}
-            guardianAbsentNoticeText={guardianAbsentNoticeText}
-          />
-        }
-      />
+    content = activeEvent ? eventEl(false
     ) : (
       <div className="h-full flex items-center justify-center" style={{ backgroundColor: T.void }}>
         <p className="text-[13px]" style={{ ...body, color: T.ashDim }}>Loading event…</p>
       </div>
     );
   } else if (screen === "field") {
-    const relocatedField = activeField?.relocatedTo ? fields.find((f) => f.id === activeField.relocatedTo) : null;
+    content = fieldEl(false);
+  } else if (screen === "favorites" && isDesktop) {
+    const picked = deskFavFields.find((f) => f.id === activeFieldId);
     content = (
-      <FieldDetailScreen
-        field={activeField}
-        fieldsLoading={fieldsLoading}
-        fieldEvents={activeFieldEvents}
-        pastFieldEvents={activeFieldPastEvents}
-        pastHasMore={fieldPast.hasMore}
-        pastLoading={fieldPast.loading}
-        onShowMorePast={fieldPast.showMore}
-        relocatedField={relocatedField}
-        onBack={pop}
-        onNavigate={goTab}
-        onOpenEvent={openEvent}
-        onOpenField={openField}
-        favorited={activeField ? isFavorited("field", activeField.id) : false}
-        onToggleFavorite={() => activeField && toggleFavorite("field", activeField.id)}
-        fieldPatchRows={activeFieldPatchRows}
-        signedIn={!!user}
+      <DeskSplit
+        list={<FavoritesScreen onNavigate={goTab} favorites={favorites} favoritesLoading={favoritesLoading} fields={fields} onOpenField={openField} onSelect={(f) => setActiveFieldId(f.id)} selectedId={activeFieldId} />}
+        detailKey={activeFieldId}
+        detail={picked ? fieldEl(true) : null}
+        empty={favoritesLoading ? "" : "Save a field and it opens here."}
+        onEmptyAction={() => goTab("home")}
+      />
+    );
+  } else if (screen === "schedule" && isDesktop) {
+    const picked = deskScheduleList.some((e) => e.id === activeEventId) && activeEvent;
+    content = (
+      <DeskSplit
+        list={<ScheduleScreen onNavigate={goTab} favorites={favorites} events={events} onOpenEvent={openEvent} myBookings={myBookings} myBookingsLoading={myBookingsLoading} tab={scheduleTab} setTab={setScheduleTab} fields={fields} onSelect={(ev) => { setActiveFieldId(null); setActiveEventId(ev.id); }} selectedId={activeEventId} />}
+        detailKey={activeEventId}
+        detail={picked ? eventEl(true) : null}
+        empty={scheduleReady ? (scheduleTab === "booked" ? "Reserve a game and it opens here." : scheduleTab === "interested" ? "Save an event and it opens here." : "Games you've played open here.") : ""}
+        onEmptyAction={() => goTab("home")}
       />
     );
   } else if (screen === "favorites") {
@@ -12461,6 +13589,9 @@ function AppShell() {
         user={user}
         onNavigate={goTab}
         onOpenSettings={openSettings}
+        onOpenAccount={openAccount}
+        onOpenEvent={openEvent}
+        onOpenPastEvents={() => { setScheduleTab("past"); goTab("schedule"); }}
         onOpenChildProfiles={openChildProfiles}
         dependents={dependents}
         onOpenPatches={openPatches}
@@ -12600,9 +13731,19 @@ function AppShell() {
   return (
     <ClaimedFieldsContext.Provider value={claimedFieldIds}>
     <SocialBadgeContext.Provider value={myTeamInvites.length + incomingRequests.length + feed.unseenCount}>
-    <div className="w-full flex flex-col app-shell-height" style={{ background: T.void, paddingTop: "env(safe-area-inset-top, 0px)" }}>
+    <div className="w-full flex flex-col lg:flex-row app-shell-height" style={{ background: T.void, paddingTop: "env(safe-area-inset-top, 0px)" }}>
       <style>{FONTS}</style>
-      <div key={`${screen}:${activeEventId}:${activeFieldId}:${activeTeamId}:${activePlayerId}`} className="flex-1 min-h-0 relative screen-transition">
+      {isDesktop && !installGate && !authLoading && user && profile && hasAcceptedTerms(profile) && profile.completedOnboarding !== false && (
+        <SideRail
+          key="rail"
+          active={stack.includes("settings") ? "settings" : stack[0]}
+          onNavigate={railNavigate}
+          nextGame={railNextGame}
+          nextGameImage={railNextGame ? railNextGame.imageUrl || fields.find((f) => f.id === railNextGame.fieldId)?.imageUrl || null : null}
+          onOpenNextGame={() => { setActiveFieldId(null); setActiveEventId(railNextGame.id); setScheduleTab("booked"); goTab("schedule"); }}
+        />
+      )}
+      <div key={splitScreen ? screen : `${screen}:${activeEventId}:${activeFieldId}:${activeTeamId}:${activePlayerId}`} className="flex-1 min-h-0 min-w-0 relative screen-transition desk-content">
         {content}
       </div>
       {user && profile && !installGate && (

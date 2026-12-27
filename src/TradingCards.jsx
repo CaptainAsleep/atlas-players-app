@@ -593,7 +593,7 @@ export function SpinCard({ card, total, scale, idle = true, controlsRef, startY 
 function Header({ title, onBack, right }) {
   const { T, display } = useTheme();
   return (
-    <div className="px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
+    <div className="desk-head px-6 pt-2 pb-4 flex items-center" style={{ borderBottom: `1px solid ${T.line}` }}>
       <button onClick={onBack} className="w-9 h-9 -ml-2 flex items-center justify-center text-[20px]" style={{ color: T.ash }} aria-label="Back">‹</button>
       <h1 className="flex-1 text-center text-[18px] font-semibold" style={{ ...display, color: T.ash }}>{title}</h1>
       <div className="w-9 flex justify-end">{right}</div>
@@ -977,9 +977,12 @@ export function MyCardScreen({ user, publicChildren = [], onBack, onOpenDeck, on
       {loading || !card ? (
         <p className="px-6 pt-6 text-[13px]" style={{ ...body, color: T.ashFaint }}>{loading ? "Loading…" : "Card not found."}</p>
       ) : (
-        <div className="flex flex-col items-center pt-3 px-5">
+        <div className="flex flex-col items-center pt-3 px-5 lg:flex-row lg:items-start lg:gap-10 lg:px-7">
+          <div className="flex flex-col items-center lg:flex-1">
           <SpinCard card={card} total={total} scale={scale} idle={idle} controlsRef={ctl} />
           <CardControls onFlip={() => ctl.current?.flip()} onSpin={() => ctl.current?.spin()} sway={idle} onSway={() => setIdle((v) => !v)} />
+          </div>
+          <div className="w-full flex flex-col items-center lg:flex-1 lg:max-w-[640px]">
           <div className="w-full flex flex-col items-center gap-2.5 mt-5" style={{ maxWidth: 360 }}>
             {/* Give / get: share your card, or scan someone else's. */}
             <div className="w-full grid grid-cols-2 gap-2.5">
@@ -1036,6 +1039,7 @@ export function MyCardScreen({ user, publicChildren = [], onBack, onOpenDeck, on
               {publicChildren.map((c) => <ChildCardRow key={c.publicId} child={c} total={total} onShare={(childCard) => setSharing({ card: childCard, childPublicId: c.publicId })} />)}
             </div>
           )}
+          </div>
         </div>
       )}
       {sharing && <ShareCardSheet card={sharing.card} total={total} childPublicId={sharing.childPublicId} onClose={() => setSharing(null)} />}
