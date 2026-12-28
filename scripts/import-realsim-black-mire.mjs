@@ -20,8 +20,14 @@
 //   --map their@email=EXISTING_UID   (put the ticket on that account)
 //   --new their@email                (they're a different person: new account)
 // Safe to re-run: a ticket whose account already has a booking is skipped.
+//   --only their@email               (2026-12-18: import just these tickets;
+//                                     repeatable. Everyone else is left alone,
+//                                     and only these players are emailed.)
 //
 // Default spreadsheet path: Atlas/RealSim Docs/OBM_sold_tickets_for_Atlas.xlsx
+// A Squarespace orders export (.csv, 2026-12-18) also works as the first
+// argument: it's mapped to the same columns (variant "Role/Team" -> Team,
+// Role; Product Form answers -> the answer columns). One ticket per order.
 // Requires scripts/serviceAccountKey.json like the other scripts.
 
 import { initializeApp, cert } from "firebase-admin/app";
@@ -38,6 +44,7 @@ const WRITE = process.argv.includes("--write");
 const argPairs = (flag) => process.argv.flatMap((a, i) => (a === flag && process.argv[i + 1] ? [process.argv[i + 1]] : []));
 const MAP = Object.fromEntries(argPairs("--map").map((s) => { const i = s.lastIndexOf("="); return [s.slice(0, i).trim().toLowerCase(), s.slice(i + 1).trim()]; }));
 const NEW = new Set(argPairs("--new").map((s) => s.trim().toLowerCase()));
+const ONLY = new Set(argPairs("--only").map((s) => s.trim().toLowerCase()));
 
 // ---------- minimal .xlsx reader (no dependencies) ----------
 function unzip(buf) {
@@ -99,9 +106,68 @@ function readSheet(path) {
     .map((r) => Object.fromEntries(cols.map(([col, name]) => [name, r[col] ?? ""])));
 }
 
+// ---------- Squarespace orders export (.csv) ----------
+function parseCsv(text) {
+  const rows = [];
+  let row = [], field = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
+      else if (ch === '"') q = false;
+      else field += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ",") { row.push(field); field = ""; }
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(field); rows.push(row); row = []; field = "";
+    } else field += ch;
+  }
+  if (field || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((v) => v.trim()));
+}
+function readSquarespaceCsv(path) {
+  const [header, ...body] = parseCsv(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+  const key = (s) => s.replace(/\s+/g, " ").trim().toLowerCase();
+  const idx = (start) => {
+    const i = header.findIndex((h) => key(h).startsWith(key(start)));
+    if (i < 0) throw new Error(`Squarespace export has no column starting "${start}"`);
+    return i;
+  };
+  const col = {
+    order: idx("Order ID"), created: idx("Created at"), email: idx("Email"), status: idx("Financial Status"),
+    total: idx("Total"), code: idx("Discount Code"), qty: idx("Lineitem quantity"), variant: idx("Lineitem variant"),
+    billing: idx("Billing Name"), name: idx("Product Form: Name Of Attendee"), attEmail: idx("Product Form: Email Of Attendee"),
+    aff: idx("Product Form: Team or Group Affiliation"), refunds: idx("Product Form: Do You Understand That RealSim Does Not Issue Refunds"),
+    water: idx("Product Form: Do You Understand You Are Required to Bring 1 Case of Water"), conop: idx("Product Form: Have You Read The Concept of Operations"),
+    field: idx("Product Form: Do You Understand That This Event Requires You To Sleep"), nods: idx("Product Form: Night Optic Device Survey"),
+    lead: idx("Product Form: Would You Like To Request A Leadership Position"),
+  };
+  return body.map((r) => {
+    const v = (k) => String(r[col[k]] ?? "").trim();
+    if (Number(v("qty") || 1) !== 1) throw new Error(`Order ${v("order")} has quantity ${v("qty")}; one ticket per order is all this import handles`);
+    const [role, team] = v("variant").split("/").map((s) => s.trim());
+    return {
+      "Order": v("order"), "Order Date": v("created").slice(0, 10), "Attendee Name": v("name") || v("billing"), "Attendee Email": v("attEmail") || v("email"),
+      "Buyer Name": v("billing"), "Buyer Email": v("email"), "Team": team || "", "Role": role || "",
+      "Amount Paid": v("total"), "Discount Code": v("code"), "Team or Group Affiliation": v("aff"),
+      "No Refunds / No Weather Cancel": v("refunds"), "Read & Agree to CONOP": v("conop"), "Sleep in Field & Night Ops": v("field"),
+      "Bring 1 Case of Water": v("water"), "Night Optic Device Survey": v("nods"), "Request Leadership Position": v("lead"),
+      "Payment Status": v("status").toUpperCase() === "PAID" ? "Paid" : v("status"),
+    };
+  });
+}
+
 // ---------- main ----------
 const xlsxPath = process.argv[2] && !process.argv[2].startsWith("--") ? process.argv[2] : DEFAULT_XLSX;
-const tickets = readSheet(xlsxPath);
+const allTickets = /\.csv$/i.test(String(xlsxPath)) ? readSquarespaceCsv(xlsxPath) : readSheet(xlsxPath);
+const tickets = ONLY.size ? allTickets.filter((t) => ONLY.has(String(t["Attendee Email"] || "").trim().toLowerCase())) : allTickets;
+if (ONLY.size) {
+  const found = new Set(tickets.map((t) => String(t["Attendee Email"] || "").trim().toLowerCase()));
+  const missing = [...ONLY].filter((e) => !found.has(e));
+  if (missing.length) { console.error(`--only: not on the spreadsheet: ${missing.join(", ")}`); process.exit(1); }
+  console.log(`--only: ${tickets.length} of ${allTickets.length} tickets (${[...ONLY].join(", ")}). Everyone else is left alone.`);
+}
 const REQUIRED = ["Order", "Attendee Name", "Attendee Email", "Team", "Role", "Payment Status"];
 const ANSWER_COLS = ["Team or Group Affiliation", "No Refunds / No Weather Cancel", "Read & Agree to CONOP",
   "Sleep in Field & Night Ops", "Bring 1 Case of Water", "Night Optic Device Survey", "Request Leadership Position"];
@@ -228,7 +294,9 @@ for (const t of tickets) {
   if (norm(t["Request Leadership Position"]) === "yes") notes.push("requested a leadership position");
   if (t["Discount Code"]) notes.push(`paid $${t["Amount Paid"]} with code ${t["Discount Code"]}`);
 
-  if (team && role) {
+  // An already-booked ticket is skipped, so it adds no seat (it's already in
+  // existingBookings).
+  if (team && role && !writes[writes.length - 1].already) {
     simulated.push({
       attendeeCount: 1,
       selections: [
@@ -263,7 +331,7 @@ for (const g of groups) {
     console.log(`  ${teamName}${c.label}: ${after}/${c.capacity}${flag}`);
   }
 }
-const totalAfter = existingBookings.length + tickets.length;
+const totalAfter = existingBookings.length + writes.filter((w) => !w.already).length;
 if (ev.maxCapacity) console.log(`  Event total: ${totalAfter}/${ev.maxCapacity}`);
 
 console.log("\nSUMMARY");
