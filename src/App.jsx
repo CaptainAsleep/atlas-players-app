@@ -11616,7 +11616,7 @@ function SettingsScreen({ profile, user, onBack, onOpenAccount, onOpenAppearance
         <div className="lg:col-start-2">
         <Eyebrow>Support</Eyebrow>
         <div className="px-4 mb-2.5" style={cardStyle}>
-          <SettingsRow first icon={AlertTriangle} label="Report a concern" value="Discord" href="https://discord.gg/4FFyd2qAs" />
+          <SettingsRow first icon={AlertTriangle} label="Report a concern" value="Discord" href="https://discord.gg/P2TMvXkznr" />
         </div>
         <FeedbackPanel />
         </div>
