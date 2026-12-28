@@ -16,6 +16,7 @@ import { prunePicks, roleKeysFor, missingGroupsFor, ticketEntryCents, picksLabel
   copyableQuestionIds, effectiveAnswers, ticketQuestionState, pickedChoice, activeGroupsFor, applyDiscount } from "../lib/ticketCheckout";
 import { readYouthRules, childYouthStatus } from "../lib/youthRules";
 import { currentPriceText } from "../lib/eventClose";
+import { attendanceHidden } from "../lib/attendance";
 import { eventLinkList } from "../lib/eventLinks";
 import { hasVenueWaiver } from "../lib/venueWaiver";
 import { guardianAbsentNoticeText } from "../lib/waiverText";
@@ -486,6 +487,7 @@ export default function GuestCheckout({ appCheckReady }) {
         picks={v.picks}
         onPick={(g, choiceId) => upd(v.key, (t) => { const next = { ...t.picks, ...v.picks }; if (choiceId) next[g.id] = choiceId; else delete next[g.id]; return { ...t, picks: prunePicks(groups, next) }; })}
         choiceLeft={choiceLeftFor(v.key)}
+        hideLeft={attendanceHidden(ev)}
         catalog={catalog}
         addons={v.addons}
         onAddonQty={(id, qty) => upd(v.key, (t) => { const next = { ...t.addons }; if (qty > 0) next[id] = qty; else delete next[id]; return { ...t, addons: next }; })}

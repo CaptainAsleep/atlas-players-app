@@ -52,6 +52,7 @@ import { GUARDIAN_NOTICE_TEXT, guardianAbsentNoticeText } from "./lib/waiverText
 import { ScheduleSection, ScheduleCardLink } from "./EventSchedule";
 import { readYouthRules, childYouthStatus, youthRulesSummary } from "./lib/youthRules";
 import { hasVenueWaiver } from "./lib/venueWaiver";
+import { attendanceHidden, friendBookings } from "./lib/attendance";
 import { hasPackingList } from "./lib/packingList";
 import { PackingListPreview, PackingListCard } from "./PackingList";
 import { FONTS } from "./theme";
@@ -928,7 +929,7 @@ function EventCard({ ev, fallbackImageUrl, distanceMi, claimed, onClick, priceSt
           <div className="text-[11px] font-medium flex items-center gap-1" style={{ ...mono, color: T.ashFaint }}>
             <MapPin size={11} /> {distanceMi < 1 ? "<1 mi" : `${Math.round(distanceMi)} mi`}
           </div>
-        ) : ev.interestCount > 0 ? (
+        ) : ev.interestCount > 0 && !attendanceHidden(ev) ? (
           <div className="text-[11px] font-medium flex items-center gap-1" style={{ ...mono, color: T.ashFaint }}>
             <Heart size={11} /> {ev.interestCount} interested
           </div>
@@ -1042,8 +1043,9 @@ function CommunitySpotlight({ events, fields, onOpenEvent }) {
       >
         {events.map((ev, i) => {
           const field = fields.find((f) => f.id === ev.fieldId);
-          const booked = ev.bookedCount || 0;
-          const interested = ev.interestCount || 0;
+          const countsHidden = attendanceHidden(ev);
+          const booked = countsHidden ? 0 : ev.bookedCount || 0;
+          const interested = countsHidden ? 0 : ev.interestCount || 0;
           return (
             <button
               key={ev.id}
@@ -1070,7 +1072,7 @@ function CommunitySpotlight({ events, fields, onOpenEvent }) {
                 <div className="flex items-center gap-3 text-[11px] font-medium" style={{ ...mono, color: T.ashDim }}>
                   {booked > 0 && <span className="flex items-center gap-1"><Ticket size={11} /> {booked} reserved</span>}
                   {interested > 0 && <span className="flex items-center gap-1"><Heart size={11} /> {interested} interested</span>}
-                  {booked === 0 && interested === 0 && <span style={{ color: T.ashFaint }}>Coming up soon</span>}
+                  {!countsHidden && booked === 0 && interested === 0 && <span style={{ color: T.ashFaint }}>Coming up soon</span>}
                 </div>
                 <div className="text-[12px] font-semibold" style={{ ...mono, color: T.ash }}>{eventPriceLabel(ev, eventStateFor(ev, fields?.find((f) => f.id === ev.fieldId)))}</div>
               </div>
@@ -1431,7 +1433,7 @@ function FieldFacts({ field, rentalPick, rentalsOnly = false, only = null }) {
                     )}
                     {offered && left != null ? (
                       <div className="text-[11px] font-semibold mt-0.5" style={{ ...mono, color: left === 0 ? T.alert : left <= 3 ? T.alert : T.good }}>
-                        {left === 0 ? "Sold out" : `${left} left`}
+                        {left === 0 ? "Sold out" : rentalPick.hideLeft ? "Available" : `${left} left`}
                       </div>
                     ) : !offered && stockTotal != null ? (
                       <div className="text-[11px] mt-0.5" style={{ ...mono, color: T.ashFaint }}>{stockTotal} per event</div>
@@ -2891,7 +2893,7 @@ function ImageViewer({ src, alt = "", onClose, children = null }) {
 
 function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favorited, onToggleFavorite, user, profile, signature, signWaiver, dependents = [], signedDependentIds = [], signedAbsentDependentIds = [],
   venueSignature = null, signedVenueDependentIds = [], signAbsentAck,
-  myBooking, myBookingLoading, whosGoing, whosGoingLoading, whosInterested, whosInterestedLoading, bookEvent, cancelBooking, createBookingCheckout,
+  myBooking, myBookingLoading, whosGoing, whosGoingLoading, whosInterested, whosInterestedLoading, friendUids = [], bookEvent, cancelBooking, createBookingCheckout,
   fieldVouchers, redeemVoucher, teamTicketsSlot = null, venueField = null, embedded = false }) {
   const { T, display, body, mono, theme } = useTheme();
   // embedded = shown beside the Schedule list on desktop.
@@ -3403,11 +3405,14 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   const myBookingCode = useBookingCode(myBooking ? user?.uid : null, ev.id);
   // A parent's child-only booking shows the kids who are actually playing,
   // not the parent who booked them.
-  const whosGoingEntries = (whosGoing || []).flatMap((b) =>
+  // Host turned attendance off: only the player's own friends, no totals.
+  const hideAttendance = attendanceHidden(ev);
+  const whosGoingEntries = hideAttendance ? friendBookings(whosGoing, friendUids) : (whosGoing || []).flatMap((b) =>
     b.guardianPlaying === false && Array.isArray(b.attendees)
       ? b.attendees.filter((a) => a?.kind === "minor").map((a, i) => ({ uid: `${b.uid}-child-${i}`, callsign: a.callsign || "Player", avatarUrl: null }))
       : [b]
   );
+  const interestedEntries = hideAttendance ? [] : whosInterested;
   const [shareState, setShareState] = useState(null); // "copied" briefly, to confirm the clipboard fallback
 
   // Soft cap: reservations never lock. Past the cap we just tell the player
@@ -3861,7 +3866,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                   : (field?.city && <div className="text-[12px]" style={{ ...body, color: T.ashFaint }}>{field.city}</div>)}
               </div>
             </button>
-            {ev.interestCount > 0 && (
+            {ev.interestCount > 0 && !hideAttendance && (
               <>
                 <div className="h-px" style={{ background: T.line }} />
                 <button onClick={() => setShowAttendees(true)} className="flex gap-3 items-center text-left w-full">
@@ -3998,7 +4003,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     <>
           {!whosGoingLoading && whosGoingEntries.length > 0 && (
             <button onClick={() => setShowAttendees(true)} className="p-4 text-left w-full" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
-              <Eyebrow>Who's Going ({whosGoingEntries.length})</Eyebrow>
+              <Eyebrow>{hideAttendance ? "Friends Going" : `Who's Going (${whosGoingEntries.length})`}</Eyebrow>
               <div className="flex flex-wrap gap-2 mt-1">
                 {whosGoingEntries.slice(0, 12).map((b) => (
                   b.avatarUrl ? (
@@ -4042,7 +4047,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                       className="px-3 py-2 text-[12px] font-semibold"
                       style={{ ...body, color: picked ? T.inverse : T.ashDim, background: picked ? T.cta : T.panelAlt, borderRadius: 999, opacity: unavailable ? 0.45 : 1 }}
                     >
-                      {c.label}{extra}{unavailable ? (left === 0 ? " — Full" : ` — ${left} left`) : ""}
+                      {c.label}{extra}{unavailable ? (left === 0 ? " — Full" : hideAttendance ? " — Not enough spots" : ` — ${left} left`) : ""}
                     </button>
                   );
                 })}
@@ -4220,6 +4225,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                 return { ...d, picks: prunePicks(selectionGroups, next) };
               })}
               choiceLeft={choiceLeftFor(v.key)}
+              hideLeft={hideAttendance}
               catalog={rentalCatalog}
               addons={v.addons}
               onAddonQty={(id, qty) => updTicket(v.key, (d) => {
@@ -4491,6 +4497,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               options: !ticketMode && rentalOptions.length > 0 && !myBooking && !salesClosed && !ev.canceled && !usingVoucher ? rentalOptions : [],
               quantities: rentalQty,
               caps: rentalCaps,
+              hideLeft: hideAttendance,
               onSetQty: setRentalCount,
             }}
           />
@@ -4625,7 +4632,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               {dayOfPending && !usingVoucher && !myBooking && (
                 <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>Prepay price · {displayPrice(ev.dayOfPrice)} on game day</div>
               )}
-              {typeof ev.maxCapacity === "number" && (
+              {typeof ev.maxCapacity === "number" && !hideAttendance && (
                 <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>{ev.bookedCount || 0} / {ev.maxCapacity} reserved</div>
               )}
               </>)}
@@ -4865,7 +4872,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             style={{ background: T.void, borderTopLeftRadius: 16, borderTopRightRadius: 16 }}
           >
             <div className="sticky top-0 px-5 pt-4 pb-3 flex items-center justify-between" style={{ background: T.void, borderBottom: `1px solid ${T.line}` }}>
-              <h2 className="text-[16px] font-semibold" style={{ ...display, color: T.ash }}>Who's In</h2>
+              <h2 className="text-[16px] font-semibold" style={{ ...display, color: T.ash }}>{hideAttendance ? "Friends Going" : "Who's In"}</h2>
               <button onClick={() => setShowAttendees(false)} className="w-8 h-8 flex items-center justify-center">
                 <X size={18} color={T.ashDim} />
               </button>
@@ -4877,7 +4884,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                 <>
                   {whosGoingEntries.length > 0 && (
                     <>
-                      <Eyebrow>Reserved ({whosGoingEntries.length})</Eyebrow>
+                      {!hideAttendance && <Eyebrow>Reserved ({whosGoingEntries.length})</Eyebrow>}
                       <div className="flex flex-col gap-2 mb-5 mt-1">
                         {whosGoingEntries.map((b) => (
                           <div key={b.uid} className="flex items-center gap-3">
@@ -4894,11 +4901,11 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                       </div>
                     </>
                   )}
-                  {whosInterested.length > 0 && (
+                  {interestedEntries.length > 0 && (
                     <>
-                      <Eyebrow>Interested ({whosInterested.length})</Eyebrow>
+                      <Eyebrow>Interested ({interestedEntries.length})</Eyebrow>
                       <div className="flex flex-col gap-2 mt-1">
-                        {whosInterested.map((p) => (
+                        {interestedEntries.map((p) => (
                           <div key={p.uid} className="flex items-center gap-3">
                             {p.avatarUrl ? (
                               <div className="w-9 h-9 flex-shrink-0" style={{ backgroundImage: `url("${p.avatarUrl}")`, backgroundSize: "cover", backgroundPosition: "center", borderRadius: 999, border: `1px solid ${T.line}` }} />
@@ -4913,7 +4920,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                       </div>
                     </>
                   )}
-                  {whosGoingEntries.length === 0 && whosInterested.length === 0 && (
+                  {whosGoingEntries.length === 0 && interestedEntries.length === 0 && (
                     <p className="text-[13px] py-6 text-center" style={{ ...body, color: T.ashFaint }}>No one yet.</p>
                   )}
                 </>
@@ -4997,6 +5004,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                   options: !ticketMode && rentalOptions.length > 0 && !myBooking && !salesClosed && !ev.canceled && !usingVoucher ? rentalOptions : [],
                   quantities: rentalQty,
                   caps: rentalCaps,
+                  hideLeft: hideAttendance,
                   onSetQty: setRentalCount,
                 }}
               />
@@ -13331,6 +13339,7 @@ function AppShell() {
         whosGoing={whosGoing}
         whosGoingLoading={whosGoingLoading}
         whosInterested={whosInterested}
+        friendUids={friends.map((f) => f.uid)}
         whosInterestedLoading={whosInterestedLoading}
         bookEvent={bookEvent}
         cancelBooking={cancelBooking}
