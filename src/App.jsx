@@ -239,6 +239,28 @@ function noPayoutsPriceTBA(ev, field) {
   if (!field?.ownerId || field.bookingsLive) return false;
   return isBlankPriceText(ev.price);
 }
+// No price at unclaimed fields (2026-12-29, per Michael): with no owner on
+// Atlas, nobody stands behind a listed "$25" or "Free", and booking there is
+// closed anyway (fieldUnclaimed on the event page, bookFreeEvent and
+// createBookingCheckout on the server). Players see no price at all rather
+// than one they might take as final. Derived in AppShell like _noPayoutsTBA,
+// never stored. Organizer-hosted Majors keep their price. While fields are
+// still loading every field event is treated this way, so an unclaimed
+// field's price never flashes on screen before the fields list arrives.
+function unclaimedFieldNoPrice(ev, field, fieldsLoading = false) {
+  if (!ev || (ev.isMajor && ev.hostOwnerId)) return false;
+  if (fieldsLoading) return true;
+  return !!field && !field.ownerId;
+}
+function isPriceHidden(ev) {
+  return !!ev?._unclaimedNoPrice;
+}
+// The number the price filter and price sort use; null (unknown) when the
+// price is hidden, so those events neither drop out of a max-price filter
+// nor sort by a price the player can't see.
+function listedPriceNumber(ev, state) {
+  return isPriceHidden(ev) ? null : parsePrice(currentPriceText(ev, state));
+}
 // "$20 · $25 day of" before game day, "$25" on game day, plain price otherwise.
 // Legal review 2026-12-13 (FTC fee rule): a plain dollar price is shown
 // all-in, with the Atlas Fee the player would pay for one ticket included,
@@ -254,7 +276,9 @@ function allInPriceText(ev, field, price) {
   const text = totalCents % 100 === 0 ? `$${totalCents / 100}` : `$${(totalCents / 100).toFixed(2)}`;
   return feeCents > 0 ? `${text} incl. fee` : text;
 }
+// Null when the price is hidden (unclaimed field): callers show nothing.
 function eventPriceLabel(ev, state, field) {
+  if (isPriceHidden(ev)) return null;
   // priceTBD (2026-12-14): listed before the owner has set a price, e.g. an
   // admin-seeded event at a claimed field. Never shown as "Free".
   if (isPriceTBA(ev)) return "Price TBA";
@@ -937,12 +961,14 @@ function EventCard({ ev, fallbackImageUrl, distanceMi, claimed, onClick, priceSt
           {isToday && <Tag tone="live">TODAY</Tag>}
           {salesClosedTag && <Tag tone="alert">SALES CLOSED</Tag>}
         </div>
+        {!isPriceHidden(ev) && (
         <div
           className="absolute bottom-2.5 left-3 text-[13px] font-semibold px-2.5 py-1.5"
           style={{ ...mono, background: "rgba(21,84,184,0.85)", color: "#fff", borderRadius: T.rPill }}
         >
           {eventPriceLabel(ev, priceState ?? eventStateFor(ev), field)}
         </div>
+        )}
         {ev.checkInPatch?.imageUrl && (
           <div
             className="absolute bottom-2.5 right-3 flex items-center gap-1.5 pl-1 pr-2.5 py-1"
@@ -1107,7 +1133,7 @@ function CommunitySpotlight({ events, fields, onOpenEvent }) {
                   {interested > 0 && <span className="flex items-center gap-1"><Heart size={11} /> {interested} interested</span>}
                   {!countsHidden && booked === 0 && interested === 0 && <span style={{ color: T.ashFaint }}>Coming up soon</span>}
                 </div>
-                <div className="text-[12px] font-semibold" style={{ ...mono, color: T.ash }}>{eventPriceLabel(ev, eventStateFor(ev, fields?.find((f) => f.id === ev.fieldId)), fields?.find((f) => f.id === ev.fieldId))}</div>
+                {!isPriceHidden(ev) && <div className="text-[12px] font-semibold" style={{ ...mono, color: T.ash }}>{eventPriceLabel(ev, eventStateFor(ev, fields?.find((f) => f.id === ev.fieldId)), fields?.find((f) => f.id === ev.fieldId))}</div>}
               </div>
             </button>
           );
@@ -1924,7 +1950,7 @@ function HomeScreen({
     if (dateFrom && (ev.endDate || ev.date) < dateFrom) return false;
     if (dateTo && ev.date > dateTo) return false;
     if (maxPrice !== null) {
-      const p = parsePrice(currentPriceText(ev, eventStateFor(ev, fields.find((f) => f.id === ev.fieldId))));
+      const p = listedPriceNumber(ev, eventStateFor(ev, fields.find((f) => f.id === ev.fieldId)));
       if (p !== null && p > maxPrice) return false;
     }
     return true;
@@ -1974,7 +2000,7 @@ function HomeScreen({
     );
   } else if (sortBy === "price") {
     filteredEvents = [...filteredEvents].sort(
-      (a, b) => (parsePrice(currentPriceText(a, eventStateFor(a, fields.find((f) => f.id === a.fieldId)))) ?? Infinity) - (parsePrice(currentPriceText(b, eventStateFor(b, fields.find((f) => f.id === b.fieldId)))) ?? Infinity)
+      (a, b) => (listedPriceNumber(a, eventStateFor(a, fields.find((f) => f.id === a.fieldId))) ?? Infinity) - (listedPriceNumber(b, eventStateFor(b, fields.find((f) => f.id === b.fieldId))) ?? Infinity)
     );
   } else if (nearbyOnly) {
     // No explicit sort chosen, but Nearby is on — nearest-first is still the
@@ -3083,7 +3109,11 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   const priceTextHasDigits = /\d/.test(String(nowPriceText || ""));
   const priceIsAmbiguousText = !isBlankPriceText(nowPriceText) && !priceTextHasDigits;
   const formattedEntryPrice = entryPriceCents % 100 === 0 ? `$${entryPriceCents / 100}` : `$${(entryPriceCents / 100).toFixed(2)}`;
-  const priceDisplayText = isPriceTBA(ev)
+  // Blank while hidden (unclaimed field, or fields still loading); once
+  // fields load, an unclaimed field's bar says "Booking Unavailable" instead.
+  const priceDisplayText = isPriceHidden(ev)
+    ? ""
+    : isPriceTBA(ev)
     ? "Price TBA"
     : choiceMissing
     ? (nowPriceText || field?.admission || "Choose an option above")
@@ -4059,7 +4089,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   );
   const bGroups = (
     <>
-          {!ticketMode && activeGroups.length > 0 && !myBooking && !salesClosed && !ev.canceled && activeGroups.map((g) => (
+          {!ticketMode && activeGroups.length > 0 && !myBooking && !salesClosed && !ev.canceled && !fieldUnclaimed && activeGroups.map((g) => (
             <div key={g.id} className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, outline: missingGroup?.id === g.id ? `1.5px solid ${T.accent}` : "none", outlineOffset: -1 }}>
               <Eyebrow>{groupTitle(g)}{g.required ? "" : " (optional)"}</Eyebrow>
               <div className="flex flex-wrap gap-2">
@@ -4094,7 +4124,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   );
   const bPrice = (
     <>
-          {priceOptions?.choices?.length > 0 && !myBooking && !salesClosed && !ev.canceled && (
+          {priceOptions?.choices?.length > 0 && !myBooking && !salesClosed && !ev.canceled && !fieldUnclaimed && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, outline: choiceMissing ? `1.5px solid ${T.accent}` : "none", outlineOffset: -1 }}>
               <Eyebrow>{priceOptions.label}{priceOptions.required ? "" : " (optional)"}</Eyebrow>
               <div className="flex flex-wrap gap-2">
@@ -4539,7 +4569,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             field={ev.isMajor ? { rentals: ev.rentals } : field}
             rentalsOnly={!!ev.isMajor}
             rentalPick={{
-              options: !ticketMode && rentalOptions.length > 0 && !myBooking && !salesClosed && !ev.canceled && !usingVoucher ? rentalOptions : [],
+              options: !ticketMode && rentalOptions.length > 0 && !myBooking && !salesClosed && !ev.canceled && !usingVoucher && !fieldUnclaimed ? rentalOptions : [],
               quantities: rentalQty,
               caps: rentalCaps,
               hideLeft: hideAttendance,
@@ -4674,7 +4704,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                   {[attendeeCount > 1 ? `${attendeeCount} tickets` : null, addedFeeCents > 0 ? `includes ${fmtCents(addedFeeCents)} Atlas Fee` : null].filter(Boolean).join(" · ")}
                 </div>
               )}
-              {dayOfPending && !usingVoucher && !myBooking && (
+              {dayOfPending && !usingVoucher && !myBooking && !isPriceHidden(ev) && (
                 <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>Prepay price · {dayOfAllInCents > 0 ? `${fmtCents(dayOfAllInCents)}${addedFeeCents > 0 ? " incl. fee" : ""}` : displayPrice(ev.dayOfPrice)} on game day</div>
               )}
               {typeof ev.maxCapacity === "number" && !hideAttendance && (
@@ -5046,7 +5076,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                 rentalsOnly={!!ev.isMajor}
                 only="rentals"
                 rentalPick={{
-                  options: !ticketMode && rentalOptions.length > 0 && !myBooking && !salesClosed && !ev.canceled && !usingVoucher ? rentalOptions : [],
+                  options: !ticketMode && rentalOptions.length > 0 && !myBooking && !salesClosed && !ev.canceled && !usingVoucher && !fieldUnclaimed ? rentalOptions : [],
                   quantities: rentalQty,
                   caps: rentalCaps,
                   hideLeft: hideAttendance,
@@ -5351,7 +5381,7 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
                         <span className="text-[10px] font-semibold" style={{ ...mono, color: T.ashDim }}>Patch</span>
                       </div>
                     )}
-                    <div className="text-[13px] font-semibold" style={{ ...mono, color: T.accent }}>{isPriceTBA(s) ? "Price TBA" : allInPriceText(s, field, s.price)}</div>
+                    {!(isPriceHidden(s) || unclaimedFieldNoPrice(s, field)) && <div className="text-[13px] font-semibold" style={{ ...mono, color: T.accent }}>{isPriceTBA(s) ? "Price TBA" : allInPriceText(s, field, s.price)}</div>}
                   </button>
                 ))}
               </div>
@@ -7259,7 +7289,7 @@ function TeamEventCard({ team, event, user, profile, isMember, isOfficer, onEdit
         </div>
         {event._atlas && <div className="mt-1"><Tag tone="accent">ON ATLAS</Tag></div>}
         <div className="text-[12px] mt-1" style={{ ...body, color: T.ashDim }}>
-          {formatDate(event.date, event.endDate)}{timeLine ? ` · ${timeLine}` : ""}{event._atlas ? ` · ${eventPriceLabel(event._atlas, eventStateFor(event._atlas))}` : ""}
+          {formatDate(event.date, event.endDate)}{timeLine ? ` · ${timeLine}` : ""}{event._atlas && !isPriceHidden(event._atlas) ? ` · ${eventPriceLabel(event._atlas, eventStateFor(event._atlas))}` : ""}
         </div>
         {(location || event.regionalArea) && (
           <div className="flex items-center gap-1.5 mt-1">
@@ -12761,6 +12791,8 @@ function AppShell() {
   );
   // Delisted fields (status "delisted", 2026-11-16): their events stay in
   // Firestore but are dropped here so they never surface anywhere in the app.
+  // No price at unclaimed fields (2026-12-29, _unclaimedNoPrice) is flagged
+  // the same way, through isPriceHidden.
   // Price TBA at claimed fields without payouts (2026-12-29): flagged here,
   // once, so every card, list, map and detail view picks it up through
   // isPriceTBA. Client-only key; nothing writes events back from this list.
@@ -12768,8 +12800,12 @@ function AppShell() {
     const delisted = new Set(fields.filter((f) => f.status === "delisted").map((f) => f.id));
     const byId = new Map(fields.map((f) => [f.id, f]));
     const shown = delisted.size ? allEvents.filter((e) => !delisted.has(e.fieldId)) : allEvents;
-    return shown.map((e) => (noPayoutsPriceTBA(e, byId.get(e.fieldId)) ? { ...e, _noPayoutsTBA: true } : e));
-  }, [allEvents, fields]);
+    return shown.map((e) => {
+      const f = byId.get(e.fieldId);
+      if (unclaimedFieldNoPrice(e, f, fieldsLoading)) return { ...e, _unclaimedNoPrice: true };
+      return noPayoutsPriceTBA(e, f) ? { ...e, _noPayoutsTBA: true } : e;
+    });
+  }, [allEvents, fields, fieldsLoading]);
   const { user, profile, authLoading, signUp, signIn, signInWithGoogle, sendPasswordReset, signOut, updateProfileFields, changePassword, uploadAvatar, setCardCrop, updateLanguage, deleteAccount, deactivateAccount, acceptTerms, completeOnboarding, sendVerificationEmail, syncEmailVerification } = useAuth();
   // Test organizer events (2026-11-23) only exist for TEST_VIEWER_UIDS. Every
   // list, search, map and detail view reads this one list, so they vanish

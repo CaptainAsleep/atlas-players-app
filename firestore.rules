@@ -1329,6 +1329,15 @@ service cloud.firestore {
       allow read: if true;
     }
 
+    // Admin portal Skins page (2026-12-29): counts how many players own
+    // each skin with a collectionGroup("skins") query. Admin read only, same
+    // as the nested users/{userId}/skins rule; this {path=**} form is the
+    // only one collection-group queries honor (see the patches note above).
+    // "skins" only ever exists under users/. Writes stay server-only.
+    match /{path=**}/skins/{skinId} {
+      allow read: if isAdmin();
+    }
+
     // Field Staff Logins (2026-10-27): a staff member finds their own grants
     // with a collectionGroup("staff") where uid == me query. "staff" only
     // ever exists under fields/. Needs the collection-group uid index in
