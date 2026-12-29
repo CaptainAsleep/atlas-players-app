@@ -1,17 +1,98 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SKINS, FREE_LOOKS, SkinError, skinById, isOnSale, isKnownLook, bundleOffer, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant } from "./skins.js";
+import { SKINS, FREE_LOOKS, SkinError, skinById, isOnSale, isKnownLook, bundleOffer, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant, eventPerkSkin, bookingEarnsPerk, grantPerkSkin, BUNDLES } from "./skins.js";
 
 const CORE = ["ridgeline", "ridgeline-black", "m81", "gunmetal", "neon"];
 
-test("catalog: five core skins at 99c with valid ids", () => {
-  assert.deepEqual(SKINS.map((s) => s.id), CORE);
+const WINTER = ["black-ice", "midnight-camo", "forest-bronze", "tokyo-night", "ucp"];
+const MIRE_EVENT = "KnMEwjytfSxaeTl6QTyC";
+const IN_DROP = Date.parse("2027-02-01T12:00:00Z");
+
+test("catalog: core, winter and the event perk", () => {
+  assert.deepEqual(SKINS.map((s) => s.id), [...CORE, ...WINTER, "black-mire"]);
   for (const s of SKINS) {
-    assert.equal(s.priceCents, 99);
-    assert.equal(s.collection, "core");
     assert.match(s.id, /^[a-z0-9-]{1,40}$/);
+    if (!s.perkEventId) assert.equal(s.priceCents, 99);
   }
   assert.deepEqual(FREE_LOOKS, ["light", "dark"]);
+});
+
+test("display catalog in the player app matches the server's", async () => {
+  const client = await import("../src/skins.js");
+  assert.deepEqual(client.SKINS.map(({ swatch, ...s }) => s), SKINS);
+  assert.deepEqual(client.BUNDLE_PRICE_BY_REMAINING, { 5: 399, 4: 299, 3: 199 });
+  for (const id of Object.keys(BUNDLES)) {
+    assert.equal(client.COLLECTIONS[id].name, BUNDLES[id]);
+    assert.deepEqual(client.bundleOffer([], IN_DROP, id), bundleOffer([], IN_DROP, id));
+  }
+  for (const s of client.SKINS) assert.ok(client.COLLECTIONS[s.collection], s.collection);
+});
+
+test("winter drop runs Jan 1 through the end of Mar 1, Eastern", () => {
+  for (const id of WINTER) {
+    const on = (t) => isOnSale(skinById(id), Date.parse(t));
+    assert.equal(on("2026-12-31T23:59:59-05:00"), false);
+    assert.equal(on("2027-01-01T00:00:00-05:00"), true);
+    assert.equal(on("2027-03-01T23:59:59-05:00"), true);
+    assert.equal(on("2027-03-02T00:00:00-05:00"), false);
+  }
+});
+
+test("The Originals stay on sale before, during and after a drop", () => {
+  for (const t of ["2026-12-29T00:00:00Z", "2027-02-01T00:00:00Z", "2027-06-01T00:00:00Z", "2035-01-01T00:00:00Z"]) {
+    for (const id of CORE) assert.equal(isOnSale(skinById(id), Date.parse(t)), true, `${id} ${t}`);
+    assert.equal(bundleOffer([], Date.parse(t)).priceCents, 399);
+  }
+});
+
+test("winter bundle is its own set and doesn't touch The Originals", () => {
+  assert.deepEqual(bundleOffer([], IN_DROP, "winter"), { skinIds: WINTER, priceCents: 399, complete: true });
+  assert.deepEqual(bundleOffer(CORE, IN_DROP, "winter").skinIds, WINTER);
+  assert.deepEqual(bundleOffer(WINTER, IN_DROP).skinIds, CORE);
+  assert.equal(bundleOffer(["ucp"], IN_DROP, "winter").priceCents, 299);
+  assert.equal(bundleOffer([], Date.parse("2027-04-01T00:00:00Z"), "winter"), null);
+  assert.equal(bundleOffer([], IN_DROP, "black-mire"), null);
+  assert.equal(bundleOffer([], IN_DROP, "constructor"), null);
+  const req = normalizeSkinRequest({ bundle: "winter" });
+  assert.deepEqual(req, { bundle: true, collection: "winter", skinIds: [] });
+  assert.equal(skinKeyPart(req), "skins:bundle:winter");
+  const p = resolveSkinPurchase(req, ["neon"], IN_DROP);
+  assert.equal(p.totalCents, 399);
+  assert.equal(p.lineItems[0].name, "Atlas skin bundle: Winter Drop (5 skins)");
+  assert.deepEqual(parseSkinMetadata(skinMetadata(req, p)), { skinIds: WINTER, via: "bundle", skinCents: 399 });
+  assert.throws(() => resolveSkinPurchase(req, [], Date.parse("2026-12-30T00:00:00Z")), /isn't available/);
+  assert.deepEqual(normalizeSkinRequest({ bundle: "core" }), { bundle: true, skinIds: [] });
+  assert.throws(() => normalizeSkinRequest({ bundle: "nope" }), SkinError);
+  assert.throws(() => normalizeSkinRequest({ bundle: "constructor" }), SkinError);
+});
+
+test("Black Mire can't be bought, at any time", () => {
+  for (const t of ["2026-12-29T00:00:00Z", "2027-02-01T00:00:00Z", "2028-01-01T00:00:00Z"]) {
+    assert.throws(() => resolveSkinPurchase({ bundle: false, skinIds: ["black-mire"] }, [], Date.parse(t)), /isn't available/);
+  }
+  assert.equal(isKnownLook("black-mire"), true);
+});
+
+test("perk skin: only its event, only paid tickets", () => {
+  assert.equal(eventPerkSkin(MIRE_EVENT).id, "black-mire");
+  for (const id of ["other", "", null, undefined]) assert.equal(eventPerkSkin(id), null);
+  assert.equal(bookingEarnsPerk({ paid: true, source: "import" }), true);
+  for (const b of [{ paid: false }, { paid: "true" }, {}, null, undefined]) assert.equal(bookingEarnsPerk(b), false);
+});
+
+test("grantPerkSkin writes once, never overwrites, passes real errors on", async () => {
+  const store = {};
+  const ref = (p) => ({
+    collection: (c) => ({ doc: (d) => ref(`${p}/${c}/${d}`) }),
+    create: async (v) => { if (p in store) throw Object.assign(new Error("exists"), { code: 6 }); store[p] = v; },
+  });
+  const db = { collection: (c) => ({ doc: (d) => ref(`${c}/${d}`) }) };
+  const args = { uid: "u1", eventId: MIRE_EVENT, skinId: "black-mire", now: new Date(0) };
+  assert.equal(await grantPerkSkin(db, args), true);
+  assert.equal(await grantPerkSkin(db, { ...args, now: new Date(9) }), false);
+  assert.deepEqual(store, { "users/u1/skins/black-mire": { acquiredAt: new Date(0), via: "event", eventId: MIRE_EVENT, sessionId: null } });
+  const down = { collection: () => ({ doc: () => ({ collection: () => ({ doc: () => ({ create: async () => { throw Object.assign(new Error("down"), { code: 14 }); } }) }) }) }) };
+  await assert.rejects(grantPerkSkin(down, args), /down/);
 });
 
 test("isOnSale honors sale windows; core skins are always on sale", () => {

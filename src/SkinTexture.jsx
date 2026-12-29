@@ -1,4 +1,25 @@
 import React, { useMemo } from "react";
+import blackIceHead from "./assets/skins/black-ice-head.webp";
+import blackIceHero from "./assets/skins/black-ice-hero.webp";
+import forestHead from "./assets/skins/forest-bronze-head.webp";
+import forestHero from "./assets/skins/forest-bronze-hero.webp";
+import tokyoHead from "./assets/skins/tokyo-night-head.webp";
+import tokyoHero from "./assets/skins/tokyo-night-hero.webp";
+import ucpHead from "./assets/skins/ucp-head.webp";
+import ucpHero from "./assets/skins/ucp-hero.webp";
+import mireHead from "./assets/skins/black-mire-head.webp";
+import mireHero from "./assets/skins/black-mire-hero.webp";
+
+// T.texture = "image" (2026-12-28): finished art, too heavy to draw on the
+// phone. T.textureImage picks the pair: head = the wide header band, hero =
+// cards. Drawn by scripts/skin-textures.mjs.
+const IMAGES = {
+  "black-ice": { head: blackIceHead, hero: blackIceHero },
+  "forest-bronze": { head: forestHead, hero: forestHero },
+  "tokyo-night": { head: tokyoHead, hero: tokyoHero },
+  ucp: { head: ucpHead, hero: ucpHero },
+  "black-mire": { head: mireHead, hero: mireHero },
+};
 
 // Paid skins (2026-11-09): the decorative layer some skins draw behind the
 // Explore header band and the next-game hero card. Pure SVG, generated
@@ -100,7 +121,8 @@ export default function SkinTexture({ T, width = 400, height = 240, seedOffset =
   const kind = T?.texture;
   const camo = T?.camo;
   const isField = kind === "camo" && camo?.style === "field";
-  const fieldUrl = useMemo(() => (isField ? svgUrl(fieldCamoSvg(camo, width, height, seedOffset)) : null), [isField, camo, width, height, seedOffset]);
+  const art = kind === "image" ? IMAGES[T.textureImage] : null;
+  const camoUrl = useMemo(() => (isField ? svgUrl(fieldCamoSvg(camo, width, height, seedOffset)) : null), [isField, camo, width, height, seedOffset]);
   const parts = useMemo(() => {
     if (isField) return null;
     if (kind === "camo") return { blobs: camoBlobs(camo, width, height, seedOffset) };
@@ -115,6 +137,8 @@ export default function SkinTexture({ T, width = 400, height = 240, seedOffset =
     }
     return null;
   }, [isField, kind, camo, width, height, seedOffset]);
+  // withBase marks the header band; everything else is a card.
+  const fieldUrl = art ? `url("${withBase ? art.head : art.hero}")` : camoUrl;
   if (fieldUrl) {
     return (
       <div

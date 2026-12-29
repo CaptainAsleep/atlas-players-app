@@ -9,7 +9,10 @@
 // back; if it's the look they have equipped, they're switched to Light
 // (the appearance rule re-checks ownership on every write to their user
 // doc, so leaving it equipped would block their own profile edits).
+// "all" instead of a skin id gives every skin in the catalog, including
+// limited drops and event skins, and skips the ones they already own.
 //   node grant-skin.mjs "Doctor Lamao" neon
+//   node grant-skin.mjs "Doctor Lamao" all --apply
 //   node grant-skin.mjs "Doctor Lamao" neon --apply
 //   node grant-skin.mjs "Doctor Lamao" neon --remove --apply
 import { initializeApp, cert } from "firebase-admin/app";
@@ -21,9 +24,10 @@ const args = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const APPLY = process.argv.includes("--apply");
 const REMOVE = process.argv.includes("--remove");
 const [callsign, skinId] = args;
+const ALL = skinId === "all" && !REMOVE;
 const skin = skinById(skinId);
-if (!callsign || !skin) {
-  console.log(`Usage: node grant-skin.mjs "<callsign>" <${SKINS.map((s) => s.id).join("|")}> [--remove] [--apply]`);
+if (!callsign || (!skin && !ALL)) {
+  console.log(`Usage: node grant-skin.mjs "<callsign>" <${SKINS.map((s) => s.id).join("|")}|all> [--remove] [--apply]`);
   process.exit(1);
 }
 const sa = JSON.parse(readFileSync(new URL("./serviceAccountKey.json", import.meta.url)));
@@ -40,6 +44,19 @@ if (matches.length !== 1) {
 const uid = matches[0].id;
 const name = matches[0].data().callsign;
 const userRef = db.collection("users").doc(uid);
+if (ALL) {
+  if (!(await userRef.get()).exists) { console.log(`${name} (${uid}) has no users doc. Nothing changed.`); process.exit(1); }
+  const have = new Set((await userRef.collection("skins").get()).docs.map((d) => d.id));
+  const missing = SKINS.filter((s) => !have.has(s.id));
+  console.log(`${name} (${uid}): owns ${SKINS.length - missing.length} of ${SKINS.length}${missing.length ? `, gift ${missing.map((s) => s.name).join(", ")}` : ". Nothing to do."}`);
+  if (!missing.length) process.exit(0);
+  if (!APPLY) { console.log("Dry run only. Re-run with --apply to write."); process.exit(0); }
+  const batch = db.batch();
+  for (const s of missing) batch.create(userRef.collection("skins").doc(s.id), { acquiredAt: FieldValue.serverTimestamp(), via: "gift", sessionId: null });
+  await batch.commit();
+  console.log("Done.");
+  process.exit(0);
+}
 const skinRef = userRef.collection("skins").doc(skin.id);
 const [skinSnap, userSnap] = await Promise.all([skinRef.get(), userRef.get()]);
 if (!userSnap.exists) {

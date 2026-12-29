@@ -44,6 +44,14 @@ export default defineConfig({
         // for someone who has the app installed.
         navigateFallbackDenylist: [/^\/book\//, /^\/sign\//],
         runtimeCaching: [
+          // Skin art (2026-12-28): not in the precache, so nobody downloads
+          // skins they never see; kept once shown, so an equipped skin
+          // still looks right offline.
+          {
+            urlPattern: /\/assets\/(black-ice|forest-bronze|tokyo-night|ucp|black-mire)-(head|hero)-[^/]+\.webp$/,
+            handler: "CacheFirst",
+            options: { cacheName: "skin-art", expiration: { maxEntries: 20 } },
+          },
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
             handler: "CacheFirst",

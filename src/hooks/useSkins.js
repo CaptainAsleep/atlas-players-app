@@ -4,7 +4,8 @@ import { httpsCallable } from "firebase/functions";
 import { db, functions } from "../lib/firebase";
 
 // Paid skins (2026-11-09). Ownership lives at users/{uid}/skins/{skinId} and
-// is written ONLY by the Stripe webhook — this hook just listens, so a
+// is written ONLY by the server (Stripe webhook, or grantEventSkin for an
+// event's own skin) — this hook just listens, so a
 // purchase shows up here the moment payment is confirmed.
 export function useOwnedSkins(uid) {
   const [owned, setOwned] = useState([]);
@@ -33,7 +34,7 @@ export async function setSkinDropAlerts(uid, on) {
   await updateDoc(doc(db, "users", uid), { skinDropAlerts: !!on });
 }
 
-// { skinIds: [...] } or { bundle: true } -> Stripe Checkout URL. The server
+// { skinIds: [...] }, { bundle: true } (The Originals) or { bundle: "winter" } -> Stripe Checkout URL. The server
 // prices it; the client never sends a price.
 export async function startSkinCheckout(req) {
   const call = httpsCallable(functions, "createSkinCheckout");

@@ -28,7 +28,7 @@ import * as ownerAccounts from "./ownerAccounts.js";
 import { DISCOUNT_FLOOR_CENTS, discountKey, discountLabel, checkCodeUsable, applyDiscount } from "./discounts.js";
 import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit, answersDeleteBefore, renderMissingAnswersEmail } from "./answers.js";
 import { passedFeeCents as computePassedFeeCents } from "./fees.js";
-import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant } from "./skins.js";
+import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant, eventPerkSkin, bookingEarnsPerk, grantPerkSkin } from "./skins.js";
 import * as yir from "./yearInReview.js";
 import { checkoutAction, paymentKindOf, paymentIssueId, paymentIssueDoc, renderPaymentIssueAlert } from "./paymentSafety.js";
 
@@ -1208,6 +1208,10 @@ export const createBookingCheckout = onCall(
       skinReq = normalizeSkinRequest(request.data?.skins);
     } catch (err) {
       throw new HttpsError("invalid-argument", err.message);
+    }
+    // An event that comes with its own skin sells no others (2026-12-28).
+    if (skinReq && eventPerkSkin(eventId)) {
+      throw new HttpsError("failed-precondition", "Skins can't be added to this ticket. Refresh Atlas and try again.");
     }
     if (skinReq) {
       const ownedSkinsSnap = await db.collection("users").doc(uid).collection("skins").get();
@@ -7926,6 +7930,19 @@ async function removeChildCardCopies(db, publicId) {
   ]);
   await commitInChunks(db, [...cols.docs, ...shares.docs].map((d) => (b) => b.delete(d.ref)));
 }
+
+// Event perk skins (2026-12-28): a paid ticket to an event with its own skin
+// (perkEventId in skins.js) puts that skin on the ticket holder's account.
+// Runs off the booking doc, which only the server can create or mark paid,
+// so app, guest, imported and moved tickets are all covered in one place.
+// The skin is kept if the booking later goes away.
+export const grantEventSkin = onDocumentWritten("events/{eventId}/bookings/{uid}", async (event) => {
+  const { eventId, uid } = event.params;
+  const skin = eventPerkSkin(eventId);
+  if (!skin || !bookingEarnsPerk(event.data?.after?.data())) return;
+  if (bookingEarnsPerk(event.data?.before?.data())) return;
+  await grantPerkSkin(getFirestore(), { uid, eventId, skinId: skin.id });
+});
 
 // Paid skins (2026-11-09): grants an Appearance-screen purchase
 // (createSkinCheckout). Payment data is untrusted until it checks out: the

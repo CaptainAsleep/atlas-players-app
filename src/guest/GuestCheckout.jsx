@@ -20,6 +20,7 @@ import { attendanceHidden } from "../lib/attendance";
 import { eventLinkList } from "../lib/eventLinks";
 import { hasVenueWaiver } from "../lib/venueWaiver";
 import { guardianAbsentNoticeText } from "../lib/waiverText";
+import { EventPerkCard } from "../Skins";
 import { WaiverStep, nameKey } from "./WaiverStep";
 import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY } from "../legalText";
 
@@ -387,6 +388,7 @@ export default function GuestCheckout({ appCheckReady }) {
           <li className="mb-1">Add Atlas to your home screen: on iPhone open playerapp.airsoftatlas.app in Safari, tap Share, then Add to Home Screen. On Android, open it in Chrome and tap Install app.</li>
           <li className="mb-1">Open Atlas from your home screen and sign in. Your check-in QR and packing list are there.</li>
         </ol>
+        <EventPerkCard eventId={eventId} booked />
       </div>
     );
   }
@@ -612,6 +614,7 @@ export default function GuestCheckout({ appCheckReady }) {
 
   const leftCol = (
     <div className="flex flex-col gap-4">
+      <EventPerkCard eventId={eventId} />
       {buyerCard}
       {ticketCards}
       {tickets.length < MAX_TICKETS && (

@@ -60,10 +60,10 @@ import { httpsCallable } from "firebase/functions";
 import { functions as firebaseFunctions, reconnectFirestore } from "./lib/firebase";
 import { ThemeProvider, useTheme } from "./hooks/useTheme";
 // Paid skins (2026-11-09) — scope: project doc claude/atlas-skins-scope.md.
-import { AppearanceScreen, SkinPreviewChrome, SkinPurchaseSheet, SkinAddonPanel, EMPTY_SKIN_PICK, skinPickRequest, SkinsLaunchAnnouncement } from "./Skins";
+import { AppearanceScreen, SkinPreviewChrome, SkinPurchaseSheet, SkinAddonPanel, EventPerkCard, EMPTY_SKIN_PICK, skinPickRequest, SkinsLaunchAnnouncement } from "./Skins";
 import SkinTexture, { SkinHeaderBand } from "./SkinTexture";
 import { useOwnedSkins, saveAppearance, setSkinDropAlerts, markAnnouncementSeen } from "./hooks/useSkins";
-import { lookName, isPaidSkin } from "./skins";
+import { lookName, isPaidSkin, eventPerkSkin } from "./skins";
 import { isTestViewer } from "./testViewers";
 
 /* ---------- design tokens ---------- */
@@ -2894,8 +2894,8 @@ function ImageViewer({ src, alt = "", onClose, children = null }) {
 function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favorited, onToggleFavorite, user, profile, signature, signWaiver, dependents = [], signedDependentIds = [], signedAbsentDependentIds = [],
   venueSignature = null, signedVenueDependentIds = [], signAbsentAck,
   myBooking, myBookingLoading, whosGoing, whosGoingLoading, whosInterested, whosInterestedLoading, friendUids = [], bookEvent, cancelBooking, createBookingCheckout,
-  fieldVouchers, redeemVoucher, teamTicketsSlot = null, venueField = null, embedded = false }) {
-  const { T, display, body, mono, theme } = useTheme();
+  fieldVouchers, redeemVoucher, teamTicketsSlot = null, venueField = null, embedded = false, onEquipLook = null, onPreviewPerk = null, restoreDraft = null }) {
+  const { T, display, body, mono, theme, savedTheme } = useTheme();
   // embedded = shown beside the Schedule list on desktop.
   const isDesktop = useIsDesktop();
   const roomy = useMedia(DESKTOP_SPLIT_QUERY);
@@ -2959,10 +2959,10 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   const [showWaiver, setShowWaiver] = useState(false);
   // Which child profiles are coming. The guardian is always an attendee, so
   // this only tracks children; the server re-validates all of it.
-  const [selectedDependentIds, setSelectedDependentIds] = useState([]);
+  const [selectedDependentIds, setSelectedDependentIds] = useState(restoreDraft?.selectedDependentIds ?? []);
   // Child-only bookings: a parent with child profiles can untick themselves
   // and book only the kids (drop-off, or watching without playing).
-  const [includeSelf, setIncludeSelf] = useState(true);
+  const [includeSelf, setIncludeSelf] = useState(restoreDraft?.includeSelf ?? true);
   // Best-effort location, used only for the Walk-On Survivor check
   // server-side — kicked off the moment this screen mounts rather than
   // when the player actually taps Book/Sign, so the up-to-4s GPS wait
@@ -3133,8 +3133,8 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   const selectedDependents = dependents.filter((d) => selectedDependentIds.includes(d.id) && !dependentBlockReason(d));
   // Without child profiles there's no picker, so the player is always on.
   const guardianPlaying = includeSelf || dependents.length === 0;
-  const [guardianOnSiteTick, setGuardianOnSiteTick] = useState(false);
-  const [fullFaceTick, setFullFaceTick] = useState(false);
+  const [guardianOnSiteTick, setGuardianOnSiteTick] = useState(restoreDraft?.guardianOnSiteTick ?? false);
+  const [fullFaceTick, setFullFaceTick] = useState(restoreDraft?.fullFaceTick ?? false);
   const guardianBandKids = selectedDependents.filter((d) => dependentYouth(d).needsGuardian);
   const fullFaceKids = selectedDependents.filter((d) => dependentYouth(d).needsFullFace);
   const needsOnSiteTick = !guardianPlaying && guardianBandKids.length > 0;
@@ -3145,7 +3145,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   // from the waivers (RealSim decision 13, 2026-11-28). Each child gets an
   // acknowledgement doc the first time; the server requires it on every
   // child-only booking, waiver or not.
-  const [absentTick, setAbsentTick] = useState(false);
+  const [absentTick, setAbsentTick] = useState(restoreDraft?.absentTick ?? false);
   const absentKidsTodo = guardianPlaying ? [] : selectedDependents.filter((d) => !signedAbsentDependentIds.includes(d.id));
   const needsAbsentTick = absentKidsTodo.length > 0;
   const absentMissing = needsAbsentTick && !absentTick;
@@ -3251,9 +3251,9 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     ...(guardianPlaying ? [{ key: SELF_KEY, name: profile?.callsign ? `You (${profile.callsign})` : "You", tag: "Adult" }] : []),
     ...selectedDependents.map((d) => ({ key: d.id, name: d.callsign || d.fullName || "Child", tag: "Child" })),
   ];
-  const [ticketData, setTicketData] = useState({}); // key -> { picks, addons, answers, copy }
-  const [openTicketKey, setOpenTicketKey] = useState(undefined); // undefined = first ticket with something left
-  const [rulesAgreed, setRulesAgreed] = useState(false);
+  const [ticketData, setTicketData] = useState(restoreDraft?.ticketData ?? {}); // key -> { picks, addons, answers, copy }
+  const [openTicketKey, setOpenTicketKey] = useState(restoreDraft?.openTicketKey); // undefined = first ticket with something left
+  const [rulesAgreed, setRulesAgreed] = useState(restoreDraft?.rulesAgreed ?? false);
   const updTicket = (key, fn) => setTicketData((prev) => ({ ...prev, [key]: fn(prev[key] || { picks: {}, addons: {}, answers: {}, copy: false }) }));
   const copyIds = useMemo(() => copyableQuestionIds(regForm), [regForm]);
   const ticketViews = (() => {
@@ -3286,7 +3286,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   // Discount code (Phase B4): checked by previewDiscountCode, applied here
   // with the server's own math (applyDiscount) so the total matches Stripe.
   const [codeInput, setCodeInput] = useState("");
-  const [appliedCode, setAppliedCode] = useState(null); // previewDiscountCode result
+  const [appliedCode, setAppliedCode] = useState(restoreDraft?.appliedCode ?? null); // previewDiscountCode result
   const [codeBusy, setCodeBusy] = useState(false);
   const [codeError, setCodeError] = useState("");
   const addonsCombined = (() => {
@@ -3390,7 +3390,9 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   // Skins only ride along on a booking that goes through Stripe: hidden on
   // voucher-paid and $0 bookings (no payment to attach them to — the
   // Appearance screen sells them there instead).
-  const skinAddonOn = isPaidEvent && !usingVoucher && !myBooking && !salesClosed && !ev.canceled;
+  // Also hidden on an event that comes with its own skin (ePerk below).
+  const perkSkin = eventPerkSkin(ev.id);
+  const skinAddonOn = !perkSkin && isPaidEvent && !usingVoucher && !myBooking && !salesClosed && !ev.canceled;
   const [checkoutOpenedInfo, setCheckoutOpenedInfo] = useState(false);
   // The Stripe Checkout URL, once the waiver is saved and the session is
   // created. The player opens it with a second tap on "Continue to
@@ -4485,6 +4487,18 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           )}
     </>
   );
+  // Trying the skin on leaves this page, so the half-filled ticket goes with
+  // it and comes back on exit (restoreDraft). Off once a checkout exists.
+  const previewPerk = onPreviewPerk && !bookingBusy && !pendingCheckoutUrl && !checkoutOpenedInfo
+    ? (id) => onPreviewPerk(id, { eventId: ev.id, selectedDependentIds, includeSelf, guardianOnSiteTick, fullFaceTick, absentTick, ticketData, openTicketKey, rulesAgreed, appliedCode })
+    : null;
+  const ePerk = (
+    <>
+          {perkSkin && !ev.canceled && (myBooking || !salesClosed) && (
+            <EventPerkCard eventId={ev.id} booked={!!myBooking} owned={ownedSkinsHere} equipped={savedTheme === perkSkin.id} onEquip={onEquipLook} onPreview={previewPerk} />
+          )}
+    </>
+  );
   const eFacts = (
     <>
           {/* DEMO/PLACEHOLDER DATA — not scraped or owner-provided yet.
@@ -4987,7 +5001,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
             ) : eHero}
             <div className="flex flex-col gap-4 mt-4 empty:hidden">{eSales}{eCapacity}{eCanceled}{eStatus}{eOpen}</div>
             <div className="grid gap-4 mt-4 items-start" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))" }}>
-              <div className="flex flex-col gap-4 min-w-0">{eWhen}{eDetails}{eSchedule}{eRules}{eVenueRules}{eGoing}{eOrganizer}{eAbout}{eSource}</div>
+              <div className="flex flex-col gap-4 min-w-0">{eWhen}{ePerk}{eDetails}{eSchedule}{eRules}{eVenueRules}{eGoing}{eOrganizer}{eAbout}{eSource}</div>
               <div className="flex flex-col gap-4 min-w-0">{eMap}{ePacking}{eYouth}{eChrono}{eLocation}{ePatch}{facts}</div>
             </div>
           </div>
@@ -5035,6 +5049,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           {eCanceled}
           {eStatus}
           {eWhen}
+          {ePerk}
           {eOrganizer}
           {eDetails}
           {eMap}
@@ -12734,6 +12749,8 @@ function AppShell() {
   // Where the player was before a reload; ignored when the URL is a link.
   const [savedNav] = useState(() => (fieldDeepLinkId || teamDeepLinkId || eventDeepLinkId || reviewDeepLink ? null : readSavedNav()));
   const [stack, setStack] = useState(() => (fieldDeepLinkId ? ["home", "field"] : teamDeepLinkId ? ["home", "team"] : soloEventDeepLinkId ? ["home", "event"] : reviewDeepLink ? ["home", "yearInReview"] : savedNav ? savedNav.stack : ["home"]));
+  const previewFrom = useRef(null); // where a perk preview started
+  const eventDraft = useRef(null); // a half-filled ticket to hand back to the event page
   const [activeEventId, setActiveEventId] = useState(() => soloEventDeepLinkId || savedNav?.activeEventId || null);
   const [activeFieldId, setActiveFieldId] = useState(() => fieldDeepLinkId || savedNav?.activeFieldId || null);
   const [activeTeamId, setActiveTeamId] = useState(() => (!fieldDeepLinkId && teamDeepLinkId) || savedNav?.activeTeamId || null);
@@ -12874,7 +12891,7 @@ function AppShell() {
   // ── Paid skins (2026-11-09) ──────────────────────────────────────────
   const { savedTheme, previewTheme, setTheme: applyLook, setPreviewTheme, syncFromAccount } = useTheme();
   const { owned: ownedSkins, loaded: ownedSkinsLoaded } = useOwnedSkins(user?.uid);
-  const [skinSheetReq, setSkinSheetReq] = useState(null); // { skinIds } | { bundle: true }
+  const [skinSheetReq, setSkinSheetReq] = useState(null); // { skinIds } | { bundle: collection id }
   const [equipBusy, setEquipBusy] = useState(false);
   const [equipError, setEquipError] = useState("");
   // The account's saved look wins over this device's copy. An account
@@ -13182,6 +13199,7 @@ function AppShell() {
     : [];
 
   const openEvent = (ev) => {
+    eventDraft.current = null;
     setActiveEventId(ev.id);
     setActiveFieldId(null); // clear any leftover field selection from a prior visit
     push("event");
@@ -13207,8 +13225,24 @@ function AppShell() {
   const openSettings = (verify = false) => { setSettingsVerifyOpen(verify === true); push("settings"); };
   // Trying a skin on: the whole app switches to it and lands on Explore so
   // the player can tap around. Exit restores their saved look.
-  const startSkinPreview = (id) => { setPreviewTheme(id); setStack(["home"]); };
-  const exitSkinPreview = () => { setPreviewTheme(null); setStack(["profile", "settings", "appearance"]); };
+  const startSkinPreview = (id) => { previewFrom.current = null; setPreviewTheme(id); setStack(["home"]); };
+  // Same, for an event's own skin (2026-12-28): Exit goes back to that event
+  // with the ticket as the player left it.
+  const startPerkPreview = (id, draft) => {
+    previewFrom.current = { stack, eventId: activeEventId, fieldId: activeFieldId, draft };
+    setPreviewTheme(id);
+    setStack(["home"]);
+  };
+  const exitSkinPreview = () => {
+    const from = previewFrom.current;
+    previewFrom.current = null;
+    setPreviewTheme(null);
+    if (!from) { setStack(["profile", "settings", "appearance"]); return; }
+    eventDraft.current = from.draft;
+    setActiveEventId(from.eventId);
+    setActiveFieldId(from.fieldId);
+    setStack(from.stack);
+  };
   const cardBetaMe = useCardBeta(user?.uid);
   const openDeck = (ownerUid = null) => { setDeckOwnerId(ownerUid); setDeckHighlight(null); push("deck"); };
   const { card: myCardForCrop } = useCardOwner("adult", adjustingCardPhoto ? user?.uid : null);
@@ -13316,6 +13350,9 @@ function AppShell() {
   const eventEl = (embedded) => (
       <EventDetailScreen
         embedded={embedded}
+        onEquipLook={equipLook}
+        onPreviewPerk={user && profile ? startPerkPreview : null}
+        restoreDraft={eventDraft.current?.eventId === activeEvent.id ? eventDraft.current : null}
         ev={activeEvent}
         field={activeField}
         venueField={activeEvent.isMajor && activeEvent.venueLinked === true && activeEvent.venueFieldId ? fields.find((f) => f.id === activeEvent.venueFieldId) || null : null}

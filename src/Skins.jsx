@@ -3,7 +3,7 @@ import { ChevronLeft, Check, Eye, X, Lock, ExternalLink, Bell, BellOff } from "l
 import { useTheme } from "./hooks/useTheme";
 import { resolveLook, SKIN_FONT_URLS } from "./theme";
 import SkinTexture, { withAlpha } from "./SkinTexture";
-import { FREE_LOOKS, SKINS, COLLECTIONS, skinById, isOnSale, bundleOffer, fmtSkinPrice } from "./skins";
+import { FREE_LOOKS, SKINS, COLLECTIONS, skinById, isOnSale, bundleOffer, eventPerkSkin, fmtSkinPrice } from "./skins";
 import { startSkinCheckout } from "./hooks/useSkins";
 
 // Paid skins (2026-11-09). Scope: project doc claude/atlas-skins-scope.md.
@@ -92,7 +92,8 @@ function Eyebrow({ children, right }) {
   );
 }
 
-const fmtSaleEnd = (iso) => new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+// saleEnd is the first moment it's gone, so the last day is just before it.
+const fmtLastDay = (iso) => new Date(Date.parse(iso) - 1).toLocaleDateString("en-US", { month: "short", day: "numeric" });
 
 // ── Profile → Settings → Appearance ────────────────────────────────────────────────
 export function AppearanceScreen({ owned, ownedLoaded, onBack, onPreview, onBuy, onEquip, equipBusy, equipError, dropAlerts, onToggleDropAlerts }) {
@@ -104,7 +105,6 @@ export function AppearanceScreen({ owned, ownedLoaded, onBack, onPreview, onBuy,
   const drops = onSale.filter((s) => s.collection !== "core");
   const dropGroups = [...new Set(drops.map((s) => s.collection))].map((c) => ({ id: c, skins: drops.filter((s) => s.collection === c) }));
   const mine = SKINS.filter((s) => ownedSet.has(s.id));
-  const offer = ownedLoaded ? bundleOffer(owned) : null;
   const card = { background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd };
 
   const SkinCard = ({ s }) => {
@@ -130,6 +130,43 @@ export function AppearanceScreen({ owned, ownedLoaded, onBack, onPreview, onBuy,
           </span>
         </div>
       </button>
+    );
+  };
+
+  // One collection: its banner (with the set price) and its skins.
+  const CollectionSection = ({ id, skins, ends = null }) => {
+    const c = COLLECTIONS[id] || { name: "Limited drop", kicker: "Limited drop" };
+    const offer = ownedLoaded ? bundleOffer(owned, Date.now(), id) : null;
+    return (
+      <section>
+        <Eyebrow right={ends ? <span className="text-[11px] font-semibold px-2 py-1" style={{ ...mono, background: T.alert, color: T.inverse, borderRadius: 999 }}>LAST DAY {fmtLastDay(ends).toUpperCase()}</span> : null}>
+          {ends ? "LIMITED TIME" : "ALWAYS AVAILABLE"}
+        </Eyebrow>
+        <div className="p-4 mb-3 flex flex-col gap-3.5" style={{ background: "#002C48", color: "#FFFFFF", borderRadius: T.rHero, boxShadow: T.shadowLg }}>
+          <div className="flex justify-between items-center gap-3">
+            <div className="flex flex-col gap-1">
+              <span className="text-[10px]" style={{ ...mono, letterSpacing: "0.14em", color: "rgba(255,255,255,0.72)" }}>{c.kicker.toUpperCase()}</span>
+              <span className="text-[20px] font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>{c.name}</span>
+              <span className="text-[12px]" style={{ ...body, color: "rgba(255,255,255,0.8)" }}>{skins.length} skins · {fmtSkinPrice(skins[0].priceCents)} each · yours to keep</span>
+            </div>
+            <div aria-hidden="true" className="flex">
+              {skins.map((s) => <span key={s.id} style={{ width: 22, height: 22, borderRadius: 999, marginLeft: -6, border: "2px solid #002C48", background: s.swatch }} />)}
+            </div>
+          </div>
+          {offer && (
+            <button type="button" onClick={() => onBuy({ bundle: id })} className="flex items-center justify-between gap-2.5 min-h-[48px] pl-4 pr-1.5 text-left" style={{ background: "#FFFFFF", color: "#002C48", borderRadius: 999 }}>
+              <span className="flex flex-col">
+                <span className="text-[14px] font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>{offer.complete ? `Get all ${offer.skinIds.length}` : "Complete the set"}</span>
+                <span className="text-[11px]" style={{ ...body, color: "#4E5257" }}>{offer.complete ? `One purchase, every ${c.name === "The Originals" ? "Core" : c.name} skin` : `The ${offer.skinIds.length} you don't own yet`}</span>
+              </span>
+              <span className="text-[12px] font-semibold px-3 py-2" style={{ ...mono, background: "#002C48", color: "#FFFFFF", borderRadius: 999 }}>{fmtSkinPrice(offer.priceCents)}</span>
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3">
+          {skins.map((s) => <SkinCard key={s.id} s={s} />)}
+        </div>
+      </section>
     );
   };
 
@@ -205,49 +242,11 @@ export function AppearanceScreen({ owned, ownedLoaded, onBack, onPreview, onBuy,
           </section>
         )}
 
-        {core.length > 0 && (
-          <section>
-            <Eyebrow>AVAILABLE NOW</Eyebrow>
-            <div className="p-4 mb-3 flex flex-col gap-3.5" style={{ background: "#002C48", color: "#FFFFFF", borderRadius: T.rHero, boxShadow: T.shadowLg }}>
-              <div className="flex justify-between items-center gap-3">
-                <div className="flex flex-col gap-1">
-                  <span className="text-[10px]" style={{ ...mono, letterSpacing: "0.14em", color: "rgba(255,255,255,0.72)" }}>CORE COLLECTION</span>
-                  <span className="text-[20px] font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>{COLLECTIONS.core.name}</span>
-                  <span className="text-[12px]" style={{ ...body, color: "rgba(255,255,255,0.8)" }}>{core.length} skins · $0.99 each · yours to keep</span>
-                </div>
-                <div aria-hidden="true" className="flex">
-                  {core.map((s) => <span key={s.id} style={{ width: 22, height: 22, borderRadius: 999, marginLeft: -6, border: "2px solid #002C48", background: s.swatch }} />)}
-                </div>
-              </div>
-              {offer && (
-                <button type="button" onClick={() => onBuy({ bundle: true })} className="flex items-center justify-between gap-2.5 min-h-[48px] pl-4 pr-1.5 text-left" style={{ background: "#FFFFFF", color: "#002C48", borderRadius: 999 }}>
-                  <span className="flex flex-col">
-                    <span className="text-[14px] font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>{offer.complete ? `Get all ${offer.skinIds.length}` : "Complete the set"}</span>
-                    <span className="text-[11px]" style={{ ...body, color: "#4E5257" }}>{offer.complete ? "One purchase, every Core skin" : `The ${offer.skinIds.length} you don't own yet`}</span>
-                  </span>
-                  <span className="text-[12px] font-semibold px-3 py-2" style={{ ...mono, background: "#002C48", color: "#FFFFFF", borderRadius: 999 }}>{fmtSkinPrice(offer.priceCents)}</span>
-                </button>
-              )}
-            </div>
-            <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3">
-              {core.map((s) => <SkinCard key={s.id} s={s} />)}
-            </div>
-          </section>
-        )}
-
-        {dropGroups.map((g) => {
-          const ends = g.skins.map((s) => s.saleEnd).filter(Boolean).sort()[0];
-          return (
-            <section key={g.id}>
-              <Eyebrow right={ends ? <span className="text-[11px] font-semibold px-2 py-1" style={{ ...mono, background: T.alert, color: T.inverse, borderRadius: 999 }}>LEAVES {fmtSaleEnd(ends).toUpperCase()}</span> : null}>
-                {(COLLECTIONS[g.id]?.name || "Limited drop").toUpperCase()}
-              </Eyebrow>
-              <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3">
-                {g.skins.map((s) => <SkinCard key={s.id} s={s} />)}
-              </div>
-            </section>
-          );
-        })}
+        {/* Limited drops first: they're the ones that leave. */}
+        {dropGroups.map((g) => (
+          <CollectionSection key={g.id} id={g.id} skins={g.skins} ends={g.skins.map((s) => s.saleEnd).filter(Boolean).sort()[0]} />
+        ))}
+        {core.length > 0 && <CollectionSection id="core" skins={core} />}
 
         <section className="p-4 flex flex-col items-center gap-2 text-center" style={{ border: `1.5px dashed ${T.line}`, borderRadius: T.rCard }}>
           <Lock size={22} color={T.ashFaint} />
@@ -278,10 +277,13 @@ export function AppearanceScreen({ owned, ownedLoaded, onBack, onPreview, onBuy,
 // screen's own header and the nav stays usable for tapping around.
 export function SkinPreviewChrome({ owned, onExit, onBuy, onEquip }) {
   const { previewTheme, setPreviewTheme } = useTheme();
-  const onSale = SKINS.filter((s) => isOnSale(s));
   const current = skinById(previewTheme);
   if (!current) return null;
+  // Swatches stay within one collection, so they always fit in one row.
+  const onSale = SKINS.filter((s) => isOnSale(s) && s.collection === current.collection);
   const isOwned = owned.includes(current.id);
+  // An event's own skin: nothing to buy, so the button goes back to the event.
+  const perk = !!current.perkEventId;
   const glass = { background: "rgba(12,13,15,0.90)", border: "1px solid rgba(255,255,255,0.16)", backdropFilter: "blur(18px)", WebkitBackdropFilter: "blur(18px)", color: "#FFFFFF" };
   return (
     <>
@@ -294,7 +296,7 @@ export function SkinPreviewChrome({ owned, onExit, onBuy, onEquip }) {
             Exit <X size={15} strokeWidth={2.4} />
           </button>
         </div>
-        <div role="radiogroup" aria-label="Choose a skin to preview" className="flex justify-between">
+        {onSale.length > 0 && <div role="radiogroup" aria-label="Choose a skin to preview" className="flex justify-between">
           {onSale.map((s) => {
             const on = s.id === current.id;
             return (
@@ -303,35 +305,38 @@ export function SkinPreviewChrome({ owned, onExit, onBuy, onEquip }) {
               </button>
             );
           })}
-        </div>
+        </div>}
         <div className="flex justify-between items-end">
           <div className="flex flex-col gap-0.5">
             <span className="text-[10px]" style={{ fontFamily: "'IBM Plex Mono', monospace", letterSpacing: "0.14em", color: "rgba(255,255,255,0.62)" }}>{(COLLECTIONS[current.collection]?.name || "Limited drop").toUpperCase()}</span>
             <span className="text-[20px] font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>{current.name}</span>
           </div>
-          <span className="text-[18px] font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>{isOwned ? "Owned" : fmtSkinPrice(current.priceCents)}</span>
+          <span className={perk ? "text-[13px] font-semibold" : "text-[18px] font-semibold"} style={{ fontFamily: "'Space Grotesk', sans-serif" }}>{isOwned ? "Owned" : perk ? "Included with a ticket" : fmtSkinPrice(current.priceCents)}</span>
         </div>
         <button
           type="button"
-          onClick={() => (isOwned ? onEquip(current.id) : onBuy({ skinIds: [current.id] }))}
+          onClick={() => (isOwned ? onEquip(current.id) : perk ? onExit() : onBuy({ skinIds: [current.id] }))}
           className="h-12 flex items-center justify-center text-[15px] font-semibold"
           style={{ background: "#FFFFFF", color: "#0C0D0F", borderRadius: 999, fontFamily: "'Space Grotesk', sans-serif" }}
         >
-          {isOwned ? `Equip ${current.name}` : `Unlock for ${fmtSkinPrice(current.priceCents)}`}
+          {isOwned ? `Equip ${current.name}` : perk ? "Back to the event" : `Unlock for ${fmtSkinPrice(current.priceCents)}`}
         </button>
-        <span className="text-center text-[12px]" style={{ color: "rgba(255,255,255,0.66)", fontFamily: "'Inter', sans-serif" }}>Tap around — nothing changes until you unlock.</span>
+        <span className="text-center text-[12px]" style={{ color: "rgba(255,255,255,0.66)", fontFamily: "'Inter', sans-serif" }}>{perk && !isOwned ? "Tap around. It unlocks when you have a ticket." : "Tap around — nothing changes until you unlock."}</span>
       </div>
     </>
   );
 }
+
+// The Originals keep the first shape ({ bundle: true }) the server ever took.
+const bundleRequest = (collection) => ({ bundle: collection === "core" ? true : collection });
 
 // ── Purchase sheet: review → secure checkout (new tab) → waiting → unlocked
 export function SkinPurchaseSheet({ req, owned, onClose, onEquip }) {
   // Frozen when the sheet opens, so the "done" check doesn't move.
   const [target] = useState(() => {
     if (req?.bundle) {
-      const offer = bundleOffer(owned);
-      return offer ? { ids: offer.skinIds, totalCents: offer.priceCents, title: offer.complete ? "The Originals" : "Complete the set", bundle: true } : null;
+      const offer = bundleOffer(owned, Date.now(), req.bundle);
+      return offer ? { ids: offer.skinIds, totalCents: offer.priceCents, title: offer.complete ? COLLECTIONS[req.bundle].name : "Complete the set", bundle: req.bundle } : null;
     }
     const skins = (req?.skinIds || []).map(skinById).filter(Boolean);
     return skins.length ? { ids: skins.map((s) => s.id), totalCents: skins.reduce((a, s) => a + s.priceCents, 0), title: skins.map((s) => s.name).join(" + "), bundle: false } : null;
@@ -348,7 +353,7 @@ export function SkinPurchaseSheet({ req, owned, onClose, onEquip }) {
     setStage("loading");
     setError("");
     try {
-      const u = await startSkinCheckout(target.bundle ? { bundle: true } : { skinIds: target.ids });
+      const u = await startSkinCheckout(target.bundle ? bundleRequest(target.bundle) : { skinIds: target.ids });
       setUrl(u);
       setStage("ready");
     } catch (err) {
@@ -404,7 +409,7 @@ export function SkinPurchaseSheet({ req, owned, onClose, onEquip }) {
                 <MiniPreview lookId={primary} height={96} radius={10} compact />
               </div>
               <div className="flex flex-col gap-0.5 min-w-0">
-                <span className="text-[10px]" style={{ fontFamily: "'IBM Plex Mono', monospace", letterSpacing: "0.14em", color: "#686C72" }}>{target.bundle ? `CORE COLLECTION · ${target.ids.length} SKINS` : "CORE COLLECTION"}</span>
+                <span className="text-[10px]" style={{ fontFamily: "'IBM Plex Mono', monospace", letterSpacing: "0.14em", color: "#686C72" }}>{(COLLECTIONS[skinById(primary)?.collection]?.kicker || "Limited drop").toUpperCase()}{target.bundle ? ` · ${target.ids.length} SKINS` : ""}</span>
                 <span className="text-[20px] font-semibold leading-tight" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>{target.title}</span>
               </div>
             </div>
@@ -439,24 +444,25 @@ export function SkinPurchaseSheet({ req, owned, onClose, onEquip }) {
 }
 
 // ── Event booking add-on ────────────────────────────────────────────────
-// value: { bundle: boolean, skinIds: string[] }. Only rendered on bookings
+// value: { bundle: false | collection id, skinIds: string[] }. Only rendered on bookings
 // that go through Stripe (EventDetailScreen decides that).
 export const EMPTY_SKIN_PICK = { bundle: false, skinIds: [] };
 
 export function skinPickTotalCents(pick, owned) {
-  if (pick?.bundle) return bundleOffer(owned)?.priceCents || 0;
+  if (pick?.bundle) return bundleOffer(owned, Date.now(), pick.bundle)?.priceCents || 0;
   return (pick?.skinIds || []).reduce((sum, id) => sum + (skinById(id)?.priceCents || 0), 0);
 }
 
 export function skinPickRequest(pick) {
-  if (pick?.bundle) return { bundle: true };
+  if (pick?.bundle) return bundleRequest(pick.bundle);
   return pick?.skinIds?.length ? { skinIds: pick.skinIds } : null;
 }
 
 export function SkinAddonPanel({ owned, value, onChange }) {
   const { T, display, body, mono } = useTheme();
   const available = SKINS.filter((s) => isOnSale(s) && !owned.includes(s.id));
-  const offer = bundleOffer(owned);
+  const offers = Object.keys(COLLECTIONS).map((id) => ({ id, name: COLLECTIONS[id].name, offer: bundleOffer(owned, Date.now(), id) })).filter((o) => o.offer);
+  const picked = offers.find((o) => o.id === value?.bundle)?.offer;
   if (available.length === 0) return null;
   const pick = value || EMPTY_SKIN_PICK;
   const total = skinPickTotalCents(pick, owned);
@@ -470,7 +476,7 @@ export function SkinAddonPanel({ owned, value, onChange }) {
       <span className="text-[12px] leading-snug -mt-1.5" style={{ ...body, color: T.ashDim }}>Restyles the whole app. Unlocks as soon as this booking is paid — same checkout, no extra step.</span>
       <div className="grid gap-1.5" style={{ gridTemplateColumns: `repeat(${Math.min(available.length, 5)}, minmax(0, 1fr))` }}>
         {available.map((s) => {
-          const on = pick.bundle ? !!offer?.skinIds.includes(s.id) : pick.skinIds.includes(s.id);
+          const on = pick.bundle ? !!picked?.skinIds.includes(s.id) : pick.skinIds.includes(s.id);
           return (
             <button key={s.id} type="button" aria-pressed={on} aria-label={`Add ${s.name} for ${fmtSkinPrice(s.priceCents)}`} onClick={() => toggle(s.id)} className="relative pt-2 pb-1.5 px-0.5 flex flex-col items-center gap-1" style={{ borderRadius: 12, background: on ? T.tint : T.panelAlt, border: `2px solid ${on ? T.accent : "transparent"}` }}>
               <span className="block" style={{ width: 38, height: 38, borderRadius: 999, background: s.swatch }} />
@@ -485,27 +491,69 @@ export function SkinAddonPanel({ owned, value, onChange }) {
           );
         })}
       </div>
-      {offer && (
+      {offers.map(({ id, name, offer }) => {
+        const on = pick.bundle === id;
+        return (
         <button
+          key={id}
           type="button"
-          aria-pressed={!!pick.bundle}
-          onClick={() => onChange(pick.bundle ? EMPTY_SKIN_PICK : { bundle: true, skinIds: [] })}
+          aria-pressed={on}
+          onClick={() => onChange(on ? EMPTY_SKIN_PICK : { bundle: id, skinIds: [] })}
           className="flex items-center gap-2.5 min-h-[52px] px-3 py-2 text-left"
-          style={{ borderRadius: 12, background: pick.bundle ? T.tint : T.panelAlt, border: `2px solid ${pick.bundle ? T.accent : "transparent"}` }}
+          style={{ borderRadius: 12, background: on ? T.tint : T.panelAlt, border: `2px solid ${on ? T.accent : "transparent"}` }}
         >
-          <span className="w-5 h-5 flex-shrink-0 flex items-center justify-center" style={{ borderRadius: 5, border: `1.5px solid ${pick.bundle ? T.accent : T.line}`, background: pick.bundle ? T.accent : "transparent" }}>
-            {pick.bundle && <Check size={13} color={T.inverse} strokeWidth={3} />}
+          <span className="w-5 h-5 flex-shrink-0 flex items-center justify-center" style={{ borderRadius: 5, border: `1.5px solid ${on ? T.accent : T.line}`, background: on ? T.accent : "transparent" }}>
+            {on && <Check size={13} color={T.inverse} strokeWidth={3} />}
           </span>
           <span className="flex flex-col flex-1">
-            <span className="text-[14px] font-semibold" style={{ ...display, color: T.ash }}>{offer.complete ? "All 5 — The Originals" : `The other ${offer.skinIds.length} — The Originals`}</span>
+            <span className="text-[14px] font-semibold" style={{ ...display, color: T.ash }}>{offer.complete ? `All ${offer.skinIds.length} — ${name}` : `The other ${offer.skinIds.length} — ${name}`}</span>
             <span className="text-[11px]" style={{ ...body, color: T.ashDim }}>Bundle price</span>
           </span>
           <span className="text-[12px] font-semibold" style={{ ...mono, color: T.ash }}>{fmtSkinPrice(offer.priceCents)}</span>
         </button>
-      )}
+        );
+      })}
       <span className="text-[11px] leading-snug" style={{ ...body, color: T.ashFaint }}>
         {total > 0 ? `Adds ${fmtSkinPrice(total)} to this checkout. ` : ""}Skins are non-refundable and stay yours if this booking is canceled.
       </span>
+    </div>
+  );
+}
+
+// ── Event perk (2026-12-28) ─────────────────────────────────────────────
+// Some events come with their own skin (perkEventId in skins.js). Shown on
+// the event page and the guest checkout page instead of the shop add-on.
+// The server puts it on the account once the ticket is paid.
+// onEquip / onPreview are left out where there's no account (guest page).
+export function EventPerkCard({ eventId, booked = false, owned = [], equipped = false, onEquip = null, onPreview = null }) {
+  const { T, display, body } = useTheme();
+  const skin = eventPerkSkin(eventId);
+  if (!skin) return null;
+  const has = owned.includes(skin.id);
+  return (
+    <div className="p-4 flex items-center gap-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+      <div className="w-[84px] flex-shrink-0" style={{ borderRadius: 12, overflow: "hidden", boxShadow: T.shadowSm }}>
+        <MiniPreview lookId={skin.id} height={126} radius={12} compact />
+      </div>
+      <div className="flex-1 min-w-0 flex flex-col items-start gap-1">
+        <span className="text-[12px] font-semibold" style={{ ...body, color: has ? T.good : T.accent }}>{has ? "It's yours" : "Included with your ticket"}</span>
+        <span className="text-[17px] font-semibold leading-tight" style={{ ...display, color: T.ash }}>{skin.name} skin</span>
+        <p className="text-[12px] leading-relaxed" style={{ ...body, color: T.ashDim }}>
+          {has
+            ? "Find it any time in Profile → Settings → Appearance."
+            : booked
+              ? "It unlocks on your account within a minute or so of your ticket being paid."
+              : "Buy a ticket and this look for the whole Atlas app is yours to keep. It isn't sold in the shop."}
+        </p>
+        {!has && onPreview && (
+          <button type="button" onClick={() => onPreview(skin.id)} className="mt-1 h-11 px-5 flex items-center gap-1.5 text-[13px] font-semibold" style={{ ...body, border: `1px solid ${T.line}`, color: T.ash, borderRadius: 999 }}><Eye size={15} /> Try it on</button>
+        )}
+        {has && onEquip && (equipped ? (
+          <span className="mt-1 text-[13px] font-semibold flex items-center gap-1" style={{ ...body, color: T.good }}><Check size={14} /> Equipped</span>
+        ) : (
+          <button type="button" onClick={() => onEquip(skin.id)} className="mt-1 h-11 px-5 text-[13px] font-semibold" style={{ ...display, background: T.cta, color: T.inverse, borderRadius: 999 }}>Equip</button>
+        ))}
+      </div>
     </div>
   );
 }
