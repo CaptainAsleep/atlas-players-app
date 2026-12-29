@@ -70,7 +70,10 @@ const achievementPatches = [
 
   { id: "early-adopter", name: "Early Adopter", imageFile: "earlyadopter.png",
     details: "Join Atlas during the first calendar year of release",
-    trigger: { type: "signup_window", start: "2026-08-27", end: "2027-08-27" } },
+    // Ends Jan 1, 2027: first calendar year only (Michael, 2026-12-29). The
+    // player app and firestore.rules enforce this cutoff even if the live
+    // catalog doc still says 2027-08-27.
+    trigger: { type: "signup_window", start: "2026-08-27", end: "2027-01-01" } },
 
   { id: "frostbite", name: "Frostbite", imageFile: "frostbite.png",
     details: "Complete a check in at an outdoor field during winter months (December-February)",
