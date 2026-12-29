@@ -221,11 +221,28 @@ function displayPrice(price) {
 function eventStateFor(ev, field) {
   return ev?.isMajor ? ev.venueState : (stateFromCity(field?.city) || ev?.venueState || null);
 }
+// "Price TBA" (2026-12-29, per Michael). Two cases, same treatment (label,
+// "Price Coming Soon" button, booking closed):
+//   - priceTBD: listed before the owner has set a price (stored flag).
+//   - _noPayoutsTBA: a field event with no price at a claimed field whose
+//     owner hasn't finished payouts (fields/{id}.bookingsLive false). Derived
+//     in AppShell from the fields list, never stored. bookFreeEvent refuses
+//     the same case server-side.
+function isPriceTBA(ev) {
+  return !!(ev?.priceTBD || ev?._noPayoutsTBA);
+}
+// The derived half of isPriceTBA. Majors are hosted by an organizer, not the
+// field, and already need payouts to publish, so they're never flagged here.
+function noPayoutsPriceTBA(ev, field) {
+  if (!ev || ev.priceTBD || (ev.isMajor && ev.hostOwnerId)) return false;
+  if (!field?.ownerId || field.bookingsLive) return false;
+  return isBlankPriceText(ev.price);
+}
 // "$20 · $25 day of" before game day, "$25" on game day, plain price otherwise.
 function eventPriceLabel(ev, state) {
   // priceTBD (2026-12-14): listed before the owner has set a price, e.g. an
   // admin-seeded event at a claimed field. Never shown as "Free".
-  if (ev?.priceTBD) return "Price TBA";
+  if (isPriceTBA(ev)) return "Price TBA";
   if (!ev?.dayOfPrice || !/\d/.test(String(ev.dayOfPrice))) return displayPrice(ev?.price);
   if (isDayOfPricing(ev, state)) return displayPrice(ev.dayOfPrice);
   return `${displayPrice(ev.price)} · ${displayPrice(ev.dayOfPrice)} day of`;
@@ -3049,7 +3066,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   const priceTextHasDigits = /\d/.test(String(nowPriceText || ""));
   const priceIsAmbiguousText = !isBlankPriceText(nowPriceText) && !priceTextHasDigits;
   const formattedEntryPrice = entryPriceCents % 100 === 0 ? `$${entryPriceCents / 100}` : `$${(entryPriceCents / 100).toFixed(2)}`;
-  const priceDisplayText = ev.priceTBD
+  const priceDisplayText = isPriceTBA(ev)
     ? "Price TBA"
     : choiceMissing
     ? (nowPriceText || field?.admission || "Choose an option above")
@@ -4665,7 +4682,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           <span className="px-6 py-3 font-semibold text-[13px]" style={{ ...display, color: T.ashFaint, border: `1px solid ${T.line}`, borderRadius: T.rPill }}>
             Ticket Sales Closed
           </span>
-        ) : ev.priceTBD && !myBooking ? (
+        ) : isPriceTBA(ev) && !myBooking ? (
           // priceTBD (2026-12-14): the field hasn't set a price yet, so
           // booking stays closed instead of reading as a free event. The
           // server refuses it too (assertSalesOpen). Clears when the owner
@@ -5320,7 +5337,7 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
                         <span className="text-[10px] font-semibold" style={{ ...mono, color: T.ashDim }}>Patch</span>
                       </div>
                     )}
-                    <div className="text-[13px] font-semibold" style={{ ...mono, color: T.accent }}>{displayPrice(s.price)}</div>
+                    <div className="text-[13px] font-semibold" style={{ ...mono, color: T.accent }}>{isPriceTBA(s) ? "Price TBA" : displayPrice(s.price)}</div>
                   </button>
                 ))}
               </div>
@@ -12611,9 +12628,14 @@ function AppShell() {
   );
   // Delisted fields (status "delisted", 2026-11-16): their events stay in
   // Firestore but are dropped here so they never surface anywhere in the app.
+  // Price TBA at claimed fields without payouts (2026-12-29): flagged here,
+  // once, so every card, list, map and detail view picks it up through
+  // isPriceTBA. Client-only key; nothing writes events back from this list.
   const listedEvents = useMemo(() => {
     const delisted = new Set(fields.filter((f) => f.status === "delisted").map((f) => f.id));
-    return delisted.size ? allEvents.filter((e) => !delisted.has(e.fieldId)) : allEvents;
+    const byId = new Map(fields.map((f) => [f.id, f]));
+    const shown = delisted.size ? allEvents.filter((e) => !delisted.has(e.fieldId)) : allEvents;
+    return shown.map((e) => (noPayoutsPriceTBA(e, byId.get(e.fieldId)) ? { ...e, _noPayoutsTBA: true } : e));
   }, [allEvents, fields]);
   const { user, profile, authLoading, signUp, signIn, signInWithGoogle, sendPasswordReset, signOut, updateProfileFields, changePassword, uploadAvatar, setCardCrop, updateLanguage, deleteAccount, acceptTerms, completeOnboarding, sendVerificationEmail, syncEmailVerification } = useAuth();
   // Test organizer events (2026-11-23) only exist for TEST_VIEWER_UIDS. Every

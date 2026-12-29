@@ -84,6 +84,7 @@ const staffVerifyEmailTemplate = readFileSync(path.join(templatesDir, "staff-ver
 // Staff controls (2026-11-29): assignment / permanent / can't-make-it notices.
 const staffNoticeTemplate = readFileSync(path.join(templatesDir, "staff-notice.html"), "utf-8");
 import { isPartyBooking, renderPartyBookingEmail } from "./bookingPartyEmail.js";
+import { noPayoutsPriceTBA } from "./priceTba.js";
 import { hasVenueWaiver, venueSigId } from "./venueWaiver.js";
 import { attendeeWaiverPatch } from "./waiverBackfill.js";
 import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems, packCheckOutcome } from "./packingList.js";
@@ -1676,6 +1677,12 @@ export const bookFreeEvent = onCall(
     assertSalesOpen(eventData, fieldData);
     if (!ownerId) {
       throw new HttpsError("failed-precondition", "This field hasn't been claimed by an owner yet, so bookings aren't available.");
+    }
+    // Price TBA (2026-12-29): no price at a claimed field whose owner hasn't
+    // finished payouts reads "Price TBA" in the player app, not Free, so it
+    // isn't bookable until the owner sets up payouts (see priceTba.js).
+    if (noPayoutsPriceTBA(eventData, fieldData, isMajor)) {
+      throw new HttpsError("failed-precondition", "This event's price hasn't been set yet, so booking isn't open.");
     }
 
     const choiceFields = {
