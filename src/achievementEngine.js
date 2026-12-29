@@ -241,18 +241,27 @@ function triggerProgress(trigger, { checkedIn, checkedInEventIds, myBookings, ev
       return { current: profile?.cardsCollected || 0, target: trigger.count, label: "cards collected" };
     case "total_checkin_count":
       return { current: checkedIn.length, target: trigger.count, label: "check-ins" };
-    // Counts bookings (not check-ins) on events at a claimed field, i.e.
-    // one with an ownerId. Every users/{uid}/bookings doc is written
-    // server-side only (bookFreeEvent, bookEventWithVoucher, or the
-    // Stripe webhook after payment succeeds), so an abandoned checkout
-    // never shows up here. New bookings on unclaimed fields are already
-    // refused server-side; this filter is for older ones made before
-    // that gate existed. Evaluated on every app load, so it also grants
-    // retroactively to anyone who already booked.
+    // Counts bookings (not check-ins) made through Atlas on a hosted
+    // event: one at a claimed field (the field has an ownerId), or a Major
+    // (organizer event: no fieldId, hostOwnerId instead). Every
+    // users/{uid}/bookings doc is written server-side only (bookFreeEvent,
+    // bookEventWithVoucher, the Stripe webhook after payment succeeds, or
+    // guest checkout), so an abandoned checkout never shows up here. New
+    // bookings on unclaimed fields are already refused server-side; this
+    // filter is for older ones made before that gate existed. Evaluated on
+    // every app load, so it also grants retroactively to anyone who
+    // already booked.
+    // 2026-12-29: Majors used to miss here (fieldId null never matched a
+    // field), so Black Mire buyers didn't get My First Booking. Tickets
+    // imported from another site (source "import", paid outside Atlas)
+    // weren't booked through Atlas and still don't count.
     case "claimed_field_booking_count": {
       const claimedBookings = myBookings.filter((b) => {
-        const fieldId = b.fieldId || events.find((e) => e.id === b.eventId)?.fieldId;
-        return !!fields.find((f) => f.id === fieldId)?.ownerId;
+        if (b.source === "import" || b.paidExternally === true) return false;
+        const event = events.find((e) => e.id === b.eventId);
+        if (b.hostOwnerId || (event?.isMajor === true && event?.hostOwnerId)) return true;
+        const fieldId = b.fieldId || event?.fieldId;
+        return !!fieldId && !!fields.find((f) => f.id === fieldId)?.ownerId;
       });
       return { current: claimedBookings.length, target: trigger.count, label: "bookings" };
     }
