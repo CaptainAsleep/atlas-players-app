@@ -18,6 +18,7 @@ import { useHideBottomNav } from "./lib/hideNav";
 import { onCardPhotoOffer } from "./lib/cardPhotoBus";
 import { loadImageFile, renderScaled } from "./lib/cardCrop";
 import PhotoCropper from "./PhotoCropper";
+import { ChildConsentBox, giveChildConsent, useChildConsent } from "./ChildConsent";
 
 export const CARD_PHOTO_PRICE = "$3.99";
 const CARD_SOURCE_MAX = 1200; // long side, same as the old card-photo.jpg
@@ -92,6 +93,10 @@ function ChooserFlow({ uid, offer, onClose }) {
   const fileRef = useRef(null);
   const offerUrl = useRef(null);
   const submitting = useRef(false);
+  // A child's card photo needs the parent's consent first (2026-12-13).
+  const childConsent = useChildConsent(dependentId ? uid : null, dependentId);
+  const [consentTicked, setConsentTicked] = useState(false);
+  const [consentBusy, setConsentBusy] = useState(false);
 
   useEffect(() => {
     if (offer.blob) offerUrl.current = URL.createObjectURL(offer.blob);
@@ -179,6 +184,27 @@ function ChooserFlow({ uid, offer, onClose }) {
   const secondary = { ...body, border: `1px solid ${T.line}`, color: T.ash, borderRadius: T.rPill };
   const cost = changes == null ? "" : canChange && !free ? `You have a paid card photo change ready to use.` : cardPhotoCostLine(changes);
   const Eyebrow = ({ children }) => <div className="text-[11px] font-semibold uppercase text-center" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.12em" }}>{children}</div>;
+
+  if (dependentId && (childConsent.loading || !childConsent.given)) {
+    const agree = async () => {
+      setConsentBusy(true); setError("");
+      try { await giveChildConsent(dependentId); } catch (err) { setError(friendlyError(err, "Couldn't save your consent. Try again.")); }
+      setConsentBusy(false);
+    };
+    return sheet(
+      <>
+        <Eyebrow>Trading card photo</Eyebrow>
+        <div className="text-[18px] font-semibold text-center" style={{ ...display, color: T.ash }}>Before you add a photo of {offer.callsign || "your child"}</div>
+        <div className="overflow-y-auto" style={{ maxHeight: "50vh" }}>
+          <ChildConsentBox name={offer.callsign || null} ticked={consentTicked} onToggle={() => setConsentTicked((x) => !x)} />
+        </div>
+        <button onClick={agree} disabled={childConsent.loading || consentBusy || !consentTicked} className="h-12 text-[15px] font-semibold" style={{ ...primary, opacity: childConsent.loading || consentBusy || !consentTicked ? 0.6 : 1 }}>
+          {consentBusy ? "Saving…" : "Agree and continue"}
+        </button>
+        <button onClick={onClose} className="h-10 text-[13px] font-semibold" style={{ ...body, color: T.ashDim }}>Cancel</button>
+      </>
+    );
+  }
 
   if (stage === "crop" && pending) {
     return (

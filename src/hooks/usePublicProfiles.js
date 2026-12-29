@@ -18,7 +18,8 @@ export function usePublicProfile(uid) {
     const unsub = onSnapshot(
       doc(db, "publicProfiles", uid),
       (snap) => {
-        setProfile(snap.exists() ? { uid, ...snap.data() } : null);
+        // A deactivated account (2026-12-13) reads as no profile.
+        setProfile(snap.exists() && snap.data().deactivated !== true ? { uid, ...snap.data() } : null);
         setLoading(false);
       },
       (err) => {
@@ -60,7 +61,7 @@ async function prefixSearch(collectionName, q) {
     )
   );
   const out = new Map();
-  snaps.forEach((s) => s.docs.forEach((d) => out.set(d.id, { uid: d.id, ...d.data() })));
+  snaps.forEach((s) => s.docs.forEach((d) => { if (d.data().deactivated !== true) out.set(d.id, { uid: d.id, ...d.data() }); }));
   return [...out.values()];
 }
 
@@ -127,7 +128,7 @@ async function readByIds(collectionName, ids) {
   const found = new Map();
   for (let i = 0; i < ids.length; i += 30) {
     const snap = await getDocs(query(collection(db, collectionName), where(documentId(), "in", ids.slice(i, i + 30))));
-    snap.docs.forEach((d) => found.set(d.id, { uid: d.id, ...d.data() }));
+    snap.docs.forEach((d) => { if (d.data().deactivated !== true) found.set(d.id, { uid: d.id, ...d.data() }); });
   }
   return found;
 }

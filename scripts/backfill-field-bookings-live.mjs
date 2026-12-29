@@ -1,4 +1,5 @@
-// Backfill fields/{fieldId}.bookingsLive (2026-11-10) for every claimed
+// Backfill fields/{fieldId}.bookingsLive (2026-11-10) and playerPaysFee
+// (2026-12-13) for every claimed
 // field, from its owner's current payout status. New changes are kept in
 // sync automatically by the syncFieldBookingsLiveOnOwner /
 // syncFieldBookingsLiveOnClaim Cloud Functions; this only covers fields
@@ -29,12 +30,17 @@ for (const f of fields.docs) {
   }
   const owner = ownerCache.get(d.ownerId);
   const isLive = !!(owner?.payoutsEnabled && owner?.stripeConnectAccountId);
+  // 2026-12-13: also playerPaysFee (fee model mirror for the all-in price).
+  const isPays = owner?.feeModel !== "absorb";
   const label = `${(d.name || f.id).padEnd(36)} ${f.id}`;
-  if (d.bookingsLive === isLive) { console.log(`  ok        ${label}  bookingsLive=${isLive}`); continue; }
+  if (d.bookingsLive === isLive && d.playerPaysFee === isPays) { console.log(`  ok        ${label}  bookingsLive=${isLive} playerPaysFee=${isPays}`); continue; }
   changed += 1;
-  console.log(`  ${write ? "SET" : "would set"} ${label}  bookingsLive=${isLive}`);
+  console.log(`  ${write ? "SET" : "would set"} ${label}  bookingsLive=${isLive} playerPaysFee=${isPays}`);
   if (write) {
-    await f.ref.update(isLive ? { bookingsLive: true, bookingsLiveAt: FieldValue.serverTimestamp() } : { bookingsLive: false });
+    await f.ref.update({
+      ...(d.bookingsLive !== isLive ? (isLive ? { bookingsLive: true, bookingsLiveAt: FieldValue.serverTimestamp() } : { bookingsLive: false }) : {}),
+      ...(d.playerPaysFee !== isPays ? { playerPaysFee: isPays } : {}),
+    });
   }
 }
 console.log(`\n${claimed} claimed field(s), ${changed} ${write ? "updated" : "to update (dry run — add --write)"}.`);

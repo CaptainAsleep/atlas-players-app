@@ -30,6 +30,7 @@ import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit,
 import { passedFeeCents as computePassedFeeCents } from "./fees.js";
 import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant, eventPerkSkin, bookingEarnsPerk, grantPerkSkin } from "./skins.js";
 import * as yir from "./yearInReview.js";
+import { signedInRecently, purgeCutoff, purgeDue, UID_KEYED_COLLECTIONS, UID_FIELD_QUERIES } from "./accountClosure.js";
 import { checkoutAction, paymentKindOf, paymentIssueId, paymentIssueDoc, renderPaymentIssueAlert } from "./paymentSafety.js";
 
 initializeApp();
@@ -1112,6 +1113,7 @@ export const createBookingCheckout = onCall(
     }
     const ownerSnap = await db.collection("owners").doc(ownerId).get();
     const ownerData = ownerSnap.data();
+    if (ownerData?.deactivatedAt) throw new HttpsError("failed-precondition", "This host isn't taking bookings right now.");
     if (!ownerData?.payoutsEnabled || !ownerData?.stripeConnectAccountId) {
       throw new HttpsError("failed-precondition", "This field hasn't finished payment setup yet.");
     }
@@ -4776,10 +4778,9 @@ export const adminSetNoCancelVouchers = onCall({ invoker: "public" }, async (req
 // of the owner and organizer policies sends deactivation requests to support.
 // - Deactivate: stamps owners/{uid}.deactivatedAt, disables the sign-in (one
 //   login for every Atlas app, so a player account on the same email is
-//   blocked too). Refused while the account has upcoming events, and the
-//   owner can't sign in to create new ones, so nothing new is bookable.
-//   (The 2027 release also turns bookings off at their fields.)
-// - Reactivate: undoes that.
+//   blocked too) and stops new bookings (ownerBookingsLive and the checkout
+//   checks). Refused while the account has upcoming events.
+// - Reactivate: undoes all of that.
 // - Delete: unclaims their fields (same as the Field Owner app's Delete
 //   Account), deletes owners/{uid} and everything under it, then deletes the
 //   sign-in, unless the same login also has a player account, which is kept
@@ -6279,6 +6280,67 @@ async function makeChildPrivate(db, guardianUid, dependentId) {
   return members.size;
 }
 
+// Parent or guardian consent for a child (legal review 2026-12-13, Privacy
+// Policy section 6). Kept per child in cardConsents/{uid}/children/{depId}
+// with an append-only history, like the adult likeness consent. Required
+// before setChildProfilePublic makes a child public and before setCardPhoto
+// saves a child's card photo. Text and hash: src/ChildConsent.jsx and
+// cards.CHILD_CONSENT.
+function childConsentRef(db, uid, dependentId) {
+  return db.collection("cardConsents").doc(uid).collection("children").doc(dependentId);
+}
+async function hasChildConsent(db, uid, dependentId) {
+  return cards.childConsentIsCurrent((await childConsentRef(db, uid, dependentId).get()).data());
+}
+const CHILD_CONSENT_NEEDED = "Please confirm your consent as this child's parent or guardian first.";
+
+// From Jan 1, 2027 (Michael's call, 2026-12-13): a child who is public
+// without current parent consent is made private. Runs daily so a child
+// whose consent lapses later (a new consent version) is caught too. The
+// guardian can confirm consent and make the child public again any time.
+// Preview who it affects: scripts/report-children-without-consent.mjs.
+export const privatizeChildrenWithoutConsent = onSchedule({ schedule: "every day 00:20", timeZone: "America/Detroit", timeoutSeconds: 540, memory: "512MiB" }, async () => {
+  if (!cards.childConsentDeadlinePassed(Date.now())) return;
+  const db = getFirestore();
+  const links = await db.collection("childPublicLinks").get();
+  let made = 0, failed = 0;
+  for (const l of links.docs) {
+    const { guardianUid, dependentId } = l.data() || {};
+    if (!guardianUid || !dependentId) continue;
+    try {
+      if (await hasChildConsent(db, guardianUid, dependentId)) continue;
+      await makeChildPrivate(db, guardianUid, dependentId);
+      made += 1;
+    } catch (err) {
+      failed += 1;
+      console.error(`privatizeChildrenWithoutConsent ${guardianUid}/${dependentId}:`, err?.message || err);
+    }
+  }
+  console.log(`privatizeChildrenWithoutConsent: ${links.size} public, ${made} made private, ${failed} failed`);
+});
+
+export const setChildConsent = onCall(async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  const { dependentId, version, termsHash } = request.data || {};
+  if (!isValidDependentId(dependentId)) throw new HttpsError("invalid-argument", "Missing child profile.");
+  if (cards.childConsentProblem({ version, termsHash })) {
+    throw new HttpsError("failed-precondition", "These terms have been updated. Close and reopen Atlas, then try again.");
+  }
+  const db = getFirestore();
+  const dep = await db.collection("users").doc(uid).collection("dependents").doc(dependentId).get();
+  if (!dep.exists) throw new HttpsError("not-found", "That child profile no longer exists.");
+  if (dep.data().graduatedAt) throw new HttpsError("failed-precondition", `${dep.data().callsign || "This profile"} has moved to their own account.`);
+  const record = {
+    guardianUid: uid, dependentId, choice: "in", version, termsSha256: termsHash,
+    at: FieldValue.serverTimestamp(),
+    userAgent: String(request.rawRequest?.headers?.["user-agent"] || "").slice(0, 300),
+  };
+  const ref = childConsentRef(db, uid, dependentId);
+  await commitInChunks(db, [(b) => b.set(ref, record), (b) => b.set(ref.collection("history").doc(), record)]);
+  return { ok: true };
+});
+
 // { dependentId, public: boolean } → { ok, public, publicId?, removedTeams? }
 export const setChildProfilePublic = onCall(async (request) => {
   if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
@@ -6296,6 +6358,7 @@ export const setChildProfilePublic = onCall(async (request) => {
   if (!depSnap.exists) throw new HttpsError("not-found", "That child profile no longer exists.");
   const dep = depSnap.data();
   if (dep.graduatedAt) throw new HttpsError("failed-precondition", `${dep.callsign || "This profile"} has moved to their own account.`);
+  if (!(await hasChildConsent(db, uid, dependentId))) throw new HttpsError("failed-precondition", CHILD_CONSENT_NEEDED, { needsConsent: true });
 
   const ptrRef = db.collection("users").doc(uid).collection("childPublic").doc(dependentId);
   const publicId = await db.runTransaction(async (t) => {
@@ -6812,6 +6875,7 @@ export const createTeamTicketCheckout = onCall(
     assertSalesOpen(eventData, fieldData);
     if (!ownerId) throw new HttpsError("failed-precondition", "This field isn't set up to accept payments yet.");
     const ownerData = (await db.collection("owners").doc(ownerId).get()).data();
+    if (ownerData?.deactivatedAt) throw new HttpsError("failed-precondition", "This host isn't taking bookings right now.");
     if (!ownerData?.payoutsEnabled || !ownerData?.stripeConnectAccountId) {
       throw new HttpsError("failed-precondition", "This field hasn't finished payment setup yet.");
     }
@@ -7728,7 +7792,7 @@ async function loadCardOwner(db, kind, id) {
       db.collection("childPublicLinks").doc(id).get(),
     ]);
     if (!pub.exists || !link.exists) return null;
-    return { ref: pub.ref, data: pub.data(), guardianUid: link.data().guardianUid };
+    return { ref: pub.ref, data: pub.data(), guardianUid: link.data().guardianUid, dependentId: link.data().dependentId || null };
   }
   const pub = await db.collection("publicProfiles").doc(id).get();
   return pub.exists ? { ref: pub.ref, data: pub.data(), guardianUid: null } : null;
@@ -7752,8 +7816,12 @@ export const issueCardToken = onCall(async (request) => {
   if (!owner) throw new HttpsError("not-found", ownerKind === "child" ? "That child profile isn't public." : "Profile not found.");
   if (ownerKind === "child" && owner.guardianUid !== uid) throw new HttpsError("permission-denied", "That isn't your child's card.");
   // Your own card can only be shown once you've said yes to the current
-  // likeness consent (setCardConsent). Kids' cards: parent consent is a
-  // separate, later step — unchanged here.
+  // likeness consent (setCardConsent). Kids' cards (2026-12-13): only once
+  // the parent has given the current child consent (setChildConsent), which
+  // also covers children made public before it existed.
+  if (ownerKind === "child" && !(owner.dependentId && await hasChildConsent(db, uid, owner.dependentId))) {
+    throw new HttpsError("failed-precondition", CHILD_CONSENT_NEEDED, { needsConsent: true });
+  }
   if (ownerKind === "adult") {
     const consent = await db.collection("cardConsents").doc(uid).get();
     if (!cards.consentIsCurrentIn(consent.exists ? consent.data() : null)) {
@@ -8097,7 +8165,7 @@ export const grantAlmostFamousOnCheckIn = onDocumentWritten("events/{eventId}/bo
 // firestore.rules refuses client writes to bookingsLive/bookingsLiveAt, so an
 // owner can't flip it on themselves. Backfill: scripts/backfill-field-bookings-live.mjs.
 function ownerBookingsLive(ownerData) {
-  return !!(ownerData?.payoutsEnabled && ownerData?.stripeConnectAccountId);
+  return !!(ownerData?.payoutsEnabled && ownerData?.stripeConnectAccountId && !ownerData?.deactivatedAt);
 }
 
 function bookingsLiveUpdate(isLive) {
@@ -8106,36 +8174,61 @@ function bookingsLiveUpdate(isLive) {
     : { bookingsLive: false };
 }
 
+// Fee model mirror (legal review 2026-12-13). The FTC's fee rule wants the
+// total price, Atlas Fee included, shown up front, so the player app needs
+// to know whether a field passes the fee to players. That lives on
+// owners/{uid}.feeModel, which players can't read, so fields/{fieldId}.
+// playerPaysFee mirrors it here, kept by the same two triggers. Same rule
+// as createBookingCheckout: everything but "absorb" passes the fee. A field
+// without the key yet reads as true in the app (the server's default).
+function ownerPlayerPaysFee(ownerData) {
+  return ownerData?.feeModel !== "absorb";
+}
+
 // Payouts flipped on/off (account.updated webhook, checkPayoutsStatus, or an
-// admin edit) -> update every field this owner holds.
+// admin edit), or the fee model was set -> update every field this owner holds.
 export const syncFieldBookingsLiveOnOwner = onDocumentWritten("owners/{uid}", async (event) => {
   const wasLive = ownerBookingsLive(event.data?.before?.data());
   const isLive = ownerBookingsLive(event.data?.after?.data());
-  if (wasLive === isLive) return;
+  const wasPays = ownerPlayerPaysFee(event.data?.before?.data());
+  const isPays = ownerPlayerPaysFee(event.data?.after?.data());
+  if (wasLive === isLive && wasPays === isPays) return;
   const db = getFirestore();
   const snap = await db.collection("fields").where("ownerId", "==", event.params.uid).get();
-  const stale = snap.docs.filter((d) => !!d.data().bookingsLive !== isLive);
-  if (stale.length === 0) return;
+  const updates = snap.docs.map((d) => {
+    const cur = d.data();
+    return [d.ref, {
+      ...(!!cur.bookingsLive !== isLive ? bookingsLiveUpdate(isLive) : {}),
+      ...(cur.playerPaysFee !== isPays ? { playerPaysFee: isPays } : {}),
+    }];
+  }).filter(([, u]) => Object.keys(u).length > 0);
+  if (updates.length === 0) return;
   const batch = db.batch();
-  stale.forEach((d) => batch.update(d.ref, bookingsLiveUpdate(isLive)));
+  updates.forEach(([ref, u]) => batch.update(ref, u));
   await batch.commit();
 });
 
 // A field changed hands (any claim path — client domain/unverified claim,
 // verifyWebsiteClaim, email-code claim, admin approval — or an unclaim) ->
-// take the new owner's current payout status. Only reacts to ownerId
-// changes, so its own bookingsLive write can't re-trigger it.
+// take the new owner's current payout status and fee model. Only reacts to
+// ownerId changes, so its own write can't re-trigger it.
 export const syncFieldBookingsLiveOnClaim = onDocumentUpdated("fields/{fieldId}", async (event) => {
   const before = event.data?.before?.data() || {};
   const after = event.data?.after?.data() || {};
   if ((before.ownerId || null) === (after.ownerId || null)) return;
   let isLive = false;
+  let isPays = true;
   if (after.ownerId) {
     const ownerSnap = await getFirestore().collection("owners").doc(after.ownerId).get();
     isLive = ownerBookingsLive(ownerSnap.data());
+    isPays = ownerPlayerPaysFee(ownerSnap.data());
   }
-  if (!!after.bookingsLive === isLive) return;
-  await event.data.after.ref.update(bookingsLiveUpdate(isLive));
+  const update = {
+    ...(!!after.bookingsLive !== isLive ? bookingsLiveUpdate(isLive) : {}),
+    ...(after.playerPaysFee !== isPays ? { playerPaysFee: isPays } : {}),
+  };
+  if (Object.keys(update).length === 0) return;
+  await event.data.after.ref.update(update);
 });
 
 // ===========================================================================
@@ -8341,6 +8434,7 @@ export const setCardPhoto = onCall(async (request) => {
   const [pre, preCredits] = await Promise.all([ref.get(), credits.get()]);
   if (!pre.exists) throw new HttpsError("not-found", isChild ? "That child profile no longer exists." : "Profile not found.");
   if (isChild && pre.data().graduatedAt) throw new HttpsError("failed-precondition", `${pre.data().callsign || "This profile"} has moved to their own account.`);
+  if (isChild && !(await hasChildConsent(db, uid, dependentId))) throw new HttpsError("failed-precondition", CHILD_CONSENT_NEEDED, { needsConsent: true });
   // Checked before uploading so nobody waits on an upload just to be asked to pay.
   if (!cardPhotos.cardPhotoPayment(pre.data().cardPhotoChanges, !preCredits.empty)) {
     throw new HttpsError("failed-precondition", NEEDS_PAYMENT_MSG, { needsPayment: true });
@@ -9305,6 +9399,135 @@ export const onUserDeletedPlayerArea = onDocumentDeleted("users/{uid}", async (e
   await getFirestore().collection("playerAreas").doc(event.params.uid).delete().catch(() => {});
 });
 
+// ===========================================================================
+// Deactivate / Delete my account (legal review 2026-12-13). Privacy Policy
+// section 5 promises both; see functions/accountClosure.js for the rules.
+// Kept on purpose: events/*/bookings (booking records), Stripe payments,
+// waiverSignatures. accountDeletions/{uid} is an admin-only log of each run
+// (no personal details), so a partial failure can be finished by hand.
+// ===========================================================================
+
+async function isOwnerAccount(db, uid) {
+  return (await db.collection("owners").doc(uid).get()).exists;
+}
+
+// Every step runs even if an earlier one fails; failures are logged by
+// step name and the run is marked "partial".
+async function purgePlayerAccount(db, uid, reason) {
+  const logRef = db.collection("accountDeletions").doc(uid);
+  await logRef.set({ reason, startedAt: new Date(), status: "running" });
+  const failed = [];
+  const step = async (name, fn) => {
+    try { await fn(); } catch (err) { failed.push(name); console.error(`purgePlayerAccount ${uid} ${name}:`, err?.message || err); }
+  };
+  const bucket = getStorage().bucket();
+  const userRef = db.collection("users").doc(uid);
+
+  // Child profiles: private first (pulls team rosters, card copies, public
+  // links), then their photos. Deleting the docs below also fires
+  // onChildDependentWritten, which repeats this harmlessly.
+  await step("children", async () => {
+    const deps = await userRef.collection("dependents").get();
+    for (const d of deps.docs) {
+      await makeChildPrivate(db, uid, d.id);
+      const dep = d.data();
+      if (dep.avatarPath) await bucket.file(dep.avatarPath).delete().catch(() => {});
+      if (dep.cardPhotoPath) await bucket.file(dep.cardPhotoPath).delete().catch(() => {});
+    }
+  });
+  await step("teams", async () => {
+    const members = await db.collectionGroup("members").where("uid", "==", uid).get();
+    await commitInChunks(db, members.docs.map((d) => (b) => b.delete(d.ref)));
+  });
+  for (const [col, field] of UID_FIELD_QUERIES) {
+    await step(`${col}.${field}`, async () => {
+      const snap = await db.collection(col).where(field, "==", uid).get();
+      await commitInChunks(db, snap.docs.map((d) => (b) => b.delete(d.ref)));
+    });
+  }
+  for (const col of UID_KEYED_COLLECTIONS) {
+    await step(col, () => db.recursiveDelete(db.collection(col).doc(uid)));
+  }
+  await step("photos", () => bucket.deleteFiles({ prefix: `avatars/${uid}/` }));
+  // Fires onPublicProfileDeletedCardPhoto, which deletes the card photo.
+  await step("publicProfile", () => db.collection("publicProfiles").doc(uid).delete());
+  // users/{uid} and every subcollection (favorites, dependents, vouchers,
+  // the per-player booking copies, feed, skins, patches...).
+  await step("userDoc", () => db.recursiveDelete(userRef));
+  await step("signIn", async () => {
+    await getAuth().deleteUser(uid).catch((err) => { if (err?.code !== "auth/user-not-found") throw err; });
+  });
+  await logRef.set({ finishedAt: new Date(), status: failed.length ? "partial" : "done", failedSteps: failed }, { merge: true });
+  return { ok: failed.length === 0, failedSteps: failed };
+}
+
+// Hide the account and sign out (the app signs out after this returns).
+export const deactivateMyAccount = onCall(async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  const db = getFirestore();
+  const userRef = db.collection("users").doc(uid);
+  if (!(await userRef.get()).exists) throw new HttpsError("not-found", "No player account found.");
+  const kids = await userRef.collection("childPublic").get();
+  for (const k of kids.docs) await makeChildPrivate(db, uid, k.id);
+  const pubRef = db.collection("publicProfiles").doc(uid);
+  await userRef.set({ deactivatedAt: new Date() }, { merge: true });
+  if ((await pubRef.get()).exists) await pubRef.update({ deactivated: true });
+  return { ok: true, childrenMadePrivate: kids.size };
+});
+
+// Signing in again brings the account back (the app calls this when it
+// sees deactivatedAt on the signed-in player's own doc).
+export const reactivateMyAccount = onCall(async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  const db = getFirestore();
+  const userRef = db.collection("users").doc(uid);
+  const snap = await userRef.get();
+  if (!snap.exists || !snap.data().deactivatedAt) return { ok: true, reactivated: false };
+  await userRef.update({ deactivatedAt: FieldValue.delete() });
+  const pubRef = db.collection("publicProfiles").doc(uid);
+  if ((await pubRef.get()).exists) await pubRef.update({ deactivated: FieldValue.delete() });
+  return { ok: true, reactivated: true };
+});
+
+// Delete now. Needs a sign-in in the last 15 minutes (the app re-checks
+// the password, or Google, first; code sign-in users sign in again).
+export const deleteMyAccount = onCall({ timeoutSeconds: 300, memory: "512MiB" }, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "Must be signed in.");
+  const uid = request.auth.uid;
+  if (!signedInRecently(request.auth.token?.auth_time, Date.now())) {
+    throw new HttpsError("failed-precondition", "For your security, sign out, sign back in, and then delete your account.");
+  }
+  const db = getFirestore();
+  if (await isOwnerAccount(db, uid)) {
+    throw new HttpsError("failed-precondition", "This account also runs a field or events on Atlas. Email support@airsoftatlas.app to close it.");
+  }
+  const out = await purgePlayerAccount(db, uid, "requested");
+  if (!out.ok) console.error("deleteMyAccount: partial", uid, out.failedSteps);
+  return { ok: true };
+});
+
+// Daily: delete accounts deactivated 12+ months ago with no sign-in since.
+// Owner/organizer accounts are skipped and logged for a manual look.
+export const purgeDeactivatedAccounts = onSchedule({ schedule: "every day 04:30", timeZone: "America/Detroit", timeoutSeconds: 540, memory: "512MiB" }, async () => {
+  const db = getFirestore();
+  const now = Date.now();
+  const snap = await db.collection("users").where("deactivatedAt", "<=", purgeCutoff(now)).limit(50).get();
+  for (const d of snap.docs) {
+    const uid = d.id;
+    const deactivatedAtMs = d.data().deactivatedAt?.toMillis?.() ?? NaN;
+    const authUser = await getAuth().getUser(uid).catch(() => null);
+    const lastSignInMs = authUser?.metadata?.lastSignInTime ? Date.parse(authUser.metadata.lastSignInTime) : NaN;
+    if (!purgeDue({ deactivatedAtMs, lastSignInMs, nowMs: now })) continue;
+    if (await isOwnerAccount(db, uid)) {
+      await db.collection("accountDeletions").doc(uid).set({ reason: "inactive", status: "skipped_owner", checkedAt: new Date() }, { merge: true });
+      continue;
+    }
+    await purgePlayerAccount(db, uid, "inactive");
+  }
+});
+
 // Owners/Major apps' Analytics > Audience: where players come from, as
 // totals only (by state, by distance band), for events the caller hosts or
 // whose field they own. Events they can't read are skipped.
@@ -9622,6 +9845,7 @@ async function guestAvailability(db, eventData) {
   if (!isMajorEvent(eventData) || eventData.guestCheckout !== true) return { ok: false, reason: "not_available" };
   const owner = (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {};
   if (owner.organizerVerified !== true) return { ok: false, reason: "not_available" };
+  if (owner.deactivatedAt) return { ok: false, reason: "not_available" };
   if (!owner.payoutsEnabled || !owner.stripeConnectAccountId) return { ok: false, reason: "not_available" };
   return { ok: true, owner };
 }

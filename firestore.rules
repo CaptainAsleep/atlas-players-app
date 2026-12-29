@@ -280,7 +280,8 @@ service cloud.firestore {
       // the owner's Stripe payout status (syncFieldBookingsLiveOn* Cloud
       // Functions) — players see a "Bookings are now open" banner off it, so
       // no client (owner included) may write them on ANY path below.
-      // Admin SDK writes bypass this.
+      // Admin SDK writes bypass this. playerPaysFee (2026-12-13) is the same
+      // kind of mirror of the owner's fee model, for the all-in price display.
       // Claiming has three paths. All are written defensively with .get(key,
       // default) rather than plain dot-access — none of our existing field
       // docs have an ownerId/ownerEmailDomain key at all yet, and directly
@@ -288,7 +289,7 @@ service cloud.firestore {
       // Firestore treats as a silent deny) instead of safely reading as
       // "unset." .get() sidesteps that entirely.
       allow update: if request.auth != null
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['bookingsLive', 'bookingsLiveAt'])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['bookingsLive', 'bookingsLiveAt', 'playerPaysFee'])
         && (
         // Path 1: instant, verified claim — the field has a known owner
         // domain on file (real fields with a real website), and the
@@ -1415,7 +1416,7 @@ service cloud.firestore {
       // then $3.99); cardCrop stays app-writable (re-cropping is free)
       // (they drive rarity). A player can't set them on create or change them.
       allow create: if request.auth != null && request.auth.uid == uid
-        && !request.resource.data.keys().hasAny(['signupNumber', 'circulation', 'cardTier', 'cardTitle', 'cardStats', 'cardsCollected', 'rankFloor', 'cardOptOut', 'cardPhotoUrl', 'cardPhotoPath', 'cardPhotoAspect', 'cardPhotoHiRes', 'cardPhotoChanges']);
+        && !request.resource.data.keys().hasAny(['signupNumber', 'circulation', 'cardTier', 'cardTitle', 'cardStats', 'cardsCollected', 'rankFloor', 'cardOptOut', 'cardPhotoUrl', 'cardPhotoPath', 'cardPhotoAspect', 'cardPhotoHiRes', 'cardPhotoChanges', 'deactivated']);
       allow delete: if request.auth != null && request.auth.uid == uid;
       allow update: if request.auth != null && (
         // Same verified-forgery carve-out as users/{userId} above — the
@@ -1423,7 +1424,7 @@ service cloud.firestore {
         // guard, not just the source doc.
         (request.auth.uid == uid
           && (request.resource.data.get('verified', false) != true || request.auth.token.email_verified == true)
-          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['signupNumber', 'circulation', 'cardTier', 'cardTitle', 'cardStats', 'cardsCollected', 'rankFloor', 'cardOptOut', 'cardPhotoUrl', 'cardPhotoPath', 'cardPhotoAspect', 'cardPhotoHiRes', 'cardPhotoChanges']))
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['signupNumber', 'circulation', 'cardTier', 'cardTitle', 'cardStats', 'cardsCollected', 'rankFloor', 'cardOptOut', 'cardPhotoUrl', 'cardPhotoPath', 'cardPhotoAspect', 'cardPhotoHiRes', 'cardPhotoChanges', 'deactivated']))
         ||
         // Anyone signing up with this player's referral link can bump
         // their referral count by exactly 1 — narrow, single-field,
@@ -1518,6 +1519,14 @@ service cloud.firestore {
       allow write: if false;
       match /history/{entryId} {
         allow read, write: if false;
+      }
+      // Parent consent per child (2026-12-13), written only by setChildConsent.
+      match /children/{dependentId} {
+        allow read: if request.auth != null && request.auth.uid == uid;
+        allow write: if false;
+        match /history/{entryId} {
+          allow read, write: if false;
+        }
       }
     }
     // Trading + card packs consent (2026-11-09), Legendary-and-up only. Same
