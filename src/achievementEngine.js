@@ -253,11 +253,9 @@ function triggerProgress(trigger, { checkedIn, checkedInEventIds, myBookings, ev
     // already booked.
     // 2026-12-29: Majors used to miss here (fieldId null never matched a
     // field), so Black Mire buyers didn't get My First Booking. Tickets
-    // imported from another site (source "import", paid outside Atlas)
-    // weren't booked through Atlas and still don't count.
+    // imported from another site (source "import") count too (Michael).
     case "claimed_field_booking_count": {
       const claimedBookings = myBookings.filter((b) => {
-        if (b.source === "import" || b.paidExternally === true) return false;
         const event = events.find((e) => e.id === b.eventId);
         if (b.hostOwnerId || (event?.isMajor === true && event?.hostOwnerId)) return true;
         const fieldId = b.fieldId || event?.fieldId;
