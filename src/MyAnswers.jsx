@@ -19,7 +19,8 @@ export function MyAnswersCard({ ev, user, dependents = [], salesClosed, eventOve
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
-  if (!reg || loading || !booking) return null;
+  // isTest: internal bookings (hosts, Atlas admins) have no form to fill in.
+  if (!reg || loading || !booking || booking.isTest) return null;
   const nameOf = (key) => {
     if (key === SELF_KEY) return "You";
     const pick = (booking.attendeePicks || []).find((p) => p?.key === key);

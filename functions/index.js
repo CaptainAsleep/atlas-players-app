@@ -23,11 +23,13 @@ import { SelectionError, resolveSelections, normalizeSelectionGroups, assertCapa
 import { TicketError, readTicketRequest, attendeeShape, roleKeysOf, resolveTicketAddons, ticketFees, ticketLineItems } from "./tickets.js";
 import { RegistrationError, checkTicketAnswers, registrationHasRequired } from "./registration.js";
 import { renderGuestButtonEmail } from "./guestButton.js";
-import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placeholderCallsign, renderGuestConfirmationEmail, renderGuestReminderEmail, guestReminderDue, dayNumber, accountProfileWrites, BUYER_KEY, normEmail, formatPhone } from "./guest.js";
+import { GuestError, readGuestRequest, splitGuestMoney, nextRateCount, placeholderCallsign, renderGuestConfirmationEmail, renderGuestReminderEmail, guestReminderDue, dayNumber, accountProfileWrites, BUYER_KEY, normEmail, formatPhone, guestEmailFrame, readGuestSignatures, guestSignatureDocs, waiverLinkUrl, isWaiverToken, waiverStepsFor, waiverLinkSigIds, waiverLinkDocs, readWaiverLinkSign } from "./guest.js";
+import * as ownerAccounts from "./ownerAccounts.js";
 import { DISCOUNT_FLOOR_CENTS, discountKey, discountLabel, checkCodeUsable, applyDiscount } from "./discounts.js";
 import { ticketKeysForBooking, ticketContext, missingForTicket, mergeAnswerEdit, answersDeleteBefore, renderMissingAnswersEmail } from "./answers.js";
 import { passedFeeCents as computePassedFeeCents } from "./fees.js";
-import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant } from "./skins.js";
+import { SkinError, normalizeSkinRequest, resolveSkinPurchase, skinKeyPart, skinMetadata, parseSkinMetadata, readSkinGrantState, writeSkinGrant, eventPerkSkin, bookingEarnsPerk, grantPerkSkin } from "./skins.js";
+import * as yir from "./yearInReview.js";
 import { checkoutAction, paymentKindOf, paymentIssueId, paymentIssueDoc, renderPaymentIssueAlert } from "./paymentSafety.js";
 
 initializeApp();
@@ -36,6 +38,10 @@ initializeApp();
 // Resend account/key already used for the field-owner welcome email in
 // the separate atlas-email-sender CLI project.
 const resendApiKey = defineSecret("RESEND_API_KEY");
+// Full-access Resend key used ONLY to read unsubscribes before the Year in
+// Review send (2026-12-16). RESEND_API_KEY is sending-only, and Resend
+// returns 401 for contact reads with it, so it stays sending-only.
+const resendContactsKey = defineSecret("RESEND_CONTACTS_API_KEY");
 
 // Every Atlas email (player-facing and field-owner-facing) is signed as
 // Michael personally, not "The Atlas team" — same sender identity used
@@ -80,9 +86,10 @@ const staffNoticeTemplate = readFileSync(path.join(templatesDir, "staff-notice.h
 import { isPartyBooking, renderPartyBookingEmail } from "./bookingPartyEmail.js";
 import { hasVenueWaiver, venueSigId } from "./venueWaiver.js";
 import { attendeeWaiverPatch } from "./waiverBackfill.js";
-import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems } from "./packingList.js";
+import { hasPackingList, packingProgress, packingAttendeeKeys, packingItems, packCheckOutcome } from "./packingList.js";
 import { termsOf, sameTerms, normalizeCounter, VenueRequestError, approvalNeeded, describeTerms, changedTermLabels, cleanNote, venueChecksIn, organizerChecksIn } from "./venueRequests.js";
 import { renderPackingBlock, insertPackingBlock, addDaysStr, localDateIn } from "./packingEmail.js";
+import { bookingEmailOf, docsForBooking, fitAttachments, docIdKey, renderOrganizerBlock, renderOrganizerParagraphs, renderOrdersEmailInner } from "./bookingDocs.js";
 import { FULL_FACE_ACK_VERSION, readYouthRules, childYouthStatus, blockedMessage, encodeYouthFlags, decodeYouthFlags } from "./youthRules.js";
 import { isEventClosed, stateFromCity, dayOfPriceStartMs, isDayOfPricing, eventCloseMs, timeZoneForState, salesCutoffMs, isSalesClosed } from "./eventClose.js";
 import { MAX_TEAM_TICKETS, TeamTicketError, normalizeRecipient, normalizeTeamPurchase, teamTicketTotals, acceptDeadlineMs, teamDraftId, joinNames, fmtUsd } from "./teamTickets.js";
@@ -93,6 +100,7 @@ import { movedBookingId, normalizeMoveEmail, planBookingMove, buildMovedBooking,
 import { profileChanged, todayInDetroit, collectProfileCopyUpdates, applyProfileCopyUpdates } from "./profileSync.js";
 import { STAFF_CAP, STAFF_INVITE_COOLDOWN_MS, STAFF_VERIFY_COOLDOWN_MS, normalizeStaffEmail, isValidEmail, cleanStaffName, cleanPermissions, jobsLabel, crewCollectionPath, eventOwnCrewScope, staffWindowFor, staffAccess, computeStaffSummary, sameSummary, assignmentChange } from "./staff.js";
 import { normalizeArea, sameArea, summarizeAreas } from "./playerAreas.js";
+import { summarizeSale, renderOrganizerSaleEmail } from "./saleAlert.js";
 import { statsDayKey, planView, planCheckoutStart, shouldSkipView, canReadEventStats, summarizeFunnel, normalizeFunnelRequest, isValidEventId } from "./eventStats.js";
 import { GRADUATION_TTL_MS, GRADUATION_RESEND_COOLDOWN_MS, GRADUATION_MAX_WRITES, newGraduationToken, hashGraduationToken, isWellFormedToken, isValidDependentId, maskEmail, formatGraduationExpiry, mirrorHasChildren, planChildClaim } from "./childGraduation.js";
 
@@ -365,6 +373,12 @@ function assertEventStillOpen(eventData, fieldData) {
 // assigning one, check-in and cancelling keep using assertEventStillOpen.
 function assertSalesOpen(eventData, fieldData) {
   assertEventStillOpen(eventData, fieldData);
+  // priceTBD (2026-12-14): listed before the owner has set a price. No new
+  // booking of any kind (free, paid, voucher, team, guest) until it's cleared
+  // by the owner saving a price (or ticking Free) in the owner app.
+  if (eventData.priceTBD === true) {
+    throw new HttpsError("failed-precondition", "This event's price hasn't been set yet, so booking isn't open.");
+  }
   if (isSalesClosed(eventData, eventData.venueState || stateFromCity(fieldData?.city), Date.now())) {
     throw new HttpsError("failed-precondition", "Ticket sales for this event have closed.");
   }
@@ -1195,6 +1209,10 @@ export const createBookingCheckout = onCall(
     } catch (err) {
       throw new HttpsError("invalid-argument", err.message);
     }
+    // An event that comes with its own skin sells no others (2026-12-28).
+    if (skinReq && eventPerkSkin(eventId)) {
+      throw new HttpsError("failed-precondition", "Skins can't be added to this ticket. Refresh Atlas and try again.");
+    }
     if (skinReq) {
       const ownedSkinsSnap = await db.collection("users").doc(uid).collection("skins").get();
       try {
@@ -1815,6 +1833,13 @@ export const cancelEventWithVouchers = onCall(
     // booking made earlier under the same owner.
     const ownerSnap = ownerId ? await db.collection("owners").doc(ownerId).get() : null;
     const passFeeToPlayer = isMajor ? majorPassesFee(eventData) : (ownerSnap?.data()?.feeModel) !== "absorb";
+    // Organizers who handle cancellations themselves (2026-12-18, RealSim:
+    // they refund players directly). Set by Michael on owners/{uid}; the
+    // organizer can't change it (firestore.rules). Canceling then issues no
+    // vouchers at all; players get a notice that the organizer will contact
+    // them about their ticket.
+    const noVouchers = isMajor && ownerSnap?.data()?.noCancelVouchers === true;
+    const hostLabel = eventData.hostName || ownerSnap?.data()?.organizerName || "The organizer";
 
     if (eventData.canceled) {
       // Already canceled — nothing new to do, but don't error the owner
@@ -1857,7 +1882,7 @@ export const cancelEventWithVouchers = onCall(
     // get a notice but no voucher. Done before the event is flagged canceled;
     // a retry skips tickets already vouchered.
     const teamTicketSnap = await db.collection("teamTickets").where("eventId", "==", eventId).get();
-    const liveTeamTickets = teamTicketSnap.docs.filter((d) => ["unassigned", "pending", "accepted"].includes(d.data().status));
+    const liveTeamTickets = noVouchers ? [] : teamTicketSnap.docs.filter((d) => ["unassigned", "pending", "accepted"].includes(d.data().status));
     const teamPerBuyer = new Map();
     for (let i = 0; i < liveTeamTickets.length; i += 100) {
       const batch = db.batch();
@@ -1914,7 +1939,7 @@ export const cancelEventWithVouchers = onCall(
       const b = d.data();
       return !(b.paid === true && typeof b.amountPaidCents === "number" && b.amountPaidCents > 0) && b.paidByVoucher === true && b.voucherRedeemedId;
     });
-    if (voucherPaid.length > 0) {
+    if (voucherPaid.length > 0 && !noVouchers) {
       const snaps = await db.getAll(...voucherPaid.map((d) => db.collection("users").doc(d.id).collection("vouchers").doc(d.data().voucherRedeemedId)));
       voucherPaid.forEach((d, i) => usedVoucherSnaps.set(d.id, snaps[i]));
     }
@@ -1935,8 +1960,9 @@ export const cancelEventWithVouchers = onCall(
         let voucherKind = null;
         // A ticket someone else bought (Team Bookings): its voucher went to
         // the buyer above, so this booking only gets the notice.
-        if (b.paidByTeamTicket === true) {
-          // nothing to issue
+        if (b.paidByTeamTicket === true || noVouchers) {
+          // nothing to issue (team ticket: the buyer's voucher; noVouchers:
+          // the organizer handles refunds)
         } else if (b.paid === true && typeof b.amountPaidCents === "number" && b.amountPaidCents > 0) {
           const voucherRef = db.collection("users").doc(playerUid).collection("vouchers").doc();
           voucherId = voucherRef.id;
@@ -2042,6 +2068,11 @@ export const cancelEventWithVouchers = onCall(
           voucherAmountCents,
           ...(voucherKind ? { voucherKind } : {}),
           ...(b.paidByTeamTicket === true ? { teamTicket: true, purchasedByCallsign: b.purchasedByCallsign || null } : {}),
+          ...(noVouchers ? {
+            hostHandlesRefunds: true,
+            title: "Event canceled",
+            message: `${hostLabel} canceled "${eventData.title || "this event"}". ${hostLabel} will contact you about your ticket.`,
+          } : {}),
           createdAt: now,
           acknowledged: false,
         });
@@ -2052,7 +2083,7 @@ export const cancelEventWithVouchers = onCall(
 
     // Only ever save a value that was actually used for a real
     // cancellation, never something typed but not submitted.
-    if (ownerSnap?.exists && savedExpirationDays !== expirationDays) {
+    if (ownerSnap?.exists && !noVouchers && savedExpirationDays !== expirationDays) {
       await ownerSnap.ref.update({ voucherExpirationDays: expirationDays });
     }
 
@@ -2873,9 +2904,66 @@ async function routePaidSession(db, session) {
     case "skin": return handleSkinPurchasePaid(db, session);
     case "cardPhoto": return handleCardPhotoPaid(db, session);
     case "teamTickets": return handleTeamTicketsPaid(db, session);
-    case "booking": return handleBookingPaid(db, session);
-    case "guestBooking": return handleGuestPaid(db, session);
+    case "booking":
+      await handleBookingPaid(db, session);
+      return notifyOrganizerOfSale(db, session, "app");
+    case "guestBooking":
+      await handleGuestPaid(db, session);
+      return notifyOrganizerOfSale(db, session, "guest");
     default: return undefined;
+  }
+}
+
+// Organizer sale alert (2026-12-18): one email to a Major's organizer per
+// paid purchase (app or guest checkout). Runs only after the booking handler
+// returned, and reads the bookings it actually wrote (by Stripe session id),
+// so an amount mismatch or a skipped booking sends nothing. Claimed in
+// saleAlerts/{sessionId} first, so a redelivered webhook never emails twice.
+// Never throws: a failure here must not make Stripe retry the payment.
+async function notifyOrganizerOfSale(db, session, source) {
+  try {
+    const eventId = session.metadata?.eventId;
+    if (!eventId) return;
+    const eventRef = db.collection("events").doc(eventId);
+    const eventData = (await eventRef.get()).data();
+    if (!isMajorEvent(eventData)) return;
+    const snap = await eventRef.collection("bookings").where("stripeCheckoutSessionId", "==", session.id).get();
+    let buyerName = null;
+    if (source === "guest" && session.metadata?.guestCheckoutId) {
+      const g = (await db.collection("guestCheckouts").doc(String(session.metadata.guestCheckoutId)).get()).data();
+      if (g?.buyer) buyerName = `${g.buyer.firstName || ""} ${g.buyer.lastName || ""}`.trim() || null;
+    }
+    const sale = summarizeSale(snap.docs.map((d) => d.data()), { source, buyerName });
+    if (!sale) return;
+    try {
+      await db.collection("saleAlerts").doc(session.id).create({ eventId, hostOwnerId: eventData.hostOwnerId, source, tickets: sale.tickets, createdAt: new Date() });
+    } catch {
+      return; // already sent (or being sent) for this session
+    }
+    const owner = (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {};
+    const to = (await getAuth().getUser(eventData.hostOwnerId).catch(() => null))?.email || owner.email || null;
+    if (!to) {
+      console.warn(`notifyOrganizerOfSale: organizer ${eventData.hostOwnerId} has no email; session ${session.id}.`);
+      return;
+    }
+    const m = renderOrganizerSaleEmail({
+      sale,
+      eventTitle: eventData.title || "your event",
+      eventDate: formatEventDateForEmail(eventData.date, eventData.endDate),
+      organizerName: owner.organizerName || eventData.hostName || null,
+      soldCount: typeof eventData.bookedCount === "number" ? eventData.bookedCount : null,
+      majorUrl: MAJOR_APP_URL,
+    });
+    const resend = new Resend(resendApiKey.value());
+    const { error } = await resend.emails.send({ from: ATLAS_EMAIL_FROM, to, subject: m.subject, html: m.html }, { idempotencyKey: `sale-alert:${session.id}` });
+    if (error) {
+      console.error(`notifyOrganizerOfSale: Resend error for session ${session.id}:`, error);
+      await db.collection("saleAlerts").doc(session.id).update({ sendError: String(error.message || error) }).catch(() => {});
+      return;
+    }
+    await db.collection("saleAlerts").doc(session.id).update({ sentAt: new Date(), to }).catch(() => {});
+  } catch (err) {
+    console.error(`notifyOrganizerOfSale: failed for session ${session.id}:`, err?.message || err);
   }
 }
 
@@ -3684,6 +3772,92 @@ export const sendPlayerWelcomeEmail = onDocumentUpdated(
   }
 );
 
+// ===========================================================================
+// Organizer content in Major booking emails (2026-12-18; scope:
+// claude/atlas-major-booking-email-orders-scope.md). The organizer's message
+// plus the PDFs for this booking's people (everyone / their team / their
+// role), read privately from Storage and attached. A file that can't be
+// attached never stops the email: the email says so, and the organizer gets
+// a Needs Attention item (orderEmailIssues).
+async function majorOrderExtras(db, eventData, booking, { eventId, uid, recipientName = null, reason = "confirmation" }) {
+  const be = bookingEmailOf(eventData);
+  if (!be) return null;
+  const docs = docsForBooking(be, booking);
+  const { fit, over } = fitAttachments(docs);
+  const attachments = [];
+  const attachedNames = [];
+  const failed = [...over];
+  const bucket = getStorage().bucket();
+  for (const d of fit) {
+    try {
+      const [buf] = await bucket.file(d.path).download();
+      attachments.push({ filename: d.filename, content: buf.toString("base64") });
+      attachedNames.push(d.filename);
+    } catch (err) {
+      console.error(`majorOrderExtras: couldn't read ${d.path}:`, err?.message || err);
+      failed.push(d);
+    }
+  }
+  const failedNames = failed.map((d) => d.filename);
+  if (failedNames.length) {
+    await db.collection("orderEmailIssues").add({
+      hostOwnerId: eventData.hostOwnerId, eventId, eventTitle: eventData.title || null, uid,
+      playerName: recipientName, files: failedNames, reason, dismissed: false, createdAt: new Date(),
+    }).catch((err) => console.error("orderEmailIssues:", err?.message || err));
+  }
+  return { message: be.message, attachments, attachedNames, failedNames, docs, organizerName: eventData.hostName || null };
+}
+
+// "Your orders" email: a ticket moved to this player, or their team/role
+// changed (2026-12-18). Only when the event has documents for them.
+async function sendOrdersEmail(db, eventId, uid, reason) {
+  const eventSnap = await db.collection("events").doc(eventId).get();
+  const eventData = eventSnap.data();
+  if (!eventData || eventData.canceled || eventData.deleted) return;
+  const booking = (await db.collection("events").doc(eventId).collection("bookings").doc(uid).get()).data();
+  if (!booking) return;
+  const user = await getAuth().getUser(uid).catch(() => null);
+  if (!user?.email) return;
+  const profile = (await db.collection("users").doc(uid).get()).data() || {};
+  const firstName = profile.firstName || (booking.callsign || "").split(" ")[0] || null;
+  const x = await majorOrderExtras(db, eventData, booking, { eventId, uid, recipientName: booking.callsign || firstName, reason });
+  if (!x || x.docs.length === 0) return;
+  const owner = (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {};
+  const org = owner.organizerName || eventData.hostName || "The organizer";
+  const m = renderOrdersEmailInner({
+    organizerName: org, eventTitle: eventData.title || "your event",
+    eventDate: formatEventDateForEmail(eventData.date, eventData.endDate),
+    recipientFirstName: firstName, reason, message: "", attachedNames: x.attachedNames, failedNames: x.failedNames,
+  });
+  const resend = new Resend(resendApiKey.value());
+  const { error } = await resend.emails.send({
+    from: BOOKING_EMAIL_FROM, to: user.email, subject: m.subject,
+    html: guestEmailFrame(org, owner.organizerLogoUrl || eventData.hostLogoUrl || null, m.inner),
+    ...(x.attachments.length ? { attachments: x.attachments } : {}),
+  });
+  if (error) console.error(`sendOrdersEmail ${uid}/${eventId}:`, error);
+}
+
+// A person's team or role changed on a Major booking with documents: send
+// their new orders. Fires on any write that changes the picks (no tool does
+// today; covers a future one and hand edits).
+export const sendOrdersOnTeamChange = onDocumentUpdated(
+  { document: "events/{eventId}/bookings/{uid}", secrets: [resendApiKey] },
+  async (event) => {
+    const before = event.data.before.data() || {};
+    const after = event.data.after.data() || {};
+    if (after.hostOwnerId == null) return; // Majors carry hostOwnerId on the booking
+    const db = getFirestore();
+    const eventData = (await db.collection("events").doc(event.params.eventId).get()).data();
+    const be = bookingEmailOf(eventData);
+    if (!be?.docs?.length) return;
+    const was = docIdKey(docsForBooking(be, before));
+    const now = docsForBooking(be, after);
+    if (!now.length || docIdKey(now) === was) return;
+    await sendOrdersEmail(db, event.params.eventId, event.params.uid, "teamChange").catch((err) => console.error("sendOrdersOnTeamChange:", err?.message || err));
+  }
+);
+
 // Fires on every booking, paid or free — bookFreeEvent and stripeWebhook's
 // checkout.session.completed handler both write the same doc shape here
 // (eventTitle, fieldName, date, endDate, paid, bookedAt — confirmed by
@@ -3704,8 +3878,12 @@ export const sendBookingConfirmationEmail = onDocumentCreated(
       return;
     }
     // Moved here by an admin (adminMoveBooking): that sends its own email,
-    // without "your payment" copy, since this player didn't pay.
-    if (booking.movedFrom) return;
+    // without "your payment" copy, since this player didn't pay. On a Major
+    // with documents, the new holder also gets their orders (2026-12-18).
+    if (booking.movedFrom) {
+      await sendOrdersEmail(getFirestore(), eventId, userId, "moved").catch((err) => console.error(`orders email (moved) ${userId}/${eventId}:`, err?.message || err));
+      return;
+    }
     const db = getFirestore();
 
     const profileSnap = await db.collection("users").doc(userId).get();
@@ -3820,6 +3998,18 @@ export const sendBookingConfirmationEmail = onDocumentCreated(
       }));
     }
 
+    // Organizer's message and orders PDFs (Majors, 2026-12-18). The
+    // event-scoped booking has the per-person picks (the mirror doesn't).
+    let attachments = null;
+    if (eventData.isMajor === true && bookingEmailOf(eventData)) {
+      const evBooking = (await db.collection("events").doc(eventId).collection("bookings").doc(userId).get()).data() || booking;
+      const x = await majorOrderExtras(db, eventData, evBooking, { eventId, uid: userId, recipientName: callsign });
+      if (x) {
+        html = insertPackingBlock(html, renderOrganizerBlock({ organizerName: x.organizerName, message: x.message, attachedNames: x.attachedNames, failedNames: x.failedNames }));
+        if (x.attachments.length) attachments = x.attachments;
+      }
+    }
+
     // Written back onto the event-scoped booking doc (events/{eventId}/bookings/{userId}),
     // not this trigger's own users/{userId}/bookings/{eventId} doc -- that's the one the
     // admin portal's useAdminData.js already fetches wholesale for every event, so this
@@ -3834,6 +4024,7 @@ export const sendBookingConfirmationEmail = onDocumentCreated(
         to: profile.email,
         subject,
         html,
+        ...(attachments ? { attachments } : {}),
       });
       if (error) {
         console.error(`sendBookingConfirmationEmail: Resend error for ${userId}/${eventId}:`, error);
@@ -4141,7 +4332,7 @@ export const notifyOwnerOverCapacity = onDocumentUpdated(
 // ===========================================================================
 // Resend-only data -- email volume by day/type and delivery outcome
 // (delivered/opened/clicked/bounced/complained/suppressed). Has to run
-// server-side: resend.emails.list() needs RESEND_API_KEY, which must never
+// server-side: listing emails needs a full-access Resend key, which must never
 // reach the browser. The account-to-booking conversion funnel shown
 // alongside this on the same admin-portal page is computed entirely from
 // data the admin portal already has from Firestore (see summarize() in
@@ -4173,23 +4364,33 @@ function categorizeEmailSubject(subject) {
 const EMAIL_INSIGHTS_SERIES = ["Player welcome", "Booking confirmation", "Team officer", "Field & outreach", "Internal tests"];
 
 export const getEmailInsights = onCall(
-  { invoker: "public", secrets: [resendApiKey] },
+  { invoker: "public", secrets: [resendContactsKey] },
   async (request) => {
     if (request.auth?.uid !== ADMIN_UID) {
       throw new HttpsError("permission-denied", "Admin only.");
     }
 
-    const resend = new Resend(resendApiKey.value());
+    // Fixed 2026-12-16: this used resend.emails.list(), which the pinned
+    // resend SDK (4.8.0) doesn't have, so every call threw before reaching
+    // Resend. It also used RESEND_API_KEY, which is sending-only and gets a
+    // 401 on any read. Now calls the REST endpoint directly with the
+    // full-access key (same fetch shape as yirUnsubscribedEmails), and
+    // surfaces Resend's own error instead of silently returning zeros.
+    const apiKey = resendContactsKey.value();
     let all = [];
     let after;
-    // ~20 pages of headroom (2,000 emails) -- current volume is under 100
-    // as of this writing. Same pagination shape as the one-off script
-    // this replaces (atlas-email-sender/_to_delete/_tmp_agg_resend.mjs).
+    // ~20 pages of headroom (2,000 emails).
     for (let i = 0; i < 20; i++) {
-      const r = await resend.emails.list({ limit: 100, ...(after ? { after } : {}) });
-      const rows = r.data?.data || [];
+      const qs = new URLSearchParams({ limit: "100", ...(after ? { after } : {}) });
+      const res = await fetch(`https://api.resend.com/emails?${qs}`, { headers: { Authorization: `Bearer ${apiKey}` } });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        console.error("getEmailInsights: Resend list failed", res.status, body);
+        throw new HttpsError("unavailable", `Resend returned ${res.status}: ${body.message || res.statusText}`);
+      }
+      const rows = body.data || [];
       all.push(...rows);
-      if (!r.data?.has_more || !rows.length) break;
+      if (!body.has_more || !rows.length) break;
       after = rows[rows.length - 1].id;
     }
 
@@ -4552,6 +4753,133 @@ export const adminSetOrganizerVerified = onCall({ invoker: "public" }, async (re
   await db.collection("adminActions").add({ type: verified ? "verifyOrganizer" : "unverifyOrganizer", uid, by: request.auth.uid, at: now });
   console.log(`adminSetOrganizerVerified: ${uid} -> ${verified}`);
   return { ok: true, verified, at: verified ? now.toISOString() : null };
+});
+
+// Organizer handles cancellations itself (2026-12-18, RealSim): canceling an
+// event issues no vouchers (cancelEventWithVouchers). Admin only.
+export const adminSetNoCancelVouchers = onCall({ invoker: "public" }, async (request) => {
+  if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
+  const uid = String(request.data?.uid || "").trim();
+  const on = request.data?.on === true;
+  if (!uid) throw new HttpsError("invalid-argument", "Pick an organizer.");
+  const db = getFirestore();
+  const ref = db.collection("owners").doc(uid);
+  if (!(await ref.get()).exists) throw new HttpsError("not-found", "That organizer account doesn't exist.");
+  const now = new Date();
+  await ref.update({ noCancelVouchers: on });
+  await db.collection("adminActions").add({ type: on ? "noCancelVouchersOn" : "noCancelVouchersOff", uid, by: request.auth.uid, at: now });
+  return { ok: true, on };
+});
+
+// --- Owner / organizer deactivate, reactivate, delete (2026-12-13) ------------
+// Admin-only, called from the admin portal's Owners section. Privacy section 5
+// of the owner and organizer policies sends deactivation requests to support.
+// - Deactivate: stamps owners/{uid}.deactivatedAt, disables the sign-in (one
+//   login for every Atlas app, so a player account on the same email is
+//   blocked too). Refused while the account has upcoming events, and the
+//   owner can't sign in to create new ones, so nothing new is bookable.
+//   (The 2027 release also turns bookings off at their fields.)
+// - Reactivate: undoes that.
+// - Delete: unclaims their fields (same as the Field Owner app's Delete
+//   Account), deletes owners/{uid} and everything under it, then deletes the
+//   sign-in, unless the same login also has a player account, which is kept
+//   and signed back in. Needs the account's email typed back. Booking,
+//   payment and waiver records stay, as the policy says.
+async function ownerUpcomingEvents(db, uid) {
+  const fieldIds = (await db.collection("fields").where("ownerId", "==", uid).get()).docs.map((d) => d.id);
+  const snaps = [await db.collection("events").where("hostOwnerId", "==", uid).get()];
+  for (let i = 0; i < fieldIds.length; i += 30) {
+    snaps.push(await db.collection("events").where("fieldId", "in", fieldIds.slice(i, i + 30)).get());
+  }
+  const seen = new Map();
+  snaps.forEach((s) => s.docs.forEach((d) => seen.set(d.id, { id: d.id, ...d.data() })));
+  return ownerAccounts.upcomingLiveEvents([...seen.values()], ownerAccounts.detroitToday());
+}
+async function adminOwnerTarget(request) {
+  if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
+  const uid = String(request.data?.uid || "").trim();
+  if (!uid) throw new HttpsError("invalid-argument", "Pick an account.");
+  if (uid === ADMIN_UID) throw new HttpsError("failed-precondition", "That's your own admin account.");
+  const db = getFirestore();
+  const ref = db.collection("owners").doc(uid);
+  const snap = await ref.get();
+  if (!snap.exists) throw new HttpsError("not-found", "That owner account doesn't exist.");
+  return { db, uid, ref, owner: snap.data() || {} };
+}
+async function refuseIfUpcoming(db, uid, verb) {
+  const upcoming = await ownerUpcomingEvents(db, uid);
+  if (upcoming.length > 0) {
+    const n = upcoming.length;
+    throw new HttpsError("failed-precondition", `They have ${n} upcoming event${n === 1 ? "" : "s"}. Cancel ${n === 1 ? "it" : "them"} first (that issues vouchers to anyone who paid), then ${verb}.`, { upcoming: upcoming.map((e) => ({ id: e.id, title: e.title || "", date: e.date || "" })) });
+  }
+}
+
+export const adminDeactivateOwner = onCall({ invoker: "public" }, async (request) => {
+  const { db, uid, ref, owner } = await adminOwnerTarget(request);
+  if (owner.deactivatedAt) return { ok: true, already: true };
+  await refuseIfUpcoming(db, uid, "deactivate");
+  const now = new Date();
+  await ref.update({ deactivatedAt: now, deactivatedBy: request.auth.uid });
+  try {
+    await getAuth().updateUser(uid, { disabled: true });
+    await getAuth().revokeRefreshTokens(uid);
+  } catch (err) {
+    if (err?.code !== "auth/user-not-found") {
+      await ref.update({ deactivatedAt: null, deactivatedBy: null });
+      throw new HttpsError("internal", "Couldn't turn off their sign-in, so nothing changed. Try again.");
+    }
+  }
+  await db.collection("adminActions").add({ type: "deactivateOwner", uid, by: request.auth.uid, at: now });
+  console.log(`adminDeactivateOwner: ${uid}`);
+  return { ok: true, at: now.toISOString() };
+});
+
+export const adminReactivateOwner = onCall({ invoker: "public" }, async (request) => {
+  const { db, uid, ref } = await adminOwnerTarget(request);
+  try {
+    await getAuth().updateUser(uid, { disabled: false });
+  } catch (err) {
+    if (err?.code !== "auth/user-not-found") throw new HttpsError("internal", "Couldn't turn their sign-in back on. Try again.");
+  }
+  await ref.update({ deactivatedAt: null, deactivatedBy: null });
+  const now = new Date();
+  await db.collection("adminActions").add({ type: "reactivateOwner", uid, by: request.auth.uid, at: now });
+  console.log(`adminReactivateOwner: ${uid}`);
+  return { ok: true };
+});
+
+export const adminDeleteOwner = onCall({ invoker: "public", timeoutSeconds: 300 }, async (request) => {
+  const { db, uid, ref, owner } = await adminOwnerTarget(request);
+  let authEmail = null;
+  try { authEmail = (await getAuth().getUser(uid)).email || null; } catch { /* sign-in already gone */ }
+  const email = owner.email || authEmail;
+  if (!email) throw new HttpsError("failed-precondition", "This account has no email on file, so it can't be confirmed here. Delete it in the Firebase console instead.");
+  if (!ownerAccounts.emailsMatch(request.data?.confirmEmail, email)) {
+    throw new HttpsError("invalid-argument", "The email you typed doesn't match this account.");
+  }
+  await refuseIfUpcoming(db, uid, "delete the account");
+
+  const fields = await db.collection("fields").where("ownerId", "==", uid).get();
+  await commitInChunks(db, fields.docs.map((d) => (b) => b.update(d.ref, ownerAccounts.FIELD_UNCLAIM)));
+  await db.recursiveDelete(ref);
+
+  const hasPlayer = (await db.collection("users").doc(uid).get()).exists;
+  let signIn = "deleted";
+  try {
+    if (hasPlayer) {
+      await getAuth().updateUser(uid, { disabled: false });
+      signIn = "kept_for_player";
+    } else {
+      await getAuth().deleteUser(uid);
+    }
+  } catch (err) {
+    if (err?.code === "auth/user-not-found") signIn = "already_gone";
+    else signIn = "failed";
+  }
+  const now = new Date();
+  await db.collection("adminActions").add({ type: "deleteOwner", uid, by: request.auth.uid, at: now, fieldsReleased: fields.size, signIn });
+  console.log(`adminDeleteOwner: ${uid} fields=${fields.size} signIn=${signIn}`);
+  return { ok: true, fieldsReleased: fields.size, signIn };
 });
 
 // --- Check-in by code (owner app, Manual Check-In) ----------------------------
@@ -5382,18 +5710,39 @@ async function packCheckContext(db, request) {
     hasKids ? bookingSnap.ref.collection("attendeeDetails").get() : Promise.resolve(null),
     eventRef.collection("packing").doc(bookingUid).get(),
   ]);
-  const kids = detailsSnap ? detailsSnap.docs.map((d) => ({ id: d.data().dependentId || d.id, name: d.data().callsign || d.data().fullName || "Child" })) : [];
+  const kids = detailsSnap ? detailsSnap.docs.map((d) => ({ id: d.data().dependentId || d.id, name: d.data().callsign || d.data().fullName || "Child", fullName: d.data().fullName || "" })) : [];
   const keys = packingAttendeeKeys(b, kids.map((k) => k.id));
   const attendees = keys.map((key) => ({ key, name: key === "self" ? (b.callsign || "Player") : (kids.find((k) => k.id === key)?.name || "Child") }));
-  return { eventRef, ev, bookingUid, attendees, pack: packSnap.exists ? packSnap.data() : {}, callerUid };
+  return { eventRef, ev, bookingUid, booking: b, kids, attendees, pack: packSnap.exists ? packSnap.data() : {}, callerUid };
 }
 
+// 2026-12-18 rework: also returns what the staff screen's player header
+// shows (real name, ticket/role per person, party size, check-in time). Real
+// names come from the waiver signature (self) and child details, the same
+// data crew already see at check-in.
 export const getPackCheck = onCall(async (request) => {
   const db = getFirestore();
   const ctx = await packCheckContext(db, request);
+  const b = ctx.booking;
+  const sigSnap = ctx.attendees.some((a) => a.key === "self")
+    ? await db.collection("waiverSignatures").doc(`${ctx.bookingUid}_${ctx.eventRef.id}`).get()
+    : null;
+  const picks = Array.isArray(b.attendeePicks) ? b.attendeePicks : [];
+  const ticketOf = (key) => {
+    const p = picks.find((x) => x.key === key);
+    const sel = (p ? p.selections : picks.length ? [] : b.selections) || [];
+    const labels = sel.map((s) => s?.choiceLabel).filter(Boolean);
+    return labels.length ? labels.join(" · ") : (b.selectedChoiceLabel || "");
+  };
+  const checkedInAt = b.checkedInAt?.toDate ? b.checkedInAt.toDate().toISOString() : null;
   return {
     list: ctx.ev.packingList,
-    attendees: ctx.attendees,
+    attendees: ctx.attendees.map((a) => ({
+      ...a,
+      realName: a.key === "self" ? (sigSnap?.exists ? sigSnap.data().signedName || "" : "") : (ctx.kids.find((k) => k.id === a.key)?.fullName || ""),
+      ticket: ticketOf(a.key),
+    })),
+    party: { callsign: b.callsign || "Player", size: ctx.attendees.length, checkedIn: b.checkedIn === true, checkedInAt },
     ticks: ctx.pack.attendees || {},
     staffCheck: ctx.pack.staffCheck || {},
   };
@@ -5406,13 +5755,27 @@ export const recordPackCheck = onCall(async (request) => {
   if (!ctx.attendees.some((a) => a.key === key)) throw new HttpsError("invalid-argument", "That person isn't in this party.");
   const status = request.data?.status;
   if (status !== "passed" && status !== "missing") throw new HttpsError("invalid-argument", "Pick Passed or Missing items.");
-  const itemIds = new Set(packingItems(ctx.ev.packingList).map((i) => i.id));
-  const missing = status === "missing"
-    ? [...new Set((Array.isArray(request.data?.missing) ? request.data.missing : []).filter((id) => typeof id === "string" && itemIds.has(id)))].slice(0, 200)
-    : [];
-  if (status === "missing" && missing.length === 0) throw new HttpsError("invalid-argument", "Pick which items are missing.");
+  let missing;
+  let verified = null;
+  if (Array.isArray(request.data?.verified)) {
+    // 2026-12-18 rework: staff send the required items they saw (green).
+    // Missing is worked out here; Pass needs every required item.
+    const out = packCheckOutcome(ctx.ev.packingList, request.data.verified.slice(0, 400));
+    if (status === "passed" && !out.passed) throw new HttpsError("failed-precondition", "Check every required item before Pass.");
+    if (status === "missing" && out.passed) throw new HttpsError("invalid-argument", "Every required item is checked. Tap Pass.");
+    verified = out.verified;
+    missing = out.missing;
+  } else {
+    // Older staff screens send the missing items instead.
+    const itemIds = new Set(packingItems(ctx.ev.packingList).map((i) => i.id));
+    missing = status === "missing"
+      ? [...new Set((Array.isArray(request.data?.missing) ? request.data.missing : []).filter((id) => typeof id === "string" && itemIds.has(id)))].slice(0, 200)
+      : [];
+    if (status === "missing" && missing.length === 0) throw new HttpsError("invalid-argument", "Pick which items are missing.");
+  }
   const caller = await getAuth().getUser(ctx.callerUid).catch(() => null);
-  const record = { status, missing, by: ctx.callerUid, byName: caller?.displayName || "", at: FieldValue.serverTimestamp() };
+  // merge:true deep-merges maps, so an old-style record clears any stale `verified`.
+  const record = { status, missing, verified: verified || FieldValue.delete(), by: ctx.callerUid, byName: caller?.displayName || "", at: FieldValue.serverTimestamp() };
   await ctx.eventRef.collection("packing").doc(ctx.bookingUid).set({ uid: ctx.bookingUid, staffCheck: { [key]: record } }, { merge: true });
   return { ok: true };
 });
@@ -7568,6 +7931,19 @@ async function removeChildCardCopies(db, publicId) {
   await commitInChunks(db, [...cols.docs, ...shares.docs].map((d) => (b) => b.delete(d.ref)));
 }
 
+// Event perk skins (2026-12-28): a paid ticket to an event with its own skin
+// (perkEventId in skins.js) puts that skin on the ticket holder's account.
+// Runs off the booking doc, which only the server can create or mark paid,
+// so app, guest, imported and moved tickets are all covered in one place.
+// The skin is kept if the booking later goes away.
+export const grantEventSkin = onDocumentWritten("events/{eventId}/bookings/{uid}", async (event) => {
+  const { eventId, uid } = event.params;
+  const skin = eventPerkSkin(eventId);
+  if (!skin || !bookingEarnsPerk(event.data?.after?.data())) return;
+  if (bookingEarnsPerk(event.data?.before?.data())) return;
+  await grantPerkSkin(getFirestore(), { uid, eventId, skinId: skin.id });
+});
+
 // Paid skins (2026-11-09): grants an Appearance-screen purchase
 // (createSkinCheckout). Payment data is untrusted until it checks out: the
 // amount Stripe charged must match the server-priced total written into
@@ -8618,6 +8994,14 @@ export const publishMajorEvent = onCall({ invoker: "public", secrets: [resendApi
   if (ev.isMajor !== true || ev.hostOwnerId !== uid) throw new HttpsError("permission-denied", "Only the event's organizer can publish it.");
   if (ev.deleted || ev.canceled) throw new HttpsError("failed-precondition", "This event is canceled or deleted.");
   if (!ev.date) throw new HttpsError("failed-precondition", "Add a date before publishing.");
+  // Every Major needs payouts set up to publish, free or paid (Michael,
+  // 2026-12-13): Atlas Major is for real event organizers, not casual
+  // weekend games. Same check checkout makes (ownerBookingsLive). Drafts
+  // still save; already-published events aren't touched.
+  const organizer = (await db.collection("owners").doc(uid).get()).data() || {};
+  if (!ownerBookingsLive(organizer)) {
+    throw new HttpsError("failed-precondition", "Set up payouts to publish. Every Atlas Major event needs payouts set up before it goes live, including free events. You can still save it as a draft.");
+  }
   const note = cleanNote(request.data?.note);
 
   let field = null;
@@ -8640,7 +9024,6 @@ export const publishMajorEvent = onCall({ invoker: "public", secrets: [resendApi
     return { status: "pending", fieldName: vr.fieldName };
   }
 
-  const organizer = (await db.collection("owners").doc(uid).get()).data() || {};
   const organizerName = ev.hostName || organizer.organizerName || organizer.name || "An organizer";
   const terms = termsOf(ev);
   const now = new Date();
@@ -9144,6 +9527,7 @@ export const emailMissingAnswers = onCall({ secrets: [resendApiKey], invoker: "p
   const targets = [];
   for (const d of bookingsSnap.docs) {
     const b = d.data();
+    if (b.isTest) continue; // internal booking (host, Atlas admin): nothing to answer
     const keys = await bookingTicketKeys(d.ref, b);
     const names = keys.filter((k) => missingForTicket(reg, ticketContext(b, k, groups), answersById[`${d.id}_${k}`]).length > 0).map((k) => ticketDisplayName(b, k));
     if (names.length) targets.push({ uid: d.id, names });
@@ -9312,6 +9696,18 @@ export const createGuestCheckout = onCall({ secrets: [stripeSecretKey], invoker:
   } catch (err) {
     throw guestHttpsError(err);
   }
+  // Waivers signed on the page by the buyer for everyone (2026-12-18).
+  let sigs;
+  try {
+    sigs = readGuestSignatures(request.data, {
+      waiver: eventData.waiver || null,
+      venueWaiver: hasVenueWaiver(eventData) ? eventData.venueWaiver : null,
+      buyer: req.buyer,
+      groups: req.groups,
+    });
+  } catch (err) {
+    throw guestHttpsError(err);
+  }
   const nameOf = (t) => `${t.label} (${t.firstName})`;
   let purchase;
   try {
@@ -9394,6 +9790,13 @@ export const createGuestCheckout = onCall({ secrets: [stripeSecretKey], invoker:
     money,
     priceTier: purchase.priceTier || null,
     discount: discountResult.discountCents > 0 ? { key: discount.key, display: discount.display, ownerId: discount.ownerId, cents: discountResult.discountCents } : null,
+    // Signed waivers, written as waiverSignatures by the webhook once paid.
+    signatures: sigs.required ? {
+      ...sigs,
+      signedAt: new Date(),
+      ip,
+      userAgent: String(request.rawRequest?.headers?.["user-agent"] || "").slice(0, 300),
+    } : null,
     createdAt: new Date(),
     // For the cleanup: paid guest checkouts hold names, emails, phones and
     // birthdates, so they're deleted 6 months after the event, like answers.
@@ -9418,6 +9821,9 @@ export const createGuestCheckout = onCall({ secrets: [stripeSecretKey], invoker:
       isMajor: "true",
       bookingFeeCents: String(fees.bookingFeeCents),
       expectedTotalCents: String(money.totals.amountTotalCents),
+      // Lasting record of the Terms version the buyer agreed to (the
+      // guestCheckouts doc is deleted 6 months after the event).
+      termsVersion: req.acks.termsVersion,
     },
     success_url: `${back}&paid=${guestRef.id}`,
     cancel_url: `${back}&cancelled=1`,
@@ -9525,13 +9931,41 @@ async function handleGuestPaid(db, session) {
       // Children: reuse a matching child profile (same name + birthday), else make one.
       const existingDeps = depsSnap ? depsSnap.docs.map((d) => ({ id: d.id, ...d.data() })) : [];
       const kidIds = {};
+      const newDeps = [];
       for (const k of kids) {
         const fullName = `${k.firstName} ${k.lastName}`;
         const match = existingDeps.find((d) => !d.graduatedAt && d.dob === k.dob && String(d.fullName || "").trim().toLowerCase() === fullName.toLowerCase());
         if (match) { kidIds[k.key] = match.id; continue; }
         const id = `g${guestRef.id.slice(0, 12)}${k.key}`;
-        t.set(db.collection("users").doc(uid).collection("dependents").doc(id), { fullName, callsign: k.firstName, dob: k.dob, avatar: "shield", createdAt: now, source: "guest" });
+        newDeps.push({ id, data: { fullName, callsign: k.firstName, dob: k.dob, avatar: "shield", createdAt: now, source: "guest" } });
         kidIds[k.key] = id;
+      }
+      // Waivers the buyer signed on the page (2026-12-18): read which docs
+      // already exist (an account that signed itself keeps its own), still
+      // in the read phase, before any write below.
+      const sigDocs = guestSignatureDocs({
+        sigs: g.signatures, uid, eventId, hostOwnerId: eventData.hostOwnerId, fieldId: eventData.fieldId || null,
+        venueName: eventData.venueWaiver?.venueName || eventData.venueName || null,
+        isBuyerGroup: grp.isBuyer, ownName: own ? `${own.firstName} ${own.lastName}` : null,
+        kids: kids.map((k) => ({ id: kidIds[k.key], fullName: `${k.firstName} ${k.lastName}` })),
+        signedAt: g.signatures?.signedAt || now, ip: g.signatures?.ip || null, userAgent: g.signatures?.userAgent || null,
+        buyerName: `${g.buyer.firstName} ${g.buyer.lastName}`,
+      });
+      const sigSnaps = await Promise.all(sigDocs.map((d) => t.get(db.collection("waiverSignatures").doc(d.id))));
+      for (const d of newDeps) t.set(db.collection("users").doc(uid).collection("dependents").doc(d.id), d.data);
+      sigDocs.forEach((d, i) => { if (!sigSnaps[i].exists) t.set(db.collection("waiverSignatures").doc(d.id), d.data); });
+      // Every other adult (and the buyer, if this order came from a page
+      // that didn't sign) gets a private link to sign their own waivers,
+      // for themselves and their children (2026-12-18).
+      let waiverToken = null;
+      if ((!grp.isBuyer || !g.signatures?.required) && (eventData.waiver || hasVenueWaiver(eventData))) {
+        waiverToken = randomBytes(24).toString("base64url");
+        t.set(db.collection("waiverLinks").doc(waiverToken), {
+          uid, eventId, hostOwnerId: eventData.hostOwnerId || null, guestCheckoutId: guestRef.id,
+          name: `${grp.firstName} ${grp.lastName}`, firstName: grp.firstName,
+          kids: kids.map((k) => ({ id: kidIds[k.key], fullName: `${k.firstName} ${k.lastName}` })),
+          createdAt: now,
+        });
       }
       const keyOf = (tk) => (tk.key === grp.ownKey ? "self" : kidIds[tk.key]);
       const groupTickets = [own, ...kids].filter(Boolean);
@@ -9622,12 +10056,12 @@ async function handleGuestPaid(db, session) {
         if (discCodeSnap?.exists) t.update(discRefs.codeRef, { uses: (discCodeSnap.data().uses || 0) + 1 });
         t.set(discRefs.redemptionRef, { ownerId: disc.ownerId, key: disc.key, uid, count: (discRedSnap?.exists ? discRedSnap.data().count || 0 : 0) + 1, lastEventId: eventId, lastAt: now });
       }
-      return { skipped: false, code };
+      return { skipped: false, code, waiverToken };
     });
     if (out.skipped && !out.mine) {
       await recordPaymentIssue(db, session, { kind: "booking", reason: "bad_metadata", note: `Guest ${guestRef.id}: ${grp.email} already had a booking for this event; their part of the payment needs a refund or a move.` });
     }
-    results.push({ grp, uid, created, code: out.code || null, skipped: out.skipped });
+    results.push({ grp, uid, created, code: out.code || null, skipped: out.skipped, waiverToken: out.waiverToken || null });
   }
   await guestRef.update({ status: "done", doneAt: now });
 
@@ -9650,6 +10084,9 @@ async function handleGuestPaid(db, session) {
         const tk = tByKey[k];
         return { name: `${tk.firstName} ${tk.lastName}`, kind: tk.kind, picks: snapshotSelections(eventData, tk.selections).map((s) => s.choiceLabel).join(" · "), addons: tk.addons.map((a) => a.name).join(", ") };
       });
+      // Organizer's message and this adult's orders (Majors, 2026-12-18).
+      const gBooking = (await eventRef.collection("bookings").doc(r.uid).get()).data() || {};
+      const gx = await majorOrderExtras(db, eventData, gBooking, { eventId, uid: r.uid, recipientName: `${r.grp.firstName} ${r.grp.lastName}` }).catch((err) => { console.error("guest orders:", err?.message || err); return null; });
       const mail = renderGuestConfirmationEmail({
         organizerName: owner.organizerName || eventData.hostName,
         logoUrl: owner.organizerLogoUrl || eventData.hostLogoUrl || null,
@@ -9661,14 +10098,89 @@ async function handleGuestPaid(db, session) {
         people, code: r.code,
         amountPaidCents: r.grp.isBuyer ? g.money.totals.amountTotalCents : null,
         passwordLink, links: linkList,
+        waiversSigned: g.signatures?.required === true && r.grp.isBuyer,
+        waiverLink: r.waiverToken ? waiverLinkUrl(r.waiverToken) : null,
+        extraHtml: gx ? renderOrganizerParagraphs({ organizerName: gx.organizerName || owner.organizerName, message: gx.message, attachedNames: gx.attachedNames, failedNames: gx.failedNames }) : "",
       });
-      const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: r.grp.email, subject: mail.subject, html: mail.html });
+      const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: r.grp.email, subject: mail.subject, html: mail.html, ...(gx?.attachments?.length ? { attachments: gx.attachments } : {}) });
       if (error) console.error(`guest email ${r.grp.email}:`, error);
     } catch (err) {
       console.error(`guest email ${r.grp.email}:`, err?.message || err);
     }
   }
 }
+
+// Waiver links (2026-12-18): the sign-in-free page at /sign/?t=<token>.
+// The token (192 random bits, waiverLinks/{token}, no client access) is the
+// only key: whoever has the email link can sign, the same as a forwarded
+// confirmation email could be used to sign in.
+async function loadWaiverLink(db, token) {
+  if (!isWaiverToken(token)) return null;
+  const ls = await db.collection("waiverLinks").doc(token).get();
+  if (!ls.exists) return null;
+  const link = ls.data();
+  const es = await db.collection("events").doc(link.eventId).get();
+  if (!es.exists) return null;
+  const eventData = es.data();
+  const steps = waiverStepsFor({ waiver: eventData.waiver || null, venueWaiver: hasVenueWaiver(eventData) ? eventData.venueWaiver : null, venueName: eventData.venueName || null });
+  return { link, eventData, steps };
+}
+async function waiverLinkStatus(db, { link, eventData, steps }) {
+  const owner = eventData.hostOwnerId ? (await db.collection("owners").doc(eventData.hostOwnerId).get()).data() || {} : {};
+  const out = [];
+  for (const s of steps) {
+    const ids = waiverLinkSigIds({ uid: link.uid, eventId: link.eventId, kind: s.kind, kids: link.kids || [] });
+    const snaps = await db.getAll(...ids.map((id) => db.collection("waiverSignatures").doc(id)));
+    out.push({ ...s, signed: snaps.every((x) => x.exists) });
+  }
+  return {
+    ok: true,
+    canceled: eventData.canceled === true || eventData.deleted === true,
+    eventTitle: eventData.title || "your event",
+    eventDate: formatEventDateForEmail(eventData.date, eventData.endDate),
+    venue: [eventData.venueName || eventData.fieldName, [eventData.venueCity, eventData.venueState].filter(Boolean).join(", ")].filter(Boolean).join(" · "),
+    organizerName: owner.organizerName || eventData.hostName || null,
+    logoUrl: owner.organizerLogoUrl || eventData.hostLogoUrl || null,
+    name: link.name,
+    kids: (link.kids || []).map((k) => k.fullName),
+    steps: out,
+  };
+}
+
+export const getWaiverLink = onCall({ invoker: "public" }, async (request) => {
+  const db = getFirestore();
+  const loaded = await loadWaiverLink(db, String(request.data?.token || ""));
+  if (!loaded) return { ok: false };
+  return waiverLinkStatus(db, loaded);
+});
+
+export const signWaiverLink = onCall({ invoker: "public" }, async (request) => {
+  const db = getFirestore();
+  const loaded = await loadWaiverLink(db, String(request.data?.token || ""));
+  if (!loaded) throw new HttpsError("not-found", "This link isn't valid. Use the link in your latest Atlas email.");
+  const { link, eventData, steps } = loaded;
+  if (eventData.canceled || eventData.deleted) throw new HttpsError("failed-precondition", "This event was canceled.");
+  let s;
+  try {
+    s = readWaiverLinkSign(request.data, { link, steps });
+  } catch (err) {
+    throw guestHttpsError(err);
+  }
+  const ip = String(request.rawRequest?.headers?.["x-forwarded-for"] || request.rawRequest?.ip || "").split(",")[0].trim() || null;
+  const docs = waiverLinkDocs({
+    link, kind: s.kind, signedName: s.signedName, version: s.version,
+    hostOwnerId: eventData.hostOwnerId || null, fieldId: eventData.fieldId || null,
+    venueName: eventData.venueWaiver?.venueName || eventData.venueName || null,
+    signedAt: new Date(), ip, userAgent: String(request.rawRequest?.headers?.["user-agent"] || "").slice(0, 300),
+  });
+  // Signatures are immutable: create only what's missing (signing twice, or
+  // after signing in the app, changes nothing).
+  await db.runTransaction(async (t) => {
+    const snaps = await Promise.all(docs.map((d) => t.get(db.collection("waiverSignatures").doc(d.id))));
+    docs.forEach((d, i) => { if (!snaps[i].exists) t.set(db.collection("waiverSignatures").doc(d.id), d.data); });
+  });
+  return waiverLinkStatus(db, loaded);
+});
 
 // Phase C5: confirmation for a ticket imported by a script (bought on the
 // organizer's old ticket page). New accounts (never signed in) get a
@@ -9690,6 +10202,8 @@ async function sendImportedTicketEmail(db, uid, eventId) {
   }
   const passwordLink = !user.metadata?.lastSignInTime ? await atlasPasswordLink(user.email).catch(() => null) : null;
   const holder = b.importedHolderName || b.callsign || "";
+  // Organizer's message and orders (Majors, 2026-12-18).
+  const ix = await majorOrderExtras(db, eventData, b, { eventId, uid, recipientName: holder }).catch((err) => { console.error("imported orders:", err?.message || err); return null; });
   const mail = renderGuestConfirmationEmail({
     organizerName: owner.organizerName || eventData.hostName,
     logoUrl: owner.organizerLogoUrl || eventData.hostLogoUrl || null,
@@ -9701,6 +10215,7 @@ async function sendImportedTicketEmail(db, uid, eventId) {
     code: codeSnap.data()?.code || null,
     passwordLink, links: linkList, imported: true,
     sharedEmailName: b.importedBuyerSharedEmail ? holder : null,
+    extraHtml: ix ? renderOrganizerParagraphs({ organizerName: ix.organizerName || owner.organizerName, message: ix.message, attachedNames: ix.attachedNames, failedNames: ix.failedNames }) : "",
   });
   // "Is this X's own email?": replies go to the organizer's email on file
   // (Michael, 2026-12-10). An adult's ticket they move themselves (Atlas
@@ -9712,7 +10227,7 @@ async function sendImportedTicketEmail(db, uid, eventId) {
     replyTo = orgEmail ? [orgEmail] : [PLAYER_FEEDBACK_TO];
   }
   const resend = new Resend(resendApiKey.value());
-  const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: user.email, subject: mail.subject, html: mail.html, ...(replyTo ? { replyTo } : {}) });
+  const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: user.email, subject: mail.subject, html: mail.html, ...(replyTo ? { replyTo } : {}), ...(ix?.attachments?.length ? { attachments: ix.attachments } : {}) });
   if (error) throw new Error(error.message || String(error));
 }
 
@@ -9841,13 +10356,18 @@ export const sendGuestReminders = onSchedule(
           });
           if (!claimed || !t?.any) continue;
           const passwordLink = t.todo.setUp ? await atlasPasswordLink(t.email).catch(() => null) : null;
+          let waiverLink = null;
+          if (t.todo.waiver) {
+            const ls = await db.collection("waiverLinks").where("uid", "==", uid).where("eventId", "==", g.eventId).limit(1).get();
+            if (!ls.empty) waiverLink = waiverLinkUrl(ls.docs[0].id);
+          }
           const m = renderGuestReminderEmail({
             organizerName: ev.owner.organizerName || ev.ed.hostName,
             logoUrl: ev.owner.organizerLogoUrl || ev.ed.hostLogoUrl || null,
             eventTitle: ev.ed.title || "your event",
             eventDate: formatEventDateForEmail(ev.ed.date, ev.ed.endDate),
             recipientFirstName: grp.firstName,
-            todo: t.todo, passwordLink, kind,
+            todo: t.todo, passwordLink, kind, waiverLink,
           });
           const { error } = await resend.emails.send({ from: BOOKING_EMAIL_FROM, to: t.email, subject: m.subject, html: m.html });
           if (error) console.error(`guest reminder ${uid} ${g.eventId}:`, error); else sent += 1;
@@ -9912,3 +10432,156 @@ export const resendGuestButtonEmail = onCall({ secrets: [resendApiKey], invoker:
   }
   return { ok: true };
 });
+
+// --- Year in Review emails (2026-12-16) -------------------------------------
+// Admin-only, called from the admin portal's Year in Review page. Players
+// only, and only those with at least one checked-in event in the year (the
+// same rule as the in-app recap). Three modes:
+//   preview: counts + a sample, nothing sent.
+//   test:    sends one copy to the admin's own email, not recorded.
+//   send:    emails everyone eligible, once each (yirEmailSends/{year}_{uid}
+//            marks a send, so a re-run only reaches people it missed).
+// Anyone marked unsubscribed in Resend (the newsletter list) is skipped.
+// If that list can't be read, a real send refuses rather than risk emailing
+// them. Michael picked Dec 26 as the send date; nothing here is scheduled.
+const YIR_EMAIL_FROM = "Airsoft Atlas <hello@airsoftatlas.app>";
+
+// Every Resend contact marked unsubscribed, paged 100 at a time (the API
+// returns only 20 by default, and the SDK's list() can't page).
+async function yirUnsubscribedEmails(apiKey) {
+  const out = new Set();
+  let after = null;
+  for (let page = 0; page < 200; page++) {
+    const qs = new URLSearchParams({ limit: "100" });
+    if (after) qs.set("after", after);
+    const res = await fetch(`https://api.resend.com/contacts?${qs}`, { headers: { Authorization: `Bearer ${apiKey}` } });
+    if (!res.ok) {
+      // Resend's own reason (e.g. restricted_api_key, invalid key), never the key itself.
+      let why = "";
+      try { const b = await res.json(); why = [b?.name, b?.message].filter(Boolean).join(": "); } catch { /* not JSON */ }
+      throw new Error(`Resend contacts ${res.status}${why ? ` (${why})` : ""}`);
+    }
+    const body = await res.json();
+    const list = body?.data || [];
+    list.forEach((ct) => { if (ct.unsubscribed) out.add(String(ct.email || "").trim().toLowerCase()); });
+    if (!body?.has_more || list.length === 0) return out;
+    after = list[list.length - 1].id;
+  }
+  throw new Error("Resend contacts: too many pages");
+}
+
+async function yirPatchesFor(db, uid) {
+  const snap = await db.collection("users").doc(uid).collection("patches").get();
+  return snap.docs.map((d) => ({ addedAtMs: d.data().addedAt?.toMillis?.() ?? null }));
+}
+
+export const sendYearInReviewEmails = onCall(
+  { invoker: "public", secrets: [resendApiKey, resendContactsKey], timeoutSeconds: 540, memory: "1GiB" },
+  async (request) => {
+    if (request.auth?.uid !== ADMIN_UID) throw new HttpsError("permission-denied", "Admin only.");
+    const mode = ["preview", "test", "send"].includes(request.data?.mode) ? request.data.mode : "preview";
+    const year = Number.isInteger(request.data?.year) ? request.data.year : yir.defaultReviewYear();
+    const db = getFirestore();
+    const resend = new Resend(resendApiKey.value());
+
+    // Every player booking mirror: users/{uid}/bookings/{eventId}. The
+    // events/{id}/bookings copies share the collection name, so keep only
+    // the ones under users/.
+    const groupSnap = await db.collectionGroup("bookings").get();
+    const rows = [];
+    groupSnap.forEach((d) => {
+      const userDoc = d.ref.parent.parent;
+      if (userDoc && userDoc.parent.id === "users") rows.push({ uid: userDoc.id, data: d.data() });
+    });
+    const byUid = yir.groupBookingsByUid(rows);
+    const stats = new Map();
+    for (const [uid, list] of byUid) {
+      const s = yir.playerYearStats(list, [], year);
+      if (s.eventsAttended > 0) stats.set(uid, s);
+    }
+
+    if (mode === "test") {
+      const me = await getAuth().getUser(request.auth.uid);
+      if (!me.email) throw new HttpsError("failed-precondition", "Your account has no email.");
+      const mine = yir.playerYearStats(byUid.get(request.auth.uid) || [], await yirPatchesFor(db, request.auth.uid), year);
+      const profile = (await db.collection("users").doc(request.auth.uid).get()).data() || {};
+      const { error } = await resend.emails.send({
+        from: YIR_EMAIL_FROM, to: me.email, replyTo: "michael@airsoftatlas.app",
+        subject: `[Test] ${yir.yearInReviewSubject(year)}`,
+        html: yir.renderYearInReviewEmail({ callsign: profile.callsign, year, stats: mine }),
+      });
+      if (error) throw new HttpsError("internal", `Resend refused the test email: ${error.message || "unknown error"}`);
+      return { mode, year, sentTo: me.email };
+    }
+
+    // Emails from Auth (the sign-in email), skipping deleted or disabled accounts.
+    const uids = [...stats.keys()];
+    const authByUid = new Map();
+    for (let i = 0; i < uids.length; i += 100) {
+      const res = await getAuth().getUsers(uids.slice(i, i + 100).map((uid) => ({ uid })));
+      res.users.forEach((u) => authByUid.set(u.uid, u));
+    }
+    const sentSnap = await db.collection("yirEmailSends").where("year", "==", year).get();
+    const alreadySent = new Set(sentSnap.docs.map((d) => d.data().uid));
+
+    let unsubscribed = new Set();
+    let unsubscribedError = null;
+    try {
+      unsubscribed = await yirUnsubscribedEmails(resendContactsKey.value());
+    } catch (err) {
+      unsubscribedError = err?.message || String(err);
+      if (mode === "send") throw new HttpsError("unavailable", "Couldn't read the unsubscribe list from Resend, so nothing was sent. Try again.");
+    }
+
+    const candidates = uids.map((uid) => {
+      const u = authByUid.get(uid);
+      return { uid, email: u?.email || "", disabled: !u || u.disabled === true, eventsAttended: stats.get(uid).eventsAttended };
+    });
+    const { send, skipped } = yir.planRecipients(candidates, { unsubscribed, alreadySent });
+
+    const profileSnaps = send.length ? await db.getAll(...send.map((r) => db.collection("users").doc(r.uid))) : [];
+    const callsigns = new Map(profileSnaps.map((s) => [s.id, s.data()?.callsign || null]));
+
+    if (mode === "preview") {
+      return {
+        mode, year,
+        eligible: stats.size,
+        toSend: send.length,
+        skipped,
+        unsubscribedError,
+        sample: send.slice(0, 15).map((r) => ({ callsign: callsigns.get(r.uid) || "(no callsign)", events: r.eventsAttended })),
+      };
+    }
+
+    // mode === "send": Resend batch API, 50 at a time, then mark each batch sent.
+    let sent = 0;
+    const failed = [];
+    for (let i = 0; i < send.length; i += 50) {
+      const chunk = send.slice(i, i + 50);
+      const messages = [];
+      for (const r of chunk) {
+        const s = yir.playerYearStats(byUid.get(r.uid) || [], await yirPatchesFor(db, r.uid), year);
+        messages.push({
+          from: YIR_EMAIL_FROM, to: r.email, replyTo: "michael@airsoftatlas.app",
+          subject: yir.yearInReviewSubject(year),
+          html: yir.renderYearInReviewEmail({ callsign: callsigns.get(r.uid), year, stats: s }),
+        });
+      }
+      const { error } = await resend.batch.send(messages);
+      if (error) {
+        console.error(`sendYearInReviewEmails: batch at ${i} failed:`, error.message || error);
+        failed.push(...chunk.map((r) => r.uid));
+      } else {
+        const b = db.batch();
+        const at = new Date();
+        chunk.forEach((r) => b.set(db.collection("yirEmailSends").doc(`${year}_${r.uid}`), { uid: r.uid, year, email: r.email, at }));
+        await b.commit();
+        sent += chunk.length;
+      }
+      await new Promise((res) => setTimeout(res, 600));
+    }
+    await db.collection("adminActions").add({ type: "sendYearInReviewEmails", year, sent, failed: failed.length, by: request.auth.uid, at: new Date() });
+    console.log(`sendYearInReviewEmails: year ${year}, sent ${sent}, failed ${failed.length}`);
+    return { mode, year, sent, failed: failed.length, skipped };
+  }
+);

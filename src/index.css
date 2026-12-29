@@ -52,3 +52,42 @@ html, body, #root {
 .ptr-spin {
   animation: spin 0.8s linear infinite;
 }
+
+/* OpenStreetMap tiles, darkened for dark looks (MapTiles in App.jsx). */
+.leaflet-tile.atlas-dark-tiles, .atlas-dark-tiles {
+  filter: invert(1) hue-rotate(180deg) grayscale(0.45) brightness(0.85) contrast(0.9);
+}
+
+/* ── Desktop, 1024px and up (2026-12-27) ─────────────────────────────────
+   Same breakpoint as useIsDesktop() in App.jsx. Nothing here touches
+   phones or tablets below it. */
+@media (min-width: 1024px) {
+  /* Sub-screen headers (Settings, Patches, a team…): title on the left. */
+  .desk-head { border-bottom: none !important; padding: 20px 24px 8px; }
+  .desk-head h1 { text-align: left; font-size: 26px; margin: 0 0 0 6px; letter-spacing: -0.02em; }
+
+  /* Phone type sizes are tuned for a screen held close; one step up here. */
+  .desk-content .text-\[10px\] { font-size: 11px; }
+  .desk-content .text-\[11px\] { font-size: 12px; }
+  .desk-content .text-\[12px\] { font-size: 13px; }
+  .desk-content .text-\[13px\] { font-size: 14px; }
+
+  /* Phone bottom sheets become centered dialogs. */
+  .fixed.inset-0.flex.items-end { align-items: center; justify-content: center; }
+  .fixed.inset-0.flex-col.justify-end { justify-content: center; align-items: center; }
+  .fixed.inset-0.flex-col.justify-end > div { width: 100%; max-width: 560px; border-radius: 20px !important; }
+  .fixed.inset-0.flex.items-end > div { max-width: 560px; border-radius: 20px !important; }
+
+  .desk-event-card > button { margin-bottom: 0; height: 100%; }
+  .desk-event-card:hover, .desk-event-card:focus-within { box-shadow: 0 0 0 2px var(--hl); }
+  .rail-item:not([aria-current]):hover { background: var(--rail-hover); }
+
+  .desk-social > div { padding-left: 12px; padding-right: 12px; }
+
+  .desk-content button:focus-visible, .desk-content a:focus-visible, nav button:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+}
+/* The rail's banner is the first thing to go on short windows. */
+@media (max-height: 640px) { .rail-banner { display: none; } }

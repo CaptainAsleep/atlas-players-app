@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizePackingList, parsePackingText, packingCounts, packingProgress, packingAttendeeKeys, packingListLines, packingSignature, hasPackingList } from "./packingList.js";
+import { normalizePackingList, parsePackingText, packingCounts, packingProgress, packingAttendeeKeys, packingListLines, packingSignature, hasPackingList, packCheckOutcome, packCheckGreens } from "./packingList.js";
 
 test("parsePackingText: sections, bullets, required markers", () => {
   const list = parsePackingText(`Clothing:
@@ -53,4 +53,17 @@ test("counts, progress, keys, lines, signature", () => {
   assert.equal(packingSignature(list), packingSignature(renamed));
   renamed.sections[0].items[0].required = false;
   assert.notEqual(packingSignature(list), packingSignature(renamed));
+});
+
+test("pack check: greens decide pass/fail, required only", () => {
+  const list = { sections: [{ id: "s", title: "T", items: [
+    { id: "a", label: "A", required: true }, { id: "b", label: "B" }, { id: "c", label: "C", required: true },
+  ] }] };
+  assert.deepEqual(packCheckOutcome(list, ["a", "b", "zzz"]), { verified: ["a"], missing: ["c"], passed: false });
+  assert.deepEqual(packCheckOutcome(list, ["c", "a"]), { verified: ["a", "c"], missing: [], passed: true });
+  assert.deepEqual(packCheckOutcome(list, null).missing, ["a", "c"]);
+  assert.deepEqual(packCheckGreens(list, { status: "missing", verified: ["c", "b"] }), ["c"]);
+  assert.deepEqual(packCheckGreens(list, { status: "passed" }), ["a", "c"]);
+  assert.deepEqual(packCheckGreens(list, { status: "missing", missing: ["a"] }), ["c"]);
+  assert.deepEqual(packCheckGreens(list, null), []);
 });

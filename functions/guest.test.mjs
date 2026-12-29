@@ -10,7 +10,7 @@ const child = (key, parentKey, dob = "2012-06-01", extra = {}) => ({ key, kind: 
 
 test("buyer + friend + buyer's kid: one booking per adult, kid on the buyer's", () => {
   const r = readGuestRequest({
-    buyer, rulesAgreed: true, fullFaceAck: true,
+    buyer, rulesAgreed: true, termsAgreed: true, termsVersion: "2027-01-01", fullFaceAck: true,
     tickets: [adult("t1", { isBuyer: true }), adult("t2", { firstName: "Sam", lastName: "Lee", email: "sam@x.com", phone: "5175550199" }), child("t3", "t1")],
   }, ctx);
   assert.equal(r.groups.length, 2);
@@ -20,7 +20,7 @@ test("buyer + friend + buyer's kid: one booking per adult, kid on the buyer's", 
 });
 
 test("parent not playing: kids only, guardian band needs the on-site tick", () => {
-  const data = { buyer, rulesAgreed: true, fullFaceAck: true, tickets: [child("t1", "buyer", "2013-01-01")] };
+  const data = { buyer, rulesAgreed: true, termsAgreed: true, termsVersion: "2027-01-01", fullFaceAck: true, tickets: [child("t1", "buyer", "2013-01-01")] };
   assert.throws(() => readGuestRequest(data, ctx), /legal guardian on site/);
   const r = readGuestRequest({ ...data, guardianOnSite: true }, ctx);
   assert.equal(r.groups[0].ownKey, null);
@@ -28,11 +28,13 @@ test("parent not playing: kids only, guardian band needs the on-site tick", () =
 });
 
 test("refusals: shared emails, ages, missing rules, too young, bad parent", () => {
-  const base = { buyer, rulesAgreed: true, fullFaceAck: true };
+  const base = { buyer, rulesAgreed: true, termsAgreed: true, termsVersion: "2027-01-01", fullFaceAck: true };
   assert.throws(() => readGuestRequest({ ...base, tickets: [adult("t1", { firstName: "A", lastName: "B", email: "mike@example.com", phone: "5175550100" })] }, ctx), /own email/);
   assert.throws(() => readGuestRequest({ ...base, tickets: [adult("t1", { isBuyer: true, dob: "2010-01-01" })] }, ctx), /under 18/);
   assert.throws(() => readGuestRequest({ ...base, tickets: [child("t1", "buyer", "2000-01-01")] }, ctx), /18 or older/);
   assert.throws(() => readGuestRequest({ ...base, rulesAgreed: false, tickets: [adult("t1", { isBuyer: true })] }, ctx), /event rules/);
+  assert.throws(() => readGuestRequest({ ...base, termsAgreed: false, tickets: [adult("t1", { isBuyer: true })] }, ctx), /Terms of Use/);
+  assert.throws(() => readGuestRequest({ ...base, termsVersion: undefined, tickets: [adult("t1", { isBuyer: true })] }, ctx), /out of date/);
   assert.throws(() => readGuestRequest({ ...base, tickets: [child("t1", "buyer", "2018-01-01")] }, ctx), /minimum age/);
   assert.throws(() => readGuestRequest({ ...base, tickets: [adult("t1", { isBuyer: true }), child("t2", "t9")] }, ctx), /which adult/);
   assert.throws(() => readGuestRequest({ ...base, tickets: [] }, ctx), GuestError);
@@ -134,4 +136,10 @@ test("guest form details carry into the Atlas account", () => {
   const b = accountProfileWrites({ firstName: "T", callsign: "Ghost" }, true, { email: "t@x.com", firstName: "Terry", lastName: "Timmons", phone: "", callsign: "Ghost", now });
   assert.deepEqual(b, { user: { lastName: "Timmons" }, pub: null });
   assert.deepEqual(accountProfileWrites({ firstName: "A", lastName: "B", phone: "1" }, true, { firstName: "X", lastName: "Y", phone: "2", now }), { user: null, pub: null });
+});
+
+test("terms: the version the buyer agreed to is kept with the acks", () => {
+  const r = readGuestRequest({ buyer, rulesAgreed: true, fullFaceAck: true, termsAgreed: true, termsVersion: "2027-01-01", tickets: [adult("t1", { isBuyer: true })] }, ctx);
+  assert.equal(r.acks.termsAgreed, true);
+  assert.equal(r.acks.termsVersion, "2027-01-01");
 });

@@ -42,8 +42,16 @@ export default defineConfig({
         // The service worker answers every page load with the app shell
         // (index.html). The guest checkout page must load as itself, even
         // for someone who has the app installed.
-        navigateFallbackDenylist: [/^\/book\//],
+        navigateFallbackDenylist: [/^\/book\//, /^\/sign\//],
         runtimeCaching: [
+          // Skin art (2026-12-28): not in the precache, so nobody downloads
+          // skins they never see; kept once shown, so an equipped skin
+          // still looks right offline.
+          {
+            urlPattern: /\/assets\/(black-ice|forest-bronze|tokyo-night|ucp|black-mire)-(head|hero)-[^/]+\.webp$/,
+            handler: "CacheFirst",
+            options: { cacheName: "skin-art", expiration: { maxEntries: 20 } },
+          },
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
             handler: "CacheFirst",
@@ -63,13 +71,15 @@ export default defineConfig({
     }),
   ],
   base: "/",
-  // Two pages: the app (index.html) and the guest checkout (book/index.html,
-  // Phase C), a small separate entry that shares the app's components.
+  // Three pages: the app (index.html), the guest checkout (book/index.html,
+  // Phase C) and the waiver link page (sign/index.html, 2026-12-18). The two
+  // small entries share the app's components.
   build: {
     rollupOptions: {
       input: {
         main: fileURLToPath(new URL("./index.html", import.meta.url)),
         book: fileURLToPath(new URL("./book/index.html", import.meta.url)),
+        sign: fileURLToPath(new URL("./sign/index.html", import.meta.url)),
       },
     },
   },

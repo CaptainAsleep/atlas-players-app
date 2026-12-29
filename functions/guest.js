@@ -140,6 +140,13 @@ export function readGuestRequest(data, ctx) {
   }
   if (tickets.some((t) => t.fullFace) && !acks.fullFaceAck) throw new GuestError("Please confirm the full face protection requirement.");
   if (ctx.hasRules && data?.rulesAgreed !== true) throw new GuestError("Tick \"I have read and agree to the event rules\" to continue.");
+  // Legal review 2026-12-13: the buyer agrees to the Terms of Use and Privacy
+  // Policy (all sales final) on the page; keep the version they saw.
+  if (data?.termsAgreed !== true) throw new GuestError("Tick \"I agree to the Atlas Terms of Use and Privacy Policy\" to continue.");
+  const termsVersion = typeof data?.termsVersion === "string" && /^\d{4}-\d{2}-\d{2}$/.test(data.termsVersion) ? data.termsVersion : null;
+  if (!termsVersion) throw new GuestError("This page is out of date. Reload it and try again.");
+  acks.termsAgreed = true;
+  acks.termsVersion = termsVersion;
   return { buyer, tickets, groups, acks };
 }
 
@@ -198,7 +205,7 @@ const money = (c) => `$${(c / 100).toFixed(2)}`;
 
 // No links into the app: on iPhone a link opens Safari, not the installed
 // Atlas, so the steps are spelled out (guest checkout scope §9).
-export function renderGuestConfirmationEmail({ organizerName, logoUrl = null, eventTitle, eventDate = null, venue = null, recipientFirstName, buyerName = null, people = [], code = null, amountPaidCents = null, passwordLink = null, links = [], imported = false, sharedEmailName = null }) {
+export function renderGuestConfirmationEmail({ organizerName, logoUrl = null, eventTitle, eventDate = null, venue = null, recipientFirstName, buyerName = null, people = [], code = null, amountPaidCents = null, passwordLink = null, links = [], imported = false, sharedEmailName = null, waiversSigned = false, waiverLink = null, extraHtml = "" }) {
   const org = organizerName || "The organizer";
   // imported: a ticket bought on the organizer's old ticket page, moved onto
   // Atlas at cutover (scripts/import-realsim-black-mire.mjs). sharedEmailName:
@@ -227,15 +234,23 @@ export function renderGuestConfirmationEmail({ organizerName, logoUrl = null, ev
     (peopleRows ? `<ul style="margin:0 0 14px; padding-left:20px;">${peopleRows}</ul>` : "") +
     codeLine +
     (amountPaidCents != null && !buyerName ? p(`Paid: ${money(amountPaidCents)}`) : "") +
+    // Organizer's message and attached orders (Majors, 2026-12-18).
+    extraHtml +
     steps +
-    p("In the app: <strong>sign the event waiver</strong> (required to play), check the packing list, and get your check-in QR. Open Atlas before you head out; it works without signal once it's loaded.") +
+    (waiverLink
+      ? p(`<strong>Sign your waivers</strong> (required to play). No password or app needed:`) +
+        `<p style="margin:0 0 18px;"><a href="${esc(waiverLink)}" style="display:inline-block; padding:12px 22px; border-radius:10px; background:#002C48; color:#FFFFFF; font-weight:700; text-decoration:none;">Sign your waivers</a></p>` +
+        p("In the app: check the packing list and get your check-in QR. Open Atlas before you head out; it works without signal once it's loaded.")
+      : waiversSigned
+      ? p("Your waivers were signed at checkout. In the app: check the packing list and get your check-in QR. Open Atlas before you head out; it works without signal once it's loaded.")
+      : p("In the app: <strong>sign the event waiver</strong> (required to play), check the packing list, and get your check-in QR. Open Atlas before you head out; it works without signal once it's loaded.")) +
     linkRow +
     p(`<span style="color:#686C72; font-size:13px;">Questions about the event? Contact ${esc(org)}. Trouble with Atlas? Reply to this email.</span>`);
   return { subject, html: guestEmailFrame(org, logoUrl, inner) };
 }
 
 // The co-branded shell shared by the guest confirmation and reminders.
-function guestEmailFrame(org, logoUrl, inner) {
+export function guestEmailFrame(org, logoUrl, inner) {
   const header = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
 ${logoUrl ? `<td width="64" style="padding-right:14px;"><img src="${esc(logoUrl)}" width="56" alt="${esc(org)}" style="display:block; max-width:56px; height:auto;"></td>` : ""}
 <td style="font-family:Helvetica,Arial,sans-serif; color:#FFFFFF;"><div style="font-size:18px; font-weight:700;">${esc(org)}</div><div style="font-size:12px; opacity:0.8;">Tickets by Airsoft Atlas</div></td></tr></table>`;
@@ -275,7 +290,7 @@ export function guestReminderDue({ purchaseDay, eventDay, today, sent = {} }) {
 }
 
 // todo: { setUp (never signed in), waiver, answers } booleans.
-export function renderGuestReminderEmail({ organizerName, logoUrl = null, eventTitle, eventDate = null, recipientFirstName, todo = {}, passwordLink = null, kind = "after1w" }) {
+export function renderGuestReminderEmail({ organizerName, logoUrl = null, eventTitle, eventDate = null, recipientFirstName, todo = {}, passwordLink = null, kind = "after1w", waiverLink = null }) {
   const org = organizerName || "The organizer";
   const soon = kind === "before1w" ? "next week" : kind === "final2d" ? "in 2 days" : null;
   const subject = `Finish setting up for ${eventTitle}`;
@@ -287,7 +302,9 @@ export function renderGuestReminderEmail({ organizerName, logoUrl = null, eventT
     items.push("<strong>Add Atlas to your home screen.</strong> iPhone: open <strong>playerapp.airsoftatlas.app</strong> in Safari, tap Share, then <em>Add to Home Screen</em>. Android: open it in Chrome, tap the ⋮ menu, then <em>Install app</em>.");
     items.push("<strong>Open Atlas from your home screen</strong> and sign in with this email.");
   }
-  if (todo.waiver) items.push("<strong>Sign the event waiver</strong> (required to play). Open the event in Atlas: Schedule → Reserved.");
+  if (todo.waiver) items.push(waiverLink
+    ? `<a href="${esc(waiverLink)}" style="color:#002C48; font-weight:700;">Sign your waivers</a> (required to play; no password or app needed).`
+    : "<strong>Sign the event waiver</strong> (required to play). Open the event in Atlas: Schedule → Reserved.");
   if (todo.answers) items.push("<strong>Answer the organizer's missing questions</strong> on your ticket in Atlas: Schedule → Reserved.");
   const inner =
     p(`Hi ${esc(recipientFirstName || "there")},`) +
@@ -318,4 +335,138 @@ export function accountProfileWrites(existingUser, pubExists, { email, firstName
   if (!existingUser.lastName && ln) patch.lastName = ln;
   if (!existingUser.phone && phone) patch.phone = phone;
   return { user: Object.keys(patch).length ? patch : null, pub: null };
+}
+
+// ---------------------------------------------------------------------------
+// Waivers on the guest page (2026-12-18, Michael; plan:
+// claude/atlas-guest-checkout-waivers-plan.md). The BUYER signs the venue
+// waiver (when the event has one), then the event waiver, on behalf of
+// everyone on the order, other adults included (Michael's decision: it
+// counts as their signature). A buyer who isn't playing but brings children
+// also ticks the "I'm not playing" acknowledgement. The typed name must be
+// the buyer's own first + last name. Versions must be the event's current
+// ones, so nobody is recorded as agreeing to text they never saw.
+// MIRROR of src/hooks/useWaiverSignature.js versions:
+export const GUARDIAN_NOTICE_VERSION = "2026-10-draft-1";
+export const GUARDIAN_ABSENT_NOTICE_VERSION = "2026-11-28";
+
+export const nameKey = (s) => String(s || "").normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+
+// -> { required, event?, venue?, absentAck } or throws GuestError.
+// required:false when the page didn't send waiversOnPage (an older page
+// still open during the deploy); nothing is recorded then.
+export function readGuestSignatures(data, { waiver = null, venueWaiver = null, buyer, groups }) {
+  if (data?.waiversOnPage !== true) return { required: false };
+  const s = data?.signatures && typeof data.signatures === "object" ? data.signatures : {};
+  const want = `${buyer.firstName} ${buyer.lastName}`;
+  // A buyer with no ticket and no children on the order signs nothing; the
+  // other adults sign from their email links.
+  if (!groups.some((g) => g.isBuyer)) return { required: true, absentAck: false };
+  const one = (kind, w, label) => {
+    if (!w) return null;
+    const got = s[kind];
+    if (!got || typeof got !== "object") throw new GuestError(`Sign the ${label} to continue.`);
+    if ((got.version ?? null) !== (w.version ?? null)) throw new GuestError("The waiver changed since this page loaded. Reload the page and sign again.");
+    if (nameKey(got.signedName) !== nameKey(want)) throw new GuestError(`Type your full name (${want}) to sign the ${label}.`);
+    return { signedName: clean(got.signedName, 80), version: w.version ?? null };
+  };
+  const venueOut = one("venue", venueWaiver, "venue waiver");
+  const eventOut = one("event", waiver, "event waiver");
+  const absentNeeded = groups.some((g) => g.isBuyer && !g.ownKey && g.childKeys.length > 0);
+  if (absentNeeded && s.absentAck !== true) throw new GuestError("Tick the \"I'm not playing\" acknowledgement for your children to continue.");
+  return { required: true, ...(venueOut ? { venue: venueOut } : {}), ...(eventOut ? { event: eventOut } : {}), absentAck: absentNeeded };
+}
+
+// The waiverSignatures docs one group's booking gets, given its uid and
+// child-profile ids. Same shapes and ids as the app writes
+// (hooks/useWaiverSignature.js), plus where and by whom it was signed.
+// -> [{ id, data }]
+export function guestSignatureDocs({ sigs, uid, eventId, hostOwnerId, fieldId = null, venueName = null, isBuyerGroup, ownName = null, kids = [], signedAt, ip = null, userAgent = null, buyerName }) {
+  // 2026-12-18 (Michael, later the same day): the buyer signs only for
+  // themselves and their own children. Every other adult signs their own
+  // waivers from the link in their confirmation email (waiverLinkDocs).
+  if (!sigs?.required || !isBuyerGroup) return [];
+  const base = {
+    uid, eventId, fieldId: fieldId ?? null, ...(hostOwnerId ? { hostOwnerId } : {}),
+    signedAt, source: "guest", signedVia: "guest_page", signedIp: ip, signedUserAgent: userAgent,
+  };
+  // Another adult's docs: the buyer signed for them. signedName stays that
+  // adult's own name (rosters, check-in and the CSV show signedName as the
+  // player's name); signedBy records who actually signed.
+  const holderName = isBuyerGroup ? null : ownName;
+  const forOther = !isBuyerGroup ? { signedByBuyer: true, signedBy: buyerName } : {};
+  const out = [];
+  const kinds = [...(sigs.venue ? [["venue", sigs.venue]] : []), ...(sigs.event ? [["event", sigs.event]] : [])];
+  for (const [kind, s] of kinds) {
+    const venue = kind === "venue";
+    const extra = venue ? { waiverKind: "venue", venueName: venueName || null } : {};
+    if (ownName) {
+      out.push({ id: venue ? `${uid}_${eventId}_venue` : `${uid}_${eventId}`, data: { ...base, ...extra, ...forOther, signedName: holderName || s.signedName || buyerName, waiverVersion: s.version } });
+    }
+    for (const k of kids) {
+      out.push({
+        id: venue ? `${uid}_${eventId}_${k.id}_venue` : `${uid}_${eventId}_${k.id}`,
+        data: { ...base, ...extra, ...forOther, dependentId: k.id, dependentName: k.fullName, signedName: holderName || s.signedName || buyerName, waiverVersion: s.version, guardianNoticeVersion: GUARDIAN_NOTICE_VERSION },
+      });
+    }
+  }
+  if (sigs.absentAck && isBuyerGroup && !ownName) {
+    for (const k of kids) {
+      out.push({
+        id: `${uid}_${eventId}_${k.id}_absent`,
+        data: { ...base, dependentId: k.id, dependentName: k.fullName, guardianAbsent: true, signedName: buyerName, guardianAbsentNoticeVersion: GUARDIAN_ABSENT_NOTICE_VERSION },
+      });
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Waiver links (2026-12-18): each other adult on a guest order gets a private
+// link (in their confirmation email and reminders) to a sign-in-free page
+// where they sign both waivers for themselves and their children.
+export const waiverLinkUrl = (token) => `https://playerapp.airsoftatlas.app/sign/?t=${encodeURIComponent(token)}`;
+export const isWaiverToken = (t) => typeof t === "string" && /^[A-Za-z0-9_-]{24,64}$/.test(t);
+
+// The waiver steps an event asks for, venue first (decision F).
+export function waiverStepsFor({ waiver = null, venueWaiver = null, venueName = null }) {
+  return [
+    ...(venueWaiver ? [{ kind: "venue", title: `Venue Waiver${venueWaiver.venueName || venueName ? ` · ${venueWaiver.venueName || venueName}` : ""}`, text: String(venueWaiver.text || ""), version: venueWaiver.version ?? null }] : []),
+    ...(waiver ? [{ kind: "event", title: "Event Waiver", text: String(waiver.text || ""), version: waiver.version ?? null }] : []),
+  ];
+}
+
+// Signature doc ids one link covers, per kind.
+export function waiverLinkSigIds({ uid, eventId, kind, kids = [] }) {
+  const venue = kind === "venue";
+  return [
+    venue ? `${uid}_${eventId}_venue` : `${uid}_${eventId}`,
+    ...kids.map((k) => (venue ? `${uid}_${eventId}_${k.id}_venue` : `${uid}_${eventId}_${k.id}`)),
+  ];
+}
+
+// The docs to write when the link's adult signs one waiver. Same ids and
+// fields as the app (hooks/useWaiverSignature.js).
+export function waiverLinkDocs({ link, kind, signedName, version, hostOwnerId, fieldId = null, venueName = null, signedAt, ip = null, userAgent = null }) {
+  const venue = kind === "venue";
+  const base = {
+    uid: link.uid, eventId: link.eventId, fieldId: fieldId ?? null, ...(hostOwnerId ? { hostOwnerId } : {}),
+    ...(venue ? { waiverKind: "venue", venueName: venueName || null } : {}),
+    signedName, waiverVersion: version ?? null, signedAt,
+    source: "guest", signedVia: "email_link", signedIp: ip, signedUserAgent: userAgent,
+  };
+  const ids = waiverLinkSigIds({ uid: link.uid, eventId: link.eventId, kind, kids: link.kids || [] });
+  return ids.map((id, i) => (i === 0
+    ? { id, data: base }
+    : { id, data: { ...base, dependentId: link.kids[i - 1].id, dependentName: link.kids[i - 1].fullName, guardianNoticeVersion: GUARDIAN_NOTICE_VERSION } }));
+}
+
+// Checks one signing request against the link. Throws GuestError.
+export function readWaiverLinkSign(data, { link, steps }) {
+  const kind = data?.kind === "venue" ? "venue" : data?.kind === "event" ? "event" : null;
+  const step = steps.find((s) => s.kind === kind);
+  if (!step) throw new GuestError("This event doesn't have that waiver.");
+  if ((data?.version ?? null) !== step.version) throw new GuestError("The waiver changed since this page loaded. Reload the page and sign again.");
+  if (nameKey(data?.signedName) !== nameKey(link.name)) throw new GuestError(`Type your full name (${link.name}) to sign.`);
+  return { kind, version: step.version, signedName: clean(data.signedName, 80) };
 }

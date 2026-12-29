@@ -156,6 +156,16 @@ service firebase.storage {
                    && request.resource.contentType.matches('image/.*');
     }
 
+    // Organizer documents for booking emails (2026-12-18): team "military
+    // orders" and other PDFs. Private: only the organizer reads or writes
+    // them; Cloud Functions attach them to the right players' emails.
+    match /hostEventDocs/{ownerUid}/{eventId}/{fileName} {
+      allow read, delete: if request.auth != null && request.auth.uid == ownerUid;
+      allow create, update: if request.auth != null && request.auth.uid == ownerUid
+                   && request.resource.size <= 10 * 1024 * 1024
+                   && request.resource.contentType == 'application/pdf';
+    }
+
     match /hostEventPatches/{ownerUid}/{eventId}/{fileName} {
       allow read: if true;
       allow delete: if request.auth != null && request.auth.uid == ownerUid;

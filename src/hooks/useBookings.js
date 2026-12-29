@@ -172,7 +172,7 @@ export function useBookingActions() {
       selections: selections && Object.keys(selections).length > 0 ? selections : null,
       // false = child-only booking (the parent isn't playing).
       guardianPlaying: guardianPlaying !== false,
-      // Skin add-on (2026-11-09): { skinIds } or { bundle: true }, ids only —
+      // Skin add-on (2026-11-09): { skinIds } or { bundle }, ids only —
       // the server prices it from its own catalog.
       skins: skins || null,
       // Youth rules (2026-11-28): the guardian's "on site" and full-face ticks.

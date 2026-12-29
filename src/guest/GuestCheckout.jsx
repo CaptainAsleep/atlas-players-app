@@ -5,7 +5,7 @@
 // answers (the app's TicketCard), one payment. The server
 // (createGuestCheckout) checks everything again; nothing is booked until
 // Stripe confirms the payment.
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Plus, ExternalLink } from "lucide-react";
 import { collection, doc, getDoc, getDocs } from "firebase/firestore";
 import { httpsCallable } from "firebase/functions";
@@ -16,6 +16,13 @@ import { prunePicks, roleKeysFor, missingGroupsFor, ticketEntryCents, picksLabel
   copyableQuestionIds, effectiveAnswers, ticketQuestionState, pickedChoice, activeGroupsFor, applyDiscount } from "../lib/ticketCheckout";
 import { readYouthRules, childYouthStatus } from "../lib/youthRules";
 import { currentPriceText } from "../lib/eventClose";
+import { attendanceHidden } from "../lib/attendance";
+import { eventLinkList } from "../lib/eventLinks";
+import { hasVenueWaiver } from "../lib/venueWaiver";
+import { guardianAbsentNoticeText } from "../lib/waiverText";
+import { EventPerkCard } from "../Skins";
+import { WaiverStep, nameKey } from "./WaiverStep";
+import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY } from "../legalText";
 
 const MAX_TICKETS = 5;
 const fmt = (c) => (c % 100 === 0 ? `$${c / 100}` : `$${(c / 100).toFixed(2)}`);
@@ -121,6 +128,11 @@ export default function GuestCheckout({ appCheckReady }) {
   const [fullFaceAck, setFullFaceAck] = useState(false);
   const [rulesAgreed, setRulesAgreed] = useState(false);
   const [showRules, setShowRules] = useState(false);
+  // Legal review 2026-12-13: guest buyers agree to the Terms and Privacy
+  // Policy (including no refunds) the same way app users do. The server
+  // refuses an order without it and keeps the version they agreed to.
+  const [termsAgreed, setTermsAgreed] = useState(false);
+  const [showLegal, setShowLegal] = useState(null); // null | "terms" | "privacy"
   const [codeInput, setCodeInput] = useState("");
   const [code, setCode] = useState(null);
   const [codeBusy, setCodeBusy] = useState(false);
@@ -128,6 +140,10 @@ export default function GuestCheckout({ appCheckReady }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [checkoutUrl, setCheckoutUrl] = useState(null);
+  // Waivers signed on this page: { venue|event: { signedName, version, rosterKey } }.
+  const [signed, setSigned] = useState({});
+  const [openWaiver, setOpenWaiver] = useState(null);
+  const [absentAck, setAbsentAck] = useState(false);
 
   const groups = useMemo(() => (Array.isArray(ev?.selectionGroups) ? ev.selectionGroups : []).filter((g) => g && g.id && Array.isArray(g.choices) && g.choices.length), [ev]);
   const catalog = Array.isArray(ev?.rentals) ? ev.rentals : [];
@@ -211,6 +227,27 @@ export default function GuestCheckout({ appCheckReady }) {
   const guardianNeeded = views.some((v) => v.kind === "child" && v.needsGuardian && (v.parentKey === "buyer" ? !buyerPlaying : false));
   const fullFaceNeeded = views.some((v) => v.fullFace);
 
+  // Waivers (venue first, then the event's). A signature covers the order as
+  // it stood when signed: changing who's on it asks for a new signature.
+  const buyerFullName = `${buyer.firstName.trim()} ${buyer.lastName.trim()}`.trim();
+  const waiverSteps = [
+    ...(ev && hasVenueWaiver(ev) ? [{ kind: "venue", title: `Venue Waiver${ev.venueWaiver.venueName ? ` · ${ev.venueWaiver.venueName}` : ""}`, w: ev.venueWaiver }] : []),
+    ...(ev?.waiver ? [{ kind: "event", title: "Event Waiver", w: ev.waiver }] : []),
+  ];
+  const rosterKey = JSON.stringify([nameKey(buyerFullName), views.map((v) => [v.kind, v.isBuyer, nameKey(v.firstName), nameKey(v.lastName), v.parentKey || null])]);
+  const signedOk = (s) => { const x = signed[s.kind]; return !!x && x.rosterKey === rosterKey && x.version === (s.w.version ?? null) && nameKey(x.signedName) === nameKey(buyerFullName); };
+  // The buyer signs for themselves and their own children; every other adult
+  // signs their own (and their children's) from the link in their email.
+  const fullNameOf = (v) => `${v.firstName.trim()} ${v.lastName.trim()}`.trim();
+  const buyerKids = views.filter((v) => v.kind === "child" && v.parentKey === "buyer");
+  const coveredNames = [
+    ...(buyerPlaying ? [`${buyerFullName || "You"} (you)`] : buyerKids.length ? [`${buyerFullName || "You"} (you, parent, not playing)`] : []),
+    ...buyerKids.map((v) => `${fullNameOf(v) || "Child"} (child)`),
+  ];
+  const otherAdults = views.filter((v) => v.kind === "adult" && !v.isBuyer).map((v) => fullNameOf(v) || v.email.trim() || "Another adult");
+  const hasKids = buyerKids.length > 0;
+  const absentNeeded = !buyerPlaying && views.some((v) => v.kind === "child" && v.parentKey === "buyer");
+
   // Money (same math as the server: ticketFees / applyDiscount).
   const combined = (() => {
     const m = new Map();
@@ -245,7 +282,10 @@ export default function GuestCheckout({ appCheckReady }) {
     ...(dupEmail ? [{ ticketKey: null, domId: "g-buyer-email", label: "Each adult needs their own email" }] : []),
     ...(guardianNeeded && !guardianOnSite ? [{ ticketKey: null, domId: "g-guardian", label: "Guardian on site" }] : []),
     ...(fullFaceNeeded && !fullFaceAck ? [{ ticketKey: null, domId: "g-fullface", label: "Full face protection" }] : []),
+    ...(coveredNames.length ? waiverSteps : []).filter((s) => !signedOk(s)).map((s) => ({ ticketKey: null, domId: `g-waiver-${s.kind}`, label: `Sign the ${s.kind === "venue" ? "venue" : "event"} waiver` })),
+    ...(absentNeeded && !absentAck ? [{ ticketKey: null, domId: "g-absent", label: "Confirm you're not playing" }] : []),
     ...(rules.length && !rulesAgreed ? [{ ticketKey: null, domId: "g-rules", label: "Agree to the event rules" }] : []),
+    ...(!termsAgreed ? [{ ticketKey: null, domId: "g-terms", label: "Agree to the Terms of Use" }] : []),
   ];
   const goTo = (n) => {
     if (n.ticketKey) setOpenKey(n.ticketKey);
@@ -301,7 +341,13 @@ export default function GuestCheckout({ appCheckReady }) {
           answers: v.answers,
         })),
         guardianOnSite, fullFaceAck, rulesAgreed,
+        termsAgreed, termsVersion: CURRENT_TERMS_VERSION,
         discountCode: disc?.discountCents > 0 ? code.key : null,
+        waiversOnPage: true,
+        signatures: {
+          ...Object.fromEntries((coveredNames.length ? waiverSteps : []).map((s) => [s.kind, { signedName: signed[s.kind]?.signedName || "", version: s.w.version ?? null }])),
+          absentAck: absentNeeded && absentAck,
+        },
       });
       setCheckoutUrl(res.data.url);
     } catch (err) {
@@ -340,8 +386,9 @@ export default function GuestCheckout({ appCheckReady }) {
         <ol className="text-[13px] pl-5 mb-2" style={{ color: T.ashDim, listStyle: "decimal" }}>
           <li className="mb-1">Open the email and set your Atlas password (or use Continue with Google).</li>
           <li className="mb-1">Add Atlas to your home screen: on iPhone open playerapp.airsoftatlas.app in Safari, tap Share, then Add to Home Screen. On Android, open it in Chrome and tap Install app.</li>
-          <li className="mb-1">Open Atlas from your home screen, sign in, and sign the event waiver. That's required to play.</li>
+          <li className="mb-1">Open Atlas from your home screen and sign in. Your check-in QR and packing list are there.</li>
         </ol>
+        <EventPerkCard eventId={eventId} booked />
       </div>
     );
   }
@@ -442,6 +489,7 @@ export default function GuestCheckout({ appCheckReady }) {
         picks={v.picks}
         onPick={(g, choiceId) => upd(v.key, (t) => { const next = { ...t.picks, ...v.picks }; if (choiceId) next[g.id] = choiceId; else delete next[g.id]; return { ...t, picks: prunePicks(groups, next) }; })}
         choiceLeft={choiceLeftFor(v.key)}
+        hideLeft={attendanceHidden(ev)}
         catalog={catalog}
         addons={v.addons}
         onAddonQty={(id, qty) => upd(v.key, (t) => { const next = { ...t.addons }; if (qty > 0) next[id] = qty; else delete next[id]; return { ...t, addons: next }; })}
@@ -536,6 +584,20 @@ export default function GuestCheckout({ appCheckReady }) {
           )}
         </div>
       )}
+      <div className="flex flex-col gap-2">
+        <Tick id="g-terms" on={termsAgreed} onClick={() => setTermsAgreed((x) => !x)}>
+          I agree to the Atlas Terms of Use and Privacy Policy{views.length > 1 ? " for everyone on this order" : ""}. All sales are final: Atlas doesn't give refunds. If the host cancels the event, any refund comes from the host.
+        </Tick>
+        <div className="flex gap-4 px-1">
+          <button onClick={() => setShowLegal((x) => (x === "terms" ? null : "terms"))} className="text-[12px] font-semibold text-left" style={{ color: T.accent }}>{showLegal === "terms" ? "Hide the Terms" : "Read the Terms"}</button>
+          <button onClick={() => setShowLegal((x) => (x === "privacy" ? null : "privacy"))} className="text-[12px] font-semibold text-left" style={{ color: T.accent }}>{showLegal === "privacy" ? "Hide the Privacy Policy" : "Read the Privacy Policy"}</button>
+        </div>
+        {showLegal && (
+          <div className="text-[12px] px-3 py-2 overflow-y-auto" style={{ color: T.ashDim, background: T.panel, borderRadius: T.rCard, maxHeight: 320, whiteSpace: "pre-wrap" }}>
+            {showLegal === "terms" ? TERMS_OF_USE : PRIVACY_POLICY}
+          </div>
+        )}
+      </div>
     </>
   );
 
@@ -552,12 +614,42 @@ export default function GuestCheckout({ appCheckReady }) {
 
   const leftCol = (
     <div className="flex flex-col gap-4">
+      <EventPerkCard eventId={eventId} />
       {buyerCard}
       {ticketCards}
       {tickets.length < MAX_TICKETS && (
         <div className="flex gap-2">
           <button onClick={() => addTicket("adult")} className="flex-1 py-3 text-[13px] font-semibold flex items-center justify-center gap-1" style={{ color: T.accent, border: `1.5px dashed ${T.line}`, borderRadius: T.rCard }}><Plus size={14} /> Adult ticket</button>
           <button onClick={() => addTicket("child")} className="flex-1 py-3 text-[13px] font-semibold flex items-center justify-center gap-1" style={{ color: T.accent, border: `1.5px dashed ${T.line}`, borderRadius: T.rCard }}><Plus size={14} /> Child ticket</button>
+        </div>
+      )}
+      {((waiverSteps.length > 0 && coveredNames.length > 0) || absentNeeded) && (
+        <div className="flex flex-col gap-3">
+          <div className="px-1">
+            <div className="text-[15px] font-semibold" style={{ ...display, color: T.ash }}>Waivers</div>
+            <p className="text-[12px]" style={{ color: T.ashFaint }}>Required before you pay. You sign for yourself{hasKids ? " and your children" : ""}.</p>
+            {otherAdults.length > 0 && (
+              <p className="text-[12px] mt-1" style={{ color: T.ashDim }}>{otherAdults.join(", ")} {otherAdults.length === 1 ? "gets" : "each get"} an email with a link to sign {otherAdults.length === 1 ? "their own waivers" : "their own"} (and their children's). It's required to play.</p>
+            )}
+          </div>
+          {absentNeeded && (
+            <Tick id="g-absent" on={absentAck} onClick={() => setAbsentAck((x) => !x)}>
+              {guardianAbsentNoticeText(ev.venueName || ev.fieldName)}
+            </Tick>
+          )}
+          {waiverSteps.map((s, i) => (
+            <WaiverStep key={s.kind} id={`g-waiver-${s.kind}`} title={s.title} text={s.w.text}
+              open={openWaiver === s.kind} onOpen={() => setOpenWaiver(s.kind)}
+              signedBy={signedOk(s) ? signed[s.kind].signedName : null}
+              onSign={(name) => {
+                setSigned((prev) => ({ ...prev, [s.kind]: { signedName: name, version: s.w.version ?? null, rosterKey } }));
+                const next = waiverSteps.slice(i + 1).find((x) => !signedOk(x));
+                setOpenWaiver(next ? next.kind : null);
+                if (next) setTimeout(() => document.getElementById(`g-waiver-${next.kind}`)?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+              }}
+              onUndo={() => { setSigned((prev) => { const n = { ...prev }; delete n[s.kind]; return n; }); setOpenWaiver(s.kind); }}
+              buyerName={buyerFullName} coveredNames={coveredNames} hasKids={hasKids} disabled={busy || !!checkoutUrl} />
+          ))}
         </div>
       )}
     </div>
@@ -578,10 +670,6 @@ export default function GuestCheckout({ appCheckReady }) {
       {checkoutUrl && <p className="text-[12px]" style={{ color: T.ashDim }}>Payment opens in a new tab. Come back here after you pay. <button onClick={() => setCheckoutUrl(null)} className="underline" style={{ color: T.accent }}>Change something</button></p>}
       {error && <p className="text-[13px] p-3" style={{ color: T.alert, background: T.panel, borderRadius: T.rCard, border: `1px solid ${T.alert}` }}>{error}</p>}
       {!appCheckReady && <p className="text-[12px]" style={{ color: T.alert }}>Checkout isn't set up on this page yet.</p>}
-      <div className="p-4 text-[12px]" style={{ color: T.ashDim, background: T.panel, borderRadius: T.rCard }}>
-        <div className="font-semibold mb-1" style={{ color: T.ash }}>After you pay</div>
-        Each adult gets an email to set up Atlas on their phone. In Atlas you'll sign the waiver (required to play), see the packing list and get your check-in QR.
-      </div>
     </div>
   );
 
@@ -638,14 +726,7 @@ function EventAbout({ text }) {
 
 function EventLinks({ ev }) {
   const { T, body } = useTheme();
-  const LABELS = { discord: "Discord", website: "Website", facebook: "Facebook", instagram: "Instagram", youtube: "YouTube" };
-  const ok = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
-  const host = ev.hostLinks && typeof ev.hostLinks === "object" ? ev.hostLinks : {};
-  const own = ev.links && typeof ev.links === "object" ? ev.links : {};
-  const out = []; const seen = new Set();
-  const push = (label, url) => { if (!ok(url) || seen.has(url)) return; seen.add(url); out.push({ label, url }); };
-  Object.keys(LABELS).forEach((k) => push(LABELS[k], ok(own[k]) ? own[k] : host[k]));
-  [host, own].forEach((l) => [...(l.other?.url ? [l.other] : []), ...(Array.isArray(l.custom) ? l.custom : [])].forEach((x) => push(String(x?.label || "Link").slice(0, 30), x?.url)));
+  const out = eventLinkList(ev);
   if (!out.length) return null;
   return (
     <div className="flex flex-wrap gap-2 mt-3">

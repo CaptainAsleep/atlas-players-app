@@ -936,7 +936,12 @@ service cloud.firestore {
           "testAccount",
           // Verified organizer (2026-12-08): admin only, via
           // adminSetOrganizerVerified.
-          "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy"
+          "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy",
+          // Deactivated by an admin (2026-12-13, adminDeactivateOwner).
+          "deactivatedAt", "deactivatedBy",
+          // Organizer handles cancellations itself, no vouchers (2026-12-18,
+          // RealSim). Set by Michael only.
+          "noCancelVouchers"
         ]);
       // Still client-deletable: the owner app's deleteAccount() removes this
       // doc itself. Known leftover: delete + recreate lets an owner pick
@@ -954,7 +959,8 @@ service cloud.firestore {
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
             "stripeConnectAccountId", "payoutsEnabled", "chargesEnabled",
             "connectOnboardingComplete", "testAccount",
-            "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy"
+            "organizerVerified", "organizerVerifiedAt", "organizerVerifiedBy",
+            "deactivatedAt", "deactivatedBy", "noCancelVouchers"
           ])
           // claimedFieldCount is a denormalized counter (no cap enforced on
           // it anymore, but still kept honest for admin-portal visibility)
@@ -1571,6 +1577,16 @@ service cloud.firestore {
     // Code -> booking lookup, used only by the checkInByCode function.
     match /bookingCodeIndex/{indexId} {
       allow read, write: if false;
+    }
+
+    // Booking-email attachments that failed (2026-12-18): the organizer's
+    // Needs Attention list. Written only by Cloud Functions; the organizer
+    // reads their own and can only mark one handled.
+    match /orderEmailIssues/{issueId} {
+      allow read: if request.auth != null && resource.data.hostOwnerId == request.auth.uid;
+      allow update: if request.auth != null && resource.data.hostOwnerId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["dismissed", "dismissedAt"])
+        && request.resource.data.dismissed == true;
     }
 
     match /waiverSignatures/{sigId} {
