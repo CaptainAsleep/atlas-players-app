@@ -12869,7 +12869,10 @@ function AppShell() {
     if (answersPromptChecked.current || !user || myBookingsLoading || !myHistoryEventsReady) return;
     answersPromptChecked.current = true;
     const today = localDateStr();
+    // isTest: internal bookings (hosts, Atlas admins, rehearsals) are never
+    // asked for registration answers (2026-12-29).
     const candidates = myBookings
+      .filter((b) => !b.isTest)
       .map((b) => events.find((e) => e.id === b.eventId))
       .filter((e) => e && e.isMajor && !e.canceled && (e.endDate || e.date) >= today && registrationHasRequired(e.registration));
     if (candidates.length === 0) return;

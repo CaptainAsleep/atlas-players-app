@@ -9527,6 +9527,7 @@ export const emailMissingAnswers = onCall({ secrets: [resendApiKey], invoker: "p
   const targets = [];
   for (const d of bookingsSnap.docs) {
     const b = d.data();
+    if (b.isTest) continue; // internal booking (host, Atlas admin): nothing to answer
     const keys = await bookingTicketKeys(d.ref, b);
     const names = keys.filter((k) => missingForTicket(reg, ticketContext(b, k, groups), answersById[`${d.id}_${k}`]).length > 0).map((k) => ticketDisplayName(b, k));
     if (names.length) targets.push({ uid: d.id, names });
