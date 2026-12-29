@@ -12,9 +12,8 @@
 // 2026-12-02 (any 2027 date is).
 //
 // Before this ships, fill every "[FILL IN: ...]" below:
-//   - legal-notice address (a registered agent or virtual mailbox, not a home address)
-//   - county for court disputes
-//   - how long waiver signatures are kept
+//   - legal-notice address (the PO box or another mailing address, never a home address)
+//   - county for court disputes (Michael chose the county of Atlas's main office)
 // And make the code match the text:
 //   - Privacy 5 (Deactivate / Delete my account, 12-month purge, 30-day delete):
 //     today deleteAccount leaves child profiles, vouchers and bookings behind,
@@ -23,12 +22,24 @@
 //     card photo): the card consent still says "I'm 18 or older".
 //   - support@airsoftatlas.app must exist and forward to Michael.
 // Lawyer questions kept out of the user-facing text:
-//   - Terms 7: voucher-only when the host cancels. Card networks usually side
+//   - Terms 7: voucher-only when the host cancels (or the organizer refunds,
+//     for organizers with noCancelVouchers). Card networks usually side
 //     with the player when an event never happened, and Atlas is the merchant
 //     of record, so Atlas pays the amount plus a Stripe dispute fee.
 //   - Terms 15: the liability cap and its enforceability in Michigan.
 //   - Privacy 5: the 30-day timing follows GDPR and California's CCPA.
 export const CURRENT_TERMS_VERSION = "2027-01-01";
+
+// Short "what changed" list for players who accepted an earlier version. The
+// re-accept screen shows it first, with the full documents one tap away.
+// Keep it to plain summaries of the text below; it is not a substitute for it.
+export const TERMS_CHANGES_2027 = [
+  "Tickets and cancellations are spelled out: all sales are final. If a host cancels, you get a voucher, or the organizer handles any refund.",
+  "The Atlas Fee is explained, and you always see your total before you pay.",
+  "Parents and guardians: what you agree to when you add a child or book for one.",
+  "Privacy: what we collect and share, how long we keep it, and your choice to deactivate or delete your account.",
+  "Michigan law applies, and we'll always ask you here before new terms take effect.",
+];
 
 export const TERMS_OF_USE = `Last updated: January 1, 2027
 
@@ -53,7 +64,7 @@ Atlas collects ticket payments through our payment processor, Stripe, and pays t
 7. Cancellations, Vouchers and No Refunds
 All sales are final: Atlas does not give refunds. This is shown to you before you pay.
 If you cancel: you can cancel a free booking in the App. A paid booking can't be canceled in the App; contact us and we'll pass your request to the host, who may choose to give you a voucher.
-If the host cancels: every paid ticket becomes an Atlas voucher worth the ticket price you paid, usable for the same host's future events. The voucher shows its expiry date, which the host sets and which is at least 12 months.
+If the host cancels: for most events, every paid ticket becomes an Atlas voucher worth the ticket price you paid, usable for the same host's future events. The voucher shows its expiry date, which the host sets and which is at least 12 months. Some organizers handle cancellations themselves. For their events, the organizer contacts you, and any refund comes from the organizer, not Atlas.
 In every case, the Atlas Fee is not refunded. Vouchers have no cash value except where the law requires it.
 
 8. Digital Items
@@ -115,7 +126,7 @@ We use these service providers: Google Firebase (hosting and data storage), Stri
 
 5. Data Retention and Deletion
 You have two choices in the App. Deactivate my account hides your profile and keeps your information for 12 months in case you come back; if you don't sign in again within 12 months, we delete it permanently. Delete my account erases your account and its information, including your child profiles, within 30 days.
-In both cases we keep two kinds of records we need: payment and booking records for tax, accounting and dispute purposes, and waiver signatures for [FILL IN: waiver retention period], because they are the host's record that you agreed to its waiver.
+In both cases we keep two kinds of records we need: payment and booking records for tax, accounting and dispute purposes, and waiver signatures for 7 years after the event, or until the youngest person who signed turns 21, whichever is later, because they are the host's record that you agreed to its waiver.
 Answers to a host's registration questions are deleted about 6 months after the event.
 A parent can ask us to delete a child's information right away by emailing support@airsoftatlas.app.
 

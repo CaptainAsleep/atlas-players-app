@@ -9646,6 +9646,10 @@ export const getGuestCheckoutInfo = onCall({ invoker: "public" }, async (request
     organizerName: a.owner.organizerName || eventData.hostName || null,
     logoUrl: a.owner.organizerLogoUrl || eventData.hostLogoUrl || null,
     feeModel: majorFeeModel(eventData),
+    // Organizers who handle cancellations themselves (noCancelVouchers): the
+    // page's no-refunds line says the organizer handles any refund instead of
+    // promising a voucher.
+    hostHandlesRefunds: a.owner?.noCancelVouchers === true,
   };
 });
 

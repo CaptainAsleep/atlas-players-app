@@ -586,7 +586,7 @@ export default function GuestCheckout({ appCheckReady }) {
       )}
       <div className="flex flex-col gap-2">
         <Tick id="g-terms" on={termsAgreed} onClick={() => setTermsAgreed((x) => !x)}>
-          I agree to the Atlas Terms of Use and Privacy Policy{views.length > 1 ? " for everyone on this order" : ""}. All sales are final: Atlas doesn't give refunds. If the host cancels the event, any refund comes from the host.
+          I agree to the Atlas Terms of Use and Privacy Policy{views.length > 1 ? " for everyone on this order" : ""}. All sales are final: Atlas doesn't give refunds. {info?.hostHandlesRefunds ? `If ${info.organizerName || "the organizer"} cancels the event, ${info.organizerName || "the organizer"} handles any refund.` : "If the host cancels the event, you get an Atlas voucher for your ticket price."}
         </Tick>
         <div className="flex gap-4 px-1">
           <button onClick={() => setShowLegal((x) => (x === "terms" ? null : "terms"))} className="text-[12px] font-semibold text-left" style={{ color: T.accent }}>{showLegal === "terms" ? "Hide the Terms" : "Read the Terms"}</button>

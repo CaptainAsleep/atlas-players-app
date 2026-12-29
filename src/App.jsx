@@ -21,7 +21,7 @@ import { useCreatorTag } from "./hooks/useCreatorTag";
 import { useFriends, useIncomingRequests, useOutgoingRequestUids, useFriendActions } from "./hooks/useFriends";
 import { useFeed } from "./hooks/useFeed";
 import { ReactionIcon, REACTION_KINDS, REACTION_LABELS } from "./ReactionIcons";
-import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY, EULA } from "./legalText";
+import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY, EULA, TERMS_CHANGES_2027 } from "./legalText";
 import { TicketCard, questionDomId } from "./TicketCheckout";
 import { MyAnswersCard } from "./MyAnswers";
 import { fetchMyAnswers, confirmMyAgreements } from "./hooks/useRegistrations";
@@ -12013,10 +12013,14 @@ function OnboardingWizardScreen({ profile, user, updateProfileFields, uploadAvat
   );
 }
 
+// Two modes. A new account reads the three documents and ticks the box. A
+// player who accepted an earlier version (updated) sees a short "what changed"
+// list, can open any full document, and agrees with one tap: the button's
+// own words say that tapping it agrees, so there's no separate box.
 function LegalAgreementScreen({ onAccept, updated = false }) {
   const { T, display, body, mono } = useTheme();
-  const [tab, setTab] = useState("terms");
-  const [checked, setChecked] = useState(false);
+  const [tab, setTab] = useState(updated ? null : "terms");
+  const [checked, setChecked] = useState(updated);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -12025,7 +12029,7 @@ function LegalAgreementScreen({ onAccept, updated = false }) {
     { key: "privacy", label: "Privacy Policy", text: PRIVACY_POLICY },
     { key: "eula", label: "EULA", text: EULA },
   ];
-  const activeText = TABS.find((t) => t.key === tab).text;
+  const activeText = TABS.find((t) => t.key === tab)?.text || "";
 
   // Real report, 2026-10-05: a player checked the box and got bounced
   // straight back here. Firestore applies the terms write locally first, so
@@ -12050,30 +12054,61 @@ function LegalAgreementScreen({ onAccept, updated = false }) {
       <style>{FONTS}</style>
       <div className="px-6 pt-8 pb-3">
         <h1 className="text-[18px] font-semibold mb-1" style={{ ...display, color: T.ash }}>{updated ? "Terms updated for 2027" : "Before you continue"}</h1>
-        <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>{updated ? "We've updated our Terms of Use, Privacy Policy and EULA. Please read and agree to keep using Atlas." : "Please read and agree to the following."}</p>
+        <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>{updated ? "Here's what changed. Your account, bookings and vouchers stay as they are." : "Please read and agree to the following."}</p>
       </div>
-      <div className="px-6 flex gap-1" style={{ borderBottom: `1px solid ${T.line}` }}>
-        {TABS.map((t) => (
-          <button
-            key={t.key}
-            onClick={() => setTab(t.key)}
-            className="px-2 py-2 text-[12px] font-semibold"
-            style={{ ...body, color: tab === t.key ? T.ash : T.ashFaint, borderBottom: tab === t.key ? `2px solid ${T.ash}` : "2px solid transparent" }}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-      <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4">
-        <p className="text-[12px] whitespace-pre-wrap" style={{ ...body, color: T.ashDim, lineHeight: 1.6 }}>{activeText}</p>
-      </div>
+      {(() => {
+        const tabRow = (
+          <div className="flex gap-1" style={{ borderBottom: `1px solid ${T.line}` }}>
+            {TABS.map((t) => (
+              <button
+                key={t.key}
+                onClick={() => setTab(updated && tab === t.key ? null : t.key)}
+                className="px-2 py-2 text-[12px] font-semibold"
+                style={{ ...body, color: tab === t.key ? T.ash : T.ashFaint, borderBottom: tab === t.key ? `2px solid ${T.ash}` : "2px solid transparent" }}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        );
+        const docText = <p className="text-[12px] whitespace-pre-wrap" style={{ ...body, color: T.ashDim, lineHeight: 1.6 }}>{activeText}</p>;
+        if (!updated) {
+          return (
+            <>
+              <div className="px-6">{tabRow}</div>
+              <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4">{docText}</div>
+            </>
+          );
+        }
+        // Updated: everything scrolls together, so a small phone still
+        // reaches the full text under the summary.
+        return (
+          <div className="flex-1 min-h-0 overflow-y-auto px-6 pb-4">
+            <ul className="flex flex-col gap-2">
+              {TERMS_CHANGES_2027.map((line) => (
+                <li key={line} className="flex gap-2 text-[13px]" style={{ ...body, color: T.ash, lineHeight: 1.45 }}>
+                  <span style={{ color: T.cta }}>•</span>
+                  <span>{line}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="text-[12px] mt-4 mb-1" style={{ ...body, color: T.ashFaint }}>Read the full text:</p>
+            {tabRow}
+            {tab && <div className="pt-3">{docText}</div>}
+          </div>
+        );
+      })()}
       <div className="px-6 pt-3" style={{ borderTop: `1px solid ${T.line}`, background: T.void, paddingBottom: "calc(24px + env(safe-area-inset-bottom, 0px))" }}>
+        {updated ? (
+          <p className="text-[12px] mb-3 text-center" style={{ ...body, color: T.ashDim }}>By tapping Agree &amp; Continue, you agree to the updated Terms of Use, Privacy Policy and EULA.</p>
+        ) : (
         <button onClick={() => setChecked(!checked)} className="w-full flex items-center gap-2 mb-3 text-left">
           <div className="w-5 h-5 flex-shrink-0 flex items-center justify-center" style={{ border: `1.5px solid ${checked ? T.cta : T.line}`, background: checked ? T.cta : "transparent", borderRadius: 4 }}>
             {checked && <Check size={13} color={T.inverse} strokeWidth={3} />}
           </div>
           <span className="text-[12px]" style={{ ...body, color: T.ashDim }}>I've read and agree to the Terms of Use, Privacy Policy, and EULA.</span>
         </button>
+        )}
         {error && <p className="text-[12px] mb-2 text-center" style={{ ...body, color: T.alert }}>{error}</p>}
         <button
           onClick={handleAccept}
