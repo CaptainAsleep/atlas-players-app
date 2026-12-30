@@ -5160,8 +5160,8 @@ function FieldPatchStrip({ rows, signedIn }) {
               {!owned && signedIn && paths.map((p, i) => (
                 <div key={i} className="mt-1">
                   <div className="flex justify-between text-[11px]" style={body}>
-                    <span style={{ color: T.ashDim }}>{i > 0 ? "or " : ""}{p.current} of {p.target} {p.label}</span>
-                    <span style={{ ...mono, color: T.ashFaint }}>{p.remaining} to go</span>
+                    <span style={{ color: T.ashDim }}>{i > 0 ? "or " : ""}{p.current.toLocaleString("en-US")} of {p.target.toLocaleString("en-US")} {p.label}</span>
+                    <span style={{ ...mono, color: T.ashFaint }}>{p.remaining.toLocaleString("en-US")} to go</span>
                   </div>
                   <div className="h-1 w-full mt-0.5" style={{ background: T.panelAlt, borderRadius: 999 }}>
                     <div className="h-full" style={{ width: `${Math.round((p.current / Math.max(1, p.target)) * 100)}%`, background: T.accent, borderRadius: 999 }} />
@@ -9168,8 +9168,8 @@ function ActiveAchievementsScreen({ onBack, rows, loading, fields }) {
                       <div key={i} className="mt-2">
                         {i > 0 && <div className="text-[10px] font-semibold uppercase mb-1" style={{ ...mono, color: T.ashFaint, letterSpacing: "0.08em" }}>or</div>}
                         <div className="flex items-center justify-between text-[12px] mb-1" style={body}>
-                          <span style={{ color: T.ash }}>{p.current} of {p.target} {p.label}</span>
-                          <span style={{ ...mono, color: T.ashFaint }}>{p.remaining} to go</span>
+                          <span style={{ color: T.ash }}>{p.current.toLocaleString("en-US")} of {p.target.toLocaleString("en-US")} {p.label}</span>
+                          <span style={{ ...mono, color: T.ashFaint }}>{p.remaining.toLocaleString("en-US")} to go</span>
                         </div>
                         <div className="h-1.5 w-full overflow-hidden" style={{ background: T.panelAlt, borderRadius: 999 }}>
                           <div className="h-full" style={{ width: `${Math.round((p.current / Math.max(1, p.target)) * 100)}%`, background: T.accent, borderRadius: 999 }} />
@@ -13157,6 +13157,16 @@ function AppShell() {
     [achievementCatalog, playedFieldEnginePatches, ownsPatch, myBookings, events, fields, profile]
   );
 
+  // Call Your Hits patches (2026-12-30) for the Mini Games screen, easiest
+  // first, earned ones included.
+  const miniGamePatchRows = useMemo(() => {
+    const list = achievementCatalog.filter((p) => p.trigger?.game === "callYourHits");
+    const rows = achievementProgress({ patches: list, isOwned: () => false, myBookings: [], events: [], fields: [], profile, US_STATES });
+    return rows
+      .map((r) => ({ patch: r.patch, owned: ownsPatch(r.patch), path: r.paths[0] }))
+      .sort((a, b) => a.path.target - b.path.target);
+  }, [achievementCatalog, profile, ownsPatch]);
+
   useEffect(() => {
     if (!user || myBookingsLoading || patchesLoading || achievementCatalogLoading || fieldPatchesLoading || !myHistoryEventsReady) return;
     evaluateAchievements({
@@ -13833,7 +13843,7 @@ function AppShell() {
     );
   } else if (screen === "miniGames" || screen === "callYourHits") {
     // The game itself is a full-screen layer over this (see the render below).
-    content = <MiniGamesScreen best={gameProgress(user?.uid, profile).best} onBack={pop} onPlay={() => push("callYourHits")} />;
+    content = <MiniGamesScreen best={gameProgress(user?.uid, profile).best} patchRows={miniGamePatchRows} onBack={pop} onPlay={() => push("callYourHits")} />;
   } else if (screen === "appearance") {
     content = (
       <AppearanceScreen
@@ -13948,7 +13958,8 @@ function AppShell() {
           uid={user.uid}
           profile={profile}
           owned={ownedSkins}
-          sheetOpen={!!skinSheetReq}
+          // Anything on top of the game (purchase sheet, a patch unlock) pauses it.
+          sheetOpen={!!skinSheetReq || unseenForOverlay.length > 0}
           onBuy={(id) => setSkinSheetReq({ skinIds: [id] })}
           onBuySet={(collection) => { if (collection) setSkinSheetReq({ bundle: collection }); }}
           onClose={pop}

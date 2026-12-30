@@ -200,6 +200,8 @@ export const ACCOUNT_ONLY_TRIGGER_TYPES = new Set([
   "referral_count",
   "team_threshold_any_event",
   "cards_collected_count",
+  "mini_game_played",
+  "mini_game_score",
 ]);
 
 // The same patch with only the rules a child can meet (as a `rules` array,
@@ -239,6 +241,16 @@ function triggerProgress(trigger, { checkedIn, checkedInEventIds, myBookings, ev
     // users/{uid}.cardsCollected by the collectCard function.
     case "cards_collected_count":
       return { current: profile?.cardsCollected || 0, target: trigger.count, label: "cards collected" };
+    // Mini games (2026-12-30): users/{uid}.miniGames.{game}, written by the
+    // player's own phone when a run ends (src/MiniGames.jsx). The score can be
+    // faked, so these patches stay for fun: nothing with money value should
+    // ever hang off these two rules.
+    case "mini_game_played": {
+      const g = profile?.miniGames?.[trigger.game];
+      return { current: g?.played === true || Number(g?.best) > 0 ? 1 : 0, target: 1, label: "game played" };
+    }
+    case "mini_game_score":
+      return { current: Math.max(0, Math.floor(Number(profile?.miniGames?.[trigger.game]?.best) || 0)), target: trigger.score, label: "points" };
     case "total_checkin_count":
       return { current: checkedIn.length, target: trigger.count, label: "check-ins" };
     // Counts bookings (not check-ins) made through Atlas on a hosted

@@ -13,6 +13,7 @@
 //   opts.offer(id, owned)   the set this skin belongs to: { label, price } or null
 //   opts.onBuySet(id)       open the purchase sheet for that set
 //   opts.onShip / onBest    save the choice / a new best
+//   opts.onFinish()         a run ended, whatever the score
 //   opts.voices             { h1, h2, h3, h4, boss } -> audio URLs
 import * as T from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
@@ -260,7 +261,7 @@ const u=ship.userData;u.cannon.visible=G.shells>0;u.bomb.visible=G.bombs>0;u.gun
 let bt=0;const banner=(a,b='',d=2.4)=>{$('ban').children[0].textContent=a;$('ban').children[1].textContent=b;$('ban').className='hud on';bt=d};
 const show=m=>{mode=m;$('menu').hidden=m!='menu';$('paused').hidden=m!='paused';$('over').hidden=m!='over';$('play').hidden=m=='menu'||m=='over';$('tags').hidden=$('inc').hidden=m!='play';if(m!='play')$('ban').className='hud'};
 function start(){wake();wipe();fade(0);$('inc').style.opacity=0;setArena(0);G=fresh();G.z=G.tz=ZB-1.6;show('play');hud()}
-function finish(){const nb=G.score>best;if(nb){best=G.score;opts.onBest(best)}$('ot').textContent=nb?'New best':'You’re hit';$('op').textContent='You made it to wave '+Math.max(1,G.wave)+'.';$('os').textContent=fmt(G.score);$('ob').textContent=$('mb').textContent=fmt(best);$('od').textContent=G.kills;$('oh').textContent=G.called;show('over')}
+function finish(){opts.onFinish?.();const nb=G.score>best;if(nb){best=G.score;opts.onBest(best)}$('ot').textContent=nb?'New best':'You’re hit';$('op').textContent='You made it to wave '+Math.max(1,G.wave)+'.';$('os').textContent=fmt(G.score);$('ob').textContent=$('mb').textContent=fmt(best);$('od').textContent=G.kills;$('oh').textContent=G.called;show('over')}
 
 /* ---------- spawning ---------- */
 function spawn(t,x,z,o={}){const n=G.wave,m=mesh(GEO[t]);s.add(m);const hp={drone:2+(n*.45|0),heavy:16+n*3,diver:2+(n>>2),man:4+(n*.7|0),boss:60+n*42}[t];const e={t,m,x,z,x0:x,hp,max:hp,r:{drone:.55,heavy:.85,diver:.42,man:.45,boss:.75}[t],age:0,ph:rr(0,6),fire:rr(.7,1.7),bl:0,...o};if(t=='man')m.scale.setScalar(.85);if(t=='boss')m.scale.setScalar(1.5);en.push(e);return e}
@@ -411,5 +412,5 @@ ready=true;
 function destroy(){if(dead)return;dead=stopLoop=true;cancelAnimationFrame(raf);clearInterval(musicTimer);ctl.abort();ro.disconnect();if(ac)ac.close().catch(()=>{});
 s.traverse(o=>{o.geometry?.dispose();for(const m of[o.material].flat())if(m){m.map?.dispose();m.emissiveMap?.dispose();m.dispose()}});r.dispose();r.forceContextLoss();root.innerHTML=''}
 $('start').disabled=false;card();raf=requestAnimationFrame(loop);
-return{setOwned,setHold(v){hold=v},pause,destroy,...(opts.debug?{test:{AR,setArena,yell,get arena(){return arena},get vb(){return vb},spawn,lose,drop,bar16,noiseBuf,get G(){return G},get mode(){return mode},get en(){return en},get eB(){return eB},get pk(){return pk},step,draw,start,bomb,halt(){stopLoop=true},hw,get ZT(){return ZT},get ZB(){return ZB}}}:{})};
+return{setOwned,setHold(v){hold=v;if(v)pause()},pause,destroy,...(opts.debug?{test:{AR,setArena,yell,get arena(){return arena},get vb(){return vb},spawn,lose,drop,bar16,noiseBuf,get G(){return G},get mode(){return mode},get en(){return en},get eB(){return eB},get pk(){return pk},step,draw,start,bomb,halt(){stopLoop=true},hw,get ZT(){return ZT},get ZB(){return ZB}}}:{})};
 }

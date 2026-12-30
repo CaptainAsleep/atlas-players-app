@@ -231,6 +231,21 @@ const achievementPatches = [
   { id: "collector", name: "Collector", imageFile: "collector.png",
     details: "Collected your first card in the Atlas app",
     trigger: { type: "cards_collected_count", count: 1 } },
+
+  // Call Your Hits mini game (2026-12-30, Michael): play once, then best
+  // score. Evaluated against users/{uid}.miniGames.callYourHits.
+  { id: "first-flight", name: "First Flight", imageFile: "cyhfirstflight.png",
+    details: "Play a game of Call Your Hits",
+    trigger: { type: "mini_game_played", game: "callYourHits" } },
+  { id: "drone-hunter", name: "Drone Hunter", imageFile: "cyhdronehunter.png",
+    details: "Score 50,000 points in one game of Call Your Hits",
+    trigger: { type: "mini_game_score", game: "callYourHits", score: 50000 } },
+  { id: "called-it", name: "Called It", imageFile: "cyhcalledit.png",
+    details: "Score 100,000 points in one game of Call Your Hits",
+    trigger: { type: "mini_game_score", game: "callYourHits", score: 100000 } },
+  { id: "untouchable", name: "Untouchable", imageFile: "cyhuntouchable.png",
+    details: "Score 150,000 points in one game of Call Your Hits",
+    trigger: { type: "mini_game_score", game: "callYourHits", score: 150000 } },
 ];
 
 // --only <id>[,<id>...] seeds just those patches (2026-11-26), so adding one

@@ -37,7 +37,8 @@ function useGameFont() {
 // On the account (users/{uid}.miniGames.callYourHits), with a copy on this
 // device so a best set with no signal isn't lost if the app closes. The best
 // comes from the phone, so it can be faked: never use it for prizes,
-// discounts or a public leaderboard.
+// discounts or a public leaderboard. It does unlock four patches (2026-12-30,
+// Michael): see mini_game_played / mini_game_score in achievementEngine.js.
 const localKey = (uid) => `atlas-cyh:${uid}`;
 function readLocal(uid) {
   try { return JSON.parse(localStorage.getItem(localKey(uid))) || {}; } catch { return {}; }
@@ -45,7 +46,7 @@ function readLocal(uid) {
 export function gameProgress(uid, profile) {
   const acct = profile?.miniGames?.callYourHits || {};
   const local = uid ? readLocal(uid) : {};
-  return { best: Math.max(Number(acct.best) || 0, Number(local.best) || 0), ship: acct.ship || local.ship || "white" };
+  return { best: Math.max(Number(acct.best) || 0, Number(local.best) || 0), ship: acct.ship || local.ship || "white", played: acct.played === true };
 }
 function saveProgress(uid, patch) {
   if (!uid) return;
@@ -73,7 +74,9 @@ export function MiniGamesTile({ best, onOpen, style }) {
 }
 
 // ── Profile → Mini Games ───────────────────────────────────────────────
-export function MiniGamesScreen({ best, onBack, onPlay }) {
+// patchRows: [{ patch, owned, path }] for this game's catalog patches; empty
+// until the catalog has them.
+export function MiniGamesScreen({ best, patchRows = [], onBack, onPlay }) {
   const { T, display, body } = useTheme();
   useGameFont();
   return (
@@ -96,6 +99,22 @@ export function MiniGamesScreen({ best, onBack, onPlay }) {
             <span className="flex-shrink-0 h-11 px-6 flex items-center text-[15px] font-semibold" style={{ ...display, background: "#F3F0E6", color: "#121813", borderRadius: 999 }}>Play</span>
           </span>
         </button>
+        {patchRows.length > 0 && (
+          <section className="mt-6 max-w-[460px]" aria-label="Patches to earn">
+            <h2 className="text-[16px] font-semibold mb-3" style={{ ...display, color: T.ash }}>Patches to earn</h2>
+            <ul className="grid grid-cols-2 gap-3">
+              {patchRows.map(({ patch, owned, path }) => (
+                <li key={patch.id} className="p-3 flex flex-col items-center text-center" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+                  <img src={patch.imageUrl} alt="" className="w-24 h-24" style={{ objectFit: "contain", filter: owned ? "none" : "grayscale(0.85)", opacity: owned ? 1 : 0.6 }} />
+                  <span className="mt-2 text-[14px] font-semibold" style={{ ...display, color: T.ash }}>{patch.name}</span>
+                  <span className="mt-0.5 text-[12px]" style={{ ...body, color: owned ? T.accent : T.ashDim }}>
+                    {owned ? "Earned" : path?.target > 1 ? `${path.target.toLocaleString("en-US")} points` : "Play a game"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
       </div>
     </div>
   );
@@ -114,7 +133,11 @@ export function CallYourHitsScreen({ uid, profile, owned, sheetOpen, onBuy, onBu
 
   useEffect(() => {
     let gone = false;
-    const { best, ship } = gameProgress(uid, profile);
+    const { best, ship, played } = gameProgress(uid, profile);
+    // A best set with no signal lives only on this phone. Copy it up, so the
+    // account (and its patches) catches up.
+    if (best > (Number(profile?.miniGames?.callYourHits?.best) || 0)) saveProgress(uid, { best });
+    let countedPlay = played;
     Promise.all([import("./game/call-your-hits.js"), import("./game/shipSkins.js")])
       .then(([{ createGame }, { shipSkins, shipSetOffer, drawShipSkin }]) => {
         if (gone || !hostRef.current) return;
@@ -131,6 +154,7 @@ export function CallYourHitsScreen({ uid, profile, owned, sheetOpen, onBuy, onBu
           onClose: () => live.current.onClose(),
           onShip: (id) => saveProgress(live.current.uid, { ship: id }),
           onBest: (n) => saveProgress(live.current.uid, { best: n }),
+          onFinish: () => { if (!countedPlay) { countedPlay = true; saveProgress(live.current.uid, { played: true }); } },
         });
         setState("ready");
       })
