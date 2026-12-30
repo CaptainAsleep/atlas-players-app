@@ -13,7 +13,7 @@ import mireHero from "./assets/skins/black-mire-hero.webp";
 // T.texture = "image" (2026-12-28): finished art, too heavy to draw on the
 // phone. T.textureImage picks the pair: head = the wide header band, hero =
 // cards. Drawn by scripts/skin-textures.mjs.
-const IMAGES = {
+export const SKIN_IMAGES = {
   "black-ice": { head: blackIceHead, hero: blackIceHero },
   "forest-bronze": { head: forestHead, hero: forestHero },
   "tokyo-night": { head: tokyoHead, hero: tokyoHero },
@@ -121,7 +121,7 @@ export default function SkinTexture({ T, width = 400, height = 240, seedOffset =
   const kind = T?.texture;
   const camo = T?.camo;
   const isField = kind === "camo" && camo?.style === "field";
-  const art = kind === "image" ? IMAGES[T.textureImage] : null;
+  const art = kind === "image" ? SKIN_IMAGES[T.textureImage] : null;
   const camoUrl = useMemo(() => (isField ? svgUrl(fieldCamoSvg(camo, width, height, seedOffset)) : null), [isField, camo, width, height, seedOffset]);
   const parts = useMemo(() => {
     if (isField) return null;

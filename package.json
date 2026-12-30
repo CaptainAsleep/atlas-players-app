@@ -18,7 +18,8 @@
     "react-leaflet-cluster": "^2.1.0",
     "leaflet.markercluster": "^1.5.3",
     "qrcode": "^1.5.4",
-    "html5-qrcode": "^2.3.8"
+    "html5-qrcode": "^2.3.8",
+    "three": "0.170.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.1",

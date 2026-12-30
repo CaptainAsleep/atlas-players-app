@@ -39,11 +39,21 @@ export default defineConfig({
         // data still needs a real connection. Full offline mode (queued
         // actions, offline QR check-in, etc.) is separate, bigger work.
         globPatterns: ["**/*.{js,css,html,png,svg,woff2}"],
+        // The mini game brings its own 3D library. Nobody downloads it until
+        // they open the game (see its runtimeCaching rule below).
+        globIgnores: ["**/call-your-hits-*.js"],
         // The service worker answers every page load with the app shell
         // (index.html). The guest checkout page must load as itself, even
         // for someone who has the app installed.
         navigateFallbackDenylist: [/^\/book\//, /^\/sign\//],
         runtimeCaching: [
+          // Mini game (2026-12-29): kept once opened, so it still plays with
+          // no signal.
+          {
+            urlPattern: /\/assets\/(call-your-hits|hit-(h\d|boss))-[^/]+\.(js|mp3)$/,
+            handler: "CacheFirst",
+            options: { cacheName: "mini-game", expiration: { maxEntries: 12 } },
+          },
           // Skin art (2026-12-28): not in the precache, so nobody downloads
           // skins they never see; kept once shown, so an equipped skin
           // still looks right offline.

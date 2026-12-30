@@ -60,6 +60,7 @@ import { httpsCallable } from "firebase/functions";
 import { functions as firebaseFunctions, reconnectFirestore } from "./lib/firebase";
 import { ThemeProvider, useTheme } from "./hooks/useTheme";
 // Paid skins (2026-11-09) — scope: project doc claude/atlas-skins-scope.md.
+import { MiniGamesTile, MiniGamesScreen, CallYourHitsScreen, GameSplash, gameProgress } from "./MiniGames";
 import { AppearanceScreen, SkinPreviewChrome, SkinPurchaseSheet, SkinAddonPanel, EventPerkCard, EMPTY_SKIN_PICK, skinPickRequest, SkinsLaunchAnnouncement } from "./Skins";
 import SkinTexture, { SkinHeaderBand } from "./SkinTexture";
 import { useOwnedSkins, saveAppearance, setSkinDropAlerts, markAnnouncementSeen } from "./hooks/useSkins";
@@ -10824,7 +10825,7 @@ function FeedbackPanel() {
 // player's identity + collection; account, preferences and support moved to
 // SettingsScreen (gear in the header), and the referral QR moved into
 // InviteSheet so it no longer takes the second-biggest block on the page.
-function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildProfiles, dependents = [], onOpenPatches, onOpenActiveAchievements, achievementRows = [], onOpenYearInReview, onOpenSecretPatchQR, onOpenScanRedeem, onOpenMyCard, uploadAvatar, favorites, events, patches, vouchers, myBookings = [], onOpenAccount, onOpenEvent, onOpenPastEvents }) {
+function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildProfiles, dependents = [], onOpenPatches, onOpenActiveAchievements, achievementRows = [], onOpenYearInReview, onOpenSecretPatchQR, onOpenScanRedeem, onOpenMyCard, onOpenMiniGames, uploadAvatar, favorites, events, patches, vouchers, myBookings = [], onOpenAccount, onOpenEvent, onOpenPastEvents }) {
   const { T, display, body, mono } = useTheme();
   const isDesktop = useIsDesktop();
   const initial = (profile?.callsign || user?.email || "?").charAt(0).toUpperCase();
@@ -11091,6 +11092,8 @@ function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildP
               <ChevronRight size={16} color={T.ashFaint} />
             </button>
           )}
+
+          <MiniGamesTile best={gameProgress(user?.uid, profile).best} onOpen={onOpenMiniGames} style={cardStyle} />
         </div>
     </>
   );
@@ -11266,6 +11269,7 @@ function ProfileScreen({ profile, user, onNavigate, onOpenSettings, onOpenChildP
           <ChevronRight size={16} color={T.ashFaint} />
         </button>
       )}
+      <div className="mb-5"><MiniGamesTile best={gameProgress(user?.uid, profile).best} onOpen={onOpenMiniGames} style={cardStyle} /></div>
     </>
   );
   const deskPast = (
@@ -12540,7 +12544,7 @@ function NewQuestionsPrompt({ ev, count, onAnswer, onLater }) {
 // another player's deck) are dropped, along with anything after them.
 const NAV_KEY = "atlas-nav-v1";
 const NAV_MAX_AGE_MS = 12 * 60 * 60 * 1000;
-const NAV_RESTORABLE = new Set(["home", "favorites", "schedule", "inbox", "profile", "event", "field", "team", "player", "settings", "account", "appearance", "childProfiles", "patches", "myCard", "activeAchievements", "yearInReview"]);
+const NAV_RESTORABLE = new Set(["home", "favorites", "schedule", "inbox", "profile", "event", "field", "team", "player", "settings", "account", "appearance", "childProfiles", "patches", "myCard", "activeAchievements", "yearInReview", "miniGames"]);
 function readSavedNav() {
   try {
     const raw = sessionStorage.getItem(NAV_KEY);
@@ -13011,6 +13015,23 @@ function AppShell() {
     if (user) markAnnouncementSeen(user.uid, "skinsLaunch").catch((err) => console.warn("markAnnouncementSeen:", err?.message || err));
     if (openSkins) push("appearance");
   };
+  // Mini game video splash (2026-12-29): when the app opens on Explore, once
+  // per account. Same rules as the skins pop-up above, and it waits its turn:
+  // a player who still has that one to see gets this the next time they open
+  // the app.
+  const [gameSplashReady, setGameSplashReady] = useState(false);
+  const [gameSplashHidden, setGameSplashHidden] = useState(false);
+  const gameSplashDue = !!profile && !profile.seenAnnouncements?.callYourHits && skinsIntroSeen && !skinsIntroHidden;
+  useEffect(() => {
+    if (screen !== "home" || !gameSplashDue) { setGameSplashReady(false); return undefined; }
+    const t = setTimeout(() => setGameSplashReady(true), 900);
+    return () => clearTimeout(t);
+  }, [screen, gameSplashDue]);
+  const closeGameSplash = (play) => {
+    setGameSplashHidden(true);
+    if (user) markAnnouncementSeen(user.uid, "callYourHits").catch((err) => console.warn("markAnnouncementSeen:", err?.message || err));
+    if (play) setStack(["profile", "miniGames", "callYourHits"]);
+  };
   const toggleSkinDropAlerts = (on) => {
     if (!user) return;
     setSkinDropAlerts(user.uid, on).catch((err) => console.error("skinDropAlerts:", err));
@@ -13280,6 +13301,7 @@ function AppShell() {
   const openScanRedeem = () => openScan("any");
   const openMyCard = () => push("myCard");
   const openAppearance = () => push("appearance");
+  const openMiniGames = () => push("miniGames");
   // Settings (2026-11-09): Profile's "Verify" banner opens it with the
   // verify panel already expanded; the gear opens it plain.
   const [settingsVerifyOpen, setSettingsVerifyOpen] = useState(false);
@@ -13708,6 +13730,7 @@ function AppShell() {
         onOpenSecretPatchQR={openSecretPatchQR}
         onOpenScanRedeem={openScanRedeem}
         onOpenMyCard={openMyCard}
+        onOpenMiniGames={openMiniGames}
         uploadAvatar={uploadAvatar}
         favorites={favorites}
         events={events}
@@ -13808,6 +13831,9 @@ function AppShell() {
         onScanCard={() => openScan("card")}
       />
     );
+  } else if (screen === "miniGames" || screen === "callYourHits") {
+    // The game itself is a full-screen layer over this (see the render below).
+    content = <MiniGamesScreen best={gameProgress(user?.uid, profile).best} onBack={pop} onPlay={() => push("callYourHits")} />;
   } else if (screen === "appearance") {
     content = (
       <AppearanceScreen
@@ -13896,7 +13922,7 @@ function AppShell() {
           onSave={async ({ cardCrop }) => { await setCardCrop(cardCrop); setAdjustingCardPhoto(false); }}
         />
       )}
-      {needRefresh && <UpdateAvailableToast onRefresh={refreshNow} />}
+      {needRefresh && screen !== "callYourHits" && <UpdateAvailableToast onRefresh={refreshNow} />}
       {user && profile && !installGate && answersPrompt && screen !== "event" && (
         <NewQuestionsPrompt
           ev={answersPrompt.ev}
@@ -13911,11 +13937,29 @@ function AppShell() {
         && !previewTheme && !skinSheetReq && !collectedCard && (
         <SkinsLaunchAnnouncement onOpen={() => closeSkinsIntro(true)} onDismiss={() => closeSkinsIntro(false)} />
       )}
+      {user && profile && !installGate && gameSplashReady && !gameSplashHidden && gameSplashDue && screen === "home"
+        && hasAcceptedTerms(profile) && profile.completedOnboarding !== false
+        && unseenForOverlay.length === 0 && !noticeToShow && !(graduateToken && !graduatePromptHidden)
+        && !previewTheme && !skinSheetReq && !collectedCard && !answersPrompt && (
+        <GameSplash onPlay={() => closeGameSplash(true)} onClose={() => closeGameSplash(false)} />
+      )}
+      {user && profile && !installGate && screen === "callYourHits" && (
+        <CallYourHitsScreen
+          uid={user.uid}
+          profile={profile}
+          owned={ownedSkins}
+          sheetOpen={!!skinSheetReq}
+          onBuy={(id) => setSkinSheetReq({ skinIds: [id] })}
+          onBuySet={(collection) => { if (collection) setSkinSheetReq({ bundle: collection }); }}
+          onClose={pop}
+          onReload={() => { if (needRefresh) refreshNow(); else window.location.reload(); }}
+        />
+      )}
       {user && profile && !installGate && previewTheme && !skinSheetReq && (
         <SkinPreviewChrome owned={ownedSkins} onExit={exitSkinPreview} onBuy={setSkinSheetReq} onEquip={equipLook} />
       )}
       {user && profile && !installGate && skinSheetReq && (
-        <SkinPurchaseSheet key={JSON.stringify(skinSheetReq)} req={skinSheetReq} owned={ownedSkins} onClose={() => setSkinSheetReq(null)} onEquip={equipLook} />
+        <SkinPurchaseSheet key={JSON.stringify(skinSheetReq)} inGame={screen === "callYourHits"} req={skinSheetReq} owned={ownedSkins} onClose={() => setSkinSheetReq(null)} onEquip={equipLook} />
       )}
     </div>
     </SocialBadgeContext.Provider>

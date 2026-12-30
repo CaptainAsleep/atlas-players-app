@@ -331,7 +331,9 @@ export function SkinPreviewChrome({ owned, onExit, onBuy, onEquip }) {
 const bundleRequest = (collection) => ({ bundle: collection === "core" ? true : collection });
 
 // ── Purchase sheet: review → secure checkout (new tab) → waiting → unlocked
-export function SkinPurchaseSheet({ req, owned, onClose, onEquip }) {
+// inGame (2026-12-29): opened from a mini game over the app. The skin goes on
+// the ship by itself, so equipping the app look becomes the second choice.
+export function SkinPurchaseSheet({ req, owned, onClose, onEquip, inGame = false }) {
   // Frozen when the sheet opens, so the "done" check doesn't move.
   const [target] = useState(() => {
     if (req?.bundle) {
@@ -374,13 +376,13 @@ export function SkinPurchaseSheet({ req, owned, onClose, onEquip }) {
         <div className="flex flex-col items-center gap-1.5">
           <span className="text-[11px] font-semibold" style={{ fontFamily: "'IBM Plex Mono', monospace", letterSpacing: "0.18em", color: T.alert }}>{target.ids.length > 1 ? "SKINS UNLOCKED" : "SKIN UNLOCKED"}</span>
           <span className="text-[36px] font-bold leading-none" style={{ ...display, color: T.ash }}>{target.ids.length > 1 ? `${target.ids.length} new skins` : skinById(primary)?.name}</span>
-          <span className="text-[14px] max-w-[280px]" style={{ fontFamily: "'Inter', sans-serif", color: T.ashDim }}>Yours to keep. Switch any time from Profile → Settings → Appearance.</span>
+          <span className="text-[14px] max-w-[280px]" style={{ fontFamily: "'Inter', sans-serif", color: T.ashDim }}>{inGame ? (target.ids.length > 1 ? "They're all in your hangar. Swipe to fly any of them." : "Your ship is wearing it. You can use it across the whole app too.") : "Yours to keep. Switch any time from Profile → Settings → Appearance."}</span>
         </div>
         <div className="mt-auto w-full flex flex-col gap-1.5">
-          <button type="button" onClick={() => { onEquip(primary); onClose(); }} className="h-[52px] text-[17px] font-semibold" style={{ ...display, background: T.cta, color: T.inverse, borderRadius: 999 }}>
-            Equip {target.ids.length > 1 ? skinById(primary)?.name : "now"}
+          <button type="button" onClick={() => { if (!inGame) onEquip(primary); onClose(); }} className="h-[52px] text-[17px] font-semibold" style={{ ...display, background: T.cta, color: T.inverse, borderRadius: 999 }}>
+            {inGame ? "Back to the game" : <>Equip {target.ids.length > 1 ? skinById(primary)?.name : "now"}</>}
           </button>
-          <button type="button" onClick={onClose} className="h-11 text-[14px] font-semibold" style={{ fontFamily: "'Inter', sans-serif", color: T.ash }}>Not now</button>
+          <button type="button" onClick={() => { if (inGame) onEquip(primary); onClose(); }} className="h-11 text-[14px] font-semibold" style={{ fontFamily: "'Inter', sans-serif", color: T.ash }}>{inGame ? (target.ids.length > 1 ? `Use ${skinById(primary)?.name} across Atlas` : "Use it across Atlas too") : "Not now"}</button>
         </div>
       </div>
     );
@@ -398,7 +400,7 @@ export function SkinPurchaseSheet({ req, owned, onClose, onEquip }) {
             <span className="text-[20px] font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>Confirming your purchase</span>
             <span className="text-[14px] leading-relaxed" style={{ color: "#4E5257" }}>{target.title} unlocks the moment Stripe confirms your payment — usually a few seconds. You can keep using Atlas meanwhile.</span>
             <div className="w-full flex flex-col gap-1 mt-1">
-              <button type="button" onClick={onClose} className="h-12 text-[14px] font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif", background: navy, color: "#FFFFFF", borderRadius: 999 }}>Back to Atlas</button>
+              <button type="button" onClick={onClose} className="h-12 text-[14px] font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif", background: navy, color: "#FFFFFF", borderRadius: 999 }}>{inGame ? "Back to the game" : "Back to Atlas"}</button>
               {url && <a href={url} target="_blank" rel="noopener noreferrer" className="h-11 flex items-center justify-center text-[13px] font-semibold" style={{ color: "#1554B8" }}>Closed the checkout tab? Reopen it</a>}
             </div>
           </div>
@@ -414,7 +416,7 @@ export function SkinPurchaseSheet({ req, owned, onClose, onEquip }) {
               </div>
             </div>
             <ul className="flex flex-col gap-2.5 text-[14px]" style={{ color: "#4E5257" }}>
-              {["Restyles every screen in the player app", "Yours to keep, on every device you sign in on", "One-time purchase, no subscription"].map((t) => (
+              {["Restyles every screen in the player app", "Your ship wears it in Call Your Hits", "Yours to keep, on every device you sign in on", "One-time purchase, no subscription"].map((t) => (
                 <li key={t} className="flex gap-2.5 items-start"><Check size={17} color="#0F7A52" strokeWidth={2.6} className="flex-shrink-0 mt-0.5" />{t}</li>
               ))}
             </ul>
@@ -435,7 +437,7 @@ export function SkinPurchaseSheet({ req, owned, onClose, onEquip }) {
               )}
               <span className="text-center text-[12px]" style={{ color: "#686C72" }}>Opens Stripe in a new tab. Atlas stays open right here.</span>
             </div>
-            <button type="button" onClick={onClose} className="self-center h-11 text-[14px] font-semibold" style={{ color: "#1554B8" }}>Keep previewing</button>
+            <button type="button" onClick={onClose} className="self-center h-11 text-[14px] font-semibold" style={{ color: "#1554B8" }}>{inGame ? "Back to the game" : "Keep previewing"}</button>
           </>
         )}
       </div>
