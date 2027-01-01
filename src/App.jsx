@@ -21,12 +21,12 @@ import { useCreatorTag } from "./hooks/useCreatorTag";
 import { useFriends, useIncomingRequests, useOutgoingRequestUids, useFriendActions } from "./hooks/useFriends";
 import { useFeed } from "./hooks/useFeed";
 import { ReactionIcon, REACTION_KINDS, REACTION_LABELS } from "./ReactionIcons";
-import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY, EULA } from "./legalText";
+import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY, EULA, TERMS_CHANGES_2027 } from "./legalText";
 import { TicketCard, questionDomId } from "./TicketCheckout";
 import { MyAnswersCard } from "./MyAnswers";
 import { fetchMyAnswers, confirmMyAgreements } from "./hooks/useRegistrations";
 import { registrationHasRequired } from "./lib/registration";
-import { applyDiscount, bookingTicketKeys, ticketCtxFromBooking, missingForTicket, SELF_KEY, prunePicks, roleKeysFor, missingGroupsFor, ticketEntryCents, picksLabel, pruneAddons, addonsCents, playerFeeCents, copyableQuestionIds, effectiveAnswers, ticketQuestionState, pickedChoice, activeGroupsFor } from "./lib/ticketCheckout";
+import { applyDiscount, bookingTicketKeys, ticketCtxFromBooking, missingForTicket, SELF_KEY, prunePicks, roleKeysFor, missingGroupsFor, ticketEntryCents, picksLabel, pruneAddons, addonsCents, playerFeeCents, copyableQuestionIds, effectiveAnswers, ticketQuestionState, pickedChoice, activeGroupsFor, allInCents } from "./lib/ticketCheckout";
 // Accepted the current terms or a later version. Versions are ISO dates, so
 // string order is date order. A plain !== would re-prompt players who accepted
 // the briefly-live 2026-12-02 version after it was rolled back to 2026-08-26.
@@ -57,7 +57,8 @@ import { hasPackingList } from "./lib/packingList";
 import { PackingListPreview, PackingListCard } from "./PackingList";
 import { FONTS } from "./theme";
 import { httpsCallable } from "firebase/functions";
-import { functions as firebaseFunctions, reconnectFirestore } from "./lib/firebase";
+import { auth as firebaseAuth, functions as firebaseFunctions, reconnectFirestore } from "./lib/firebase";
+import { ChildConsentBox, giveChildConsent, useChildConsent } from "./ChildConsent";
 import { ThemeProvider, useTheme } from "./hooks/useTheme";
 // Paid skins (2026-11-09) — scope: project doc claude/atlas-skins-scope.md.
 import { MiniGamesTile, MiniGamesScreen, CallYourHitsScreen, GameSplash, gameProgress } from "./MiniGames";
@@ -262,15 +263,29 @@ function listedPriceNumber(ev, state) {
   return isPriceHidden(ev) ? null : parsePrice(currentPriceText(ev, state));
 }
 // "$20 · $25 day of" before game day, "$25" on game day, plain price otherwise.
+// Legal review 2026-12-13 (FTC fee rule): a plain dollar price is shown
+// all-in, with the Atlas Fee the player would pay for one ticket included,
+// so a card never shows less than checkout charges. Owner text ("Price
+// varies", ranges) is left as written. `field` is optional: without it a
+// field event is assumed to pass the fee (the server's default).
+function allInPriceText(ev, field, price) {
+  const m = /^\s*\$?\s*(\d+(?:\.\d{1,2})?)\s*$/.exec(String(price || ""));
+  if (!m) return displayPrice(price);
+  const cents = Math.round(parseFloat(m[1]) * 100);
+  if (cents <= 0) return displayPrice(price);
+  const { totalCents, feeCents } = allInCents(ev, field, { entryCents: cents });
+  const text = totalCents % 100 === 0 ? `$${totalCents / 100}` : `$${(totalCents / 100).toFixed(2)}`;
+  return feeCents > 0 ? `${text} incl. fee` : text;
+}
 // Null when the price is hidden (unclaimed field): callers show nothing.
-function eventPriceLabel(ev, state) {
+function eventPriceLabel(ev, state, field) {
   if (isPriceHidden(ev)) return null;
   // priceTBD (2026-12-14): listed before the owner has set a price, e.g. an
   // admin-seeded event at a claimed field. Never shown as "Free".
   if (isPriceTBA(ev)) return "Price TBA";
-  if (!ev?.dayOfPrice || !/\d/.test(String(ev.dayOfPrice))) return displayPrice(ev?.price);
-  if (isDayOfPricing(ev, state)) return displayPrice(ev.dayOfPrice);
-  return `${displayPrice(ev.price)} · ${displayPrice(ev.dayOfPrice)} day of`;
+  if (!ev?.dayOfPrice || !/\d/.test(String(ev.dayOfPrice))) return allInPriceText(ev, field, ev?.price);
+  if (isDayOfPricing(ev, state)) return allInPriceText(ev, field, ev.dayOfPrice);
+  return `${allInPriceText(ev, field, ev.price)} · ${allInPriceText(ev, field, ev.dayOfPrice)} day of`;
 }
 // Haversine formula — straight-line distance between two lat/lng points,
 // accurate enough for "how far is this field" without needing a routing API.
@@ -743,6 +758,7 @@ function LoginScreen({ signIn, signUp, signInWithGoogle, sendPasswordReset, refe
     if (code === "auth/weak-password") return "Password needs to be at least 6 characters.";
     if (code === "auth/invalid-credential" || code === "auth/wrong-password") return "Incorrect email or password.";
     if (code === "auth/user-not-found") return "No account found with that email.";
+    if (code === "auth/user-disabled") return "This account is turned off. Email support@airsoftatlas.app for help.";
     return "Something went wrong — try again.";
   };
 
@@ -929,7 +945,7 @@ function salesCutoffPassed(ev, state) {
   return cut != null && Date.now() >= cut;
 }
 
-function EventCard({ ev, fallbackImageUrl, distanceMi, claimed, onClick, priceState }) {
+function EventCard({ ev, fallbackImageUrl, distanceMi, claimed, onClick, priceState, field }) {
   const { T, display, body, mono } = useTheme();
   const isToday = ev.date === localDateStr();
   const salesClosedTag = !ev.canceled && salesCutoffPassed(ev, priceState ?? eventStateFor(ev));
@@ -951,7 +967,7 @@ function EventCard({ ev, fallbackImageUrl, distanceMi, claimed, onClick, priceSt
           className="absolute bottom-2.5 left-3 text-[13px] font-semibold px-2.5 py-1.5"
           style={{ ...mono, background: "rgba(21,84,184,0.85)", color: "#fff", borderRadius: T.rPill }}
         >
-          {eventPriceLabel(ev, priceState ?? eventStateFor(ev))}
+          {eventPriceLabel(ev, priceState ?? eventStateFor(ev), field)}
         </div>
         )}
         {ev.checkInPatch?.imageUrl && (
@@ -1118,7 +1134,7 @@ function CommunitySpotlight({ events, fields, onOpenEvent }) {
                   {interested > 0 && <span className="flex items-center gap-1"><Heart size={11} /> {interested} interested</span>}
                   {!countsHidden && booked === 0 && interested === 0 && <span style={{ color: T.ashFaint }}>Coming up soon</span>}
                 </div>
-                {!isPriceHidden(ev) && <div className="text-[12px] font-semibold" style={{ ...mono, color: T.ash }}>{eventPriceLabel(ev, eventStateFor(ev, fields?.find((f) => f.id === ev.fieldId)))}</div>}
+                {!isPriceHidden(ev) && <div className="text-[12px] font-semibold" style={{ ...mono, color: T.ash }}>{eventPriceLabel(ev, eventStateFor(ev, fields?.find((f) => f.id === ev.fieldId)), fields?.find((f) => f.id === ev.fieldId))}</div>}
               </div>
             </button>
           );
@@ -2666,6 +2682,7 @@ function HomeScreen({
               distanceMi={nearbyOnly ? eventDistance(ev) ?? undefined : undefined}
               claimed={!!fields.find((f) => f.id === ev.fieldId)?.ownerId}
               priceState={eventStateFor(ev, fields.find((f) => f.id === ev.fieldId))}
+              field={fields.find((f) => f.id === ev.fieldId)}
               onClick={() => onOpenEvent(ev)}
             />
           ))
@@ -3281,18 +3298,15 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seatsTaken, attendeeCount]);
   const fmtCents = (cents) => (cents % 100 === 0 ? `$${cents / 100}` : `$${(cents / 100).toFixed(2)}`);
-  // Major events that pass all or part of Atlas's fee to the player
-  // (2026-11-24): the booking bar shows the all-in price and the added
-  // part. Same math as functions/index.js computeBookingFeeCents and
-  // functions/fees.js (uncapped on Majors): N-1 tickets at the per-ticket
-  // fee, plus one fee on entry + rentals. Field events are unchanged.
-  const majorFeeShown = ev.isMajor && (ev.feeModel === "pass_to_player" || ev.feeModel === "split_processing");
-  const majorAddedFeeCents = (() => {
-    if (!majorFeeShown || entryPriceCents + rentalsCents <= 0) return 0;
-    const fee = (c) => (c > 0 ? Math.round(c * 0.035) + 130 : 0);
-    const part = (c) => (ev.feeModel === "split_processing" ? (c > 0 ? Math.min(Math.round(c * 0.029) + 30, fee(c)) : 0) : fee(c));
-    return Math.max(0, attendeeCount - 1) * (entryPriceCents > 0 ? part(entryPriceCents) : 0) + part(entryPriceCents + rentalsCents);
-  })();
+  // All-in price (legal review 2026-12-13, FTC fee rule): the booking bar
+  // shows the total with the Atlas Fee the player pays, for Majors that
+  // pass all or part of it (2026-11-24) and, now, field events whose owner
+  // passes it (fields/{id}.playerPaysFee). Fee math lives in
+  // lib/ticketCheckout.js (allInCents), mirroring the server.
+  const allInNow = allInCents(ev, field, { entryCents: entryPriceCents, count: attendeeCount, extrasCents: rentalsCents });
+  const addedFeeCents = entryPriceCents + rentalsCents > 0 ? allInNow.feeCents : 0;
+  const dayOfCents = dayOfPending ? Math.round(parseFloat(String(ev.dayOfPrice).replace(/[^0-9.]/g, "")) * 100) || 0 : 0;
+  const dayOfAllInCents = dayOfCents > 0 ? allInCents(ev, field, { entryCents: dayOfCents + Math.max(0, entryPriceCents - basePriceCents) }).totalCents : 0;
   // ---- Per-ticket checkout (Majors, Phase B2) -----------------------------
   const regForm = ticketMode && ev.registration && typeof ev.registration === "object" ? ev.registration : null;
   const ticketList = !ticketMode ? [] : [
@@ -4195,7 +4209,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
               </div>
               {attendeeCount > 1 && !ticketMode && (
                 <p className="text-[12px] mt-3" style={{ ...body, color: T.ashDim }}>
-                  {attendeeCount} tickets{entryPriceCents > 0 ? ` · ${fmtCents(entryPriceCents * attendeeCount)}` : ""}. The Atlas Fee, if any, is added once at checkout. Children's tickets are the same price.
+                  {attendeeCount} tickets{entryPriceCents + rentalsCents > 0 ? ` · ${fmtCents(allInNow.totalCents)} total${addedFeeCents > 0 ? `, including the ${fmtCents(addedFeeCents)} Atlas Fee` : ""}` : ""}. Children's tickets are the same price.
                 </p>
               )}
               {!guardianPlaying && selectedDependents.length > 0 && (
@@ -4679,20 +4693,20 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                   )}
                 </>
               ) : (<>
-              <div className="text-[10px]" style={{ ...body, color: T.ashFaint }}>Entry Cost</div>
+              {/* Legal review 2026-12-13: the big number is the all-in total
+                  (entry x tickets + rentals + the Atlas Fee the player pays),
+                  never a lower "before fees" price. */}
+              <div className="text-[10px]" style={{ ...body, color: T.ashFaint }}>{!usingVoucher && !choiceMissing && entryPriceCents + rentalsCents > 0 ? "Total" : "Entry Cost"}</div>
               <div className="text-[18px] font-semibold" style={{ ...mono, color: usingVoucher ? T.good : T.ash }}>
-                {usingVoucher ? "$0 (voucher)" : attendeeCount > 1 && entryPriceCents > 0 && !choiceMissing ? fmtCents(entryPriceCents * attendeeCount) : priceDisplayText}
+                {usingVoucher ? "$0 (voucher)" : choiceMissing ? priceDisplayText : entryPriceCents + rentalsCents > 0 ? fmtCents(allInNow.totalCents) : priceDisplayText}
               </div>
-              {attendeeCount > 1 && !myBooking && (
-                <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>{attendeeCount} tickets</div>
-              )}
-              {majorAddedFeeCents > 0 && !usingVoucher && !myBooking && !choiceMissing && (
+              {!usingVoucher && !choiceMissing && (attendeeCount > 1 || addedFeeCents > 0) && (
                 <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>
-                  {fmtCents(entryPriceCents * attendeeCount + rentalsCents + majorAddedFeeCents)} total · includes {fmtCents(majorAddedFeeCents)} Atlas Fee
+                  {[attendeeCount > 1 ? `${attendeeCount} tickets` : null, addedFeeCents > 0 ? `includes ${fmtCents(addedFeeCents)} Atlas Fee` : null].filter(Boolean).join(" · ")}
                 </div>
               )}
               {dayOfPending && !usingVoucher && !myBooking && !isPriceHidden(ev) && (
-                <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>Prepay price · {displayPrice(ev.dayOfPrice)} on game day</div>
+                <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>Prepay price · {dayOfAllInCents > 0 ? `${fmtCents(dayOfAllInCents)}${addedFeeCents > 0 ? " incl. fee" : ""}` : displayPrice(ev.dayOfPrice)} on game day</div>
               )}
               {typeof ev.maxCapacity === "number" && !hideAttendance && (
                 <div className="text-[10px]" style={{ ...mono, color: T.ashFaint }}>{ev.bookedCount || 0} / {ev.maxCapacity} reserved</div>
@@ -5368,7 +5382,7 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
                         <span className="text-[10px] font-semibold" style={{ ...mono, color: T.ashDim }}>Patch</span>
                       </div>
                     )}
-                    {!(isPriceHidden(s) || unclaimedFieldNoPrice(s, field)) && <div className="text-[13px] font-semibold" style={{ ...mono, color: T.accent }}>{isPriceTBA(s) ? "Price TBA" : displayPrice(s.price)}</div>}
+                    {!(isPriceHidden(s) || unclaimedFieldNoPrice(s, field)) && <div className="text-[13px] font-semibold" style={{ ...mono, color: T.accent }}>{isPriceTBA(s) ? "Price TBA" : allInPriceText(s, field, s.price)}</div>}
                   </button>
                 ))}
               </div>
@@ -10100,6 +10114,21 @@ function ChildPublicProfileCard({ dep, publicId }) {
   const [error, setError] = useState("");
   const isPublic = !!publicId;
   const name = dep.callsign || "Your child";
+  // Parent consent (legal review 2026-12-13): asked before a child goes
+  // public, and of parents whose child was public before it was asked.
+  const consent = useChildConsent(firebaseAuth.currentUser?.uid, dep.id);
+  const [consentTicked, setConsentTicked] = useState(false);
+  const needsConsent = !consent.loading && !consent.given;
+  const confirmConsent = async () => {
+    setBusy(true); setError("");
+    try {
+      await giveChildConsent(dep.id);
+    } catch (err) {
+      console.error("setChildConsent failed:", err);
+      setError(err?.message || "Couldn't save your consent. Try again.");
+    }
+    setBusy(false);
+  };
 
   useEffect(() => {
     if (!publicId) {
@@ -10116,6 +10145,7 @@ function ChildPublicProfileCard({ dep, publicId }) {
   const apply = async (on) => {
     setBusy(true); setError("");
     try {
+      if (on && needsConsent) await giveChildConsent(dep.id);
       await setChildProfilePublic(dep.id, on);
       setConfirm(null);
     } catch (err) {
@@ -10152,13 +10182,27 @@ function ChildPublicProfileCard({ dep, publicId }) {
           <p className="text-[12px] mb-3" style={{ ...body, color: T.ashDim }}>
             {name} will appear to everyone on Atlas like any player, in player search and on team rosters: <span style={{ color: T.ash }}>callsign, avatar icon, team and patches</span>. Their name, age, birthdate, games and your link to them stay private. You'll add {name} to teams from each team's page.
           </p>
+          {needsConsent && (
+            <div className="mb-3"><ChildConsentBox name={name} ticked={consentTicked} onToggle={() => setConsentTicked((x) => !x)} /></div>
+          )}
           <div className="flex gap-2">
             <button onClick={() => setConfirm(null)} disabled={busy} className="flex-1 py-2.5 text-[12px] font-medium" style={secondary}>Cancel</button>
-            <button onClick={() => apply(true)} disabled={busy} className="flex-1 py-2.5 text-[13px] font-semibold" style={{ ...primary, opacity: busy ? 0.6 : 1 }}>
+            <button onClick={() => apply(true)} disabled={busy || consent.loading || (needsConsent && !consentTicked)} className="flex-1 py-2.5 text-[13px] font-semibold" style={{ ...primary, opacity: busy || consent.loading || (needsConsent && !consentTicked) ? 0.6 : 1 }}>
               {busy ? "…" : `Make ${name} Public`}
             </button>
           </div>
         </>
+      )}
+      {isPublic && confirm !== "off" && needsConsent && (
+        <div className="mb-3 p-3" style={{ background: T.panelAlt, borderRadius: T.rCard }}>
+          <p className="text-[12px] mb-2" style={{ ...body, color: T.ash }}>
+            Atlas now asks parents to confirm consent for a public child profile. Confirm below to keep {name} public. If you haven't confirmed by January 1, 2027, {name}'s profile becomes private, and you can confirm and make it public again any time. Until you confirm, {name}'s card can't be shared.
+          </p>
+          <ChildConsentBox name={name} ticked={consentTicked} onToggle={() => setConsentTicked((x) => !x)} />
+          <button onClick={confirmConsent} disabled={busy || !consentTicked} className="w-full mt-3 py-2.5 text-[13px] font-semibold" style={{ ...primary, opacity: busy || !consentTicked ? 0.6 : 1 }}>
+            {busy ? "…" : "Confirm consent"}
+          </button>
+        </div>
       )}
       {isPublic && confirm !== "off" && (
         <>
@@ -10494,7 +10538,7 @@ function ClaimChildProfileModal({ token, user, onClose, onDismiss, sendVerificat
   );
 }
 
-function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAvatar, deleteAccount }) {
+function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAvatar, deleteAccount, deactivateAccount }) {
   const cardBeta = useCardBeta(user?.uid);
   const { T, display, body, mono } = useTheme();
   const initial = (profile?.callsign || user?.email || "?").charAt(0).toUpperCase();
@@ -10515,6 +10559,11 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
   const [deletePassword, setDeletePassword] = useState("");
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  // Deactivate / Delete my account (legal review 2026-12-13, Privacy 5).
+  const [showDeactivate, setShowDeactivate] = useState(false);
+  const [deactivating, setDeactivating] = useState(false);
+  const [deactivateError, setDeactivateError] = useState("");
+  const usesPassword = !!user?.providerData?.some((p) => p.providerId === "password");
 
   const handleAvatarPick = () => fileInputRef.current?.click();
   const handleFileSelected = async (e) => {
@@ -10574,14 +10623,30 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
     }
   };
 
-  const friendlyDeleteError = (code) => {
+  const friendlyDeleteError = (err) => {
+    const code = err?.code;
     if (code === "auth/invalid-credential" || code === "auth/wrong-password") return "Password is incorrect.";
-    if (code === "auth/too-many-requests") return "Too many attempts — wait a bit and try again.";
-    return "Something went wrong — try again.";
+    if (code === "auth/too-many-requests") return "Too many attempts. Wait a bit and try again.";
+    if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") return "Google sign-in was closed. Try again to confirm.";
+    // The server's own messages (sign in again; owner accounts) are written for players.
+    if (code === "functions/failed-precondition" && err.message) return err.message;
+    return "Something went wrong. Try again.";
+  };
+
+  const handleDeactivate = async () => {
+    setDeactivating(true);
+    setDeactivateError("");
+    try {
+      await deactivateAccount();
+    } catch (err) {
+      console.error("deactivate failed:", err);
+      setDeactivateError("Something went wrong. Try again.");
+      setDeactivating(false);
+    }
   };
 
   const handleDelete = async () => {
-    if (!deletePassword) return;
+    if (usesPassword && !deletePassword) return;
     setDeleting(true);
     setDeleteError("");
     try {
@@ -10589,7 +10654,7 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
       // onAuthStateChanged picks up the sign-out automatically once the
       // account is actually gone — no manual navigation needed here.
     } catch (err) {
-      setDeleteError(friendlyDeleteError(err.code));
+      setDeleteError(friendlyDeleteError(err));
       setDeleting(false);
     }
   };
@@ -10678,26 +10743,59 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
           {saving ? "Saving…" : "Save Changes"}
         </button>
 
-        <div className="mt-4">
+        <div className="mt-4 flex flex-col gap-2">
+          {!showDeactivate ? (
+            <button onClick={() => { setShowDeactivate(true); setShowDelete(false); }} className="w-full text-center text-[13px] font-medium py-2" style={{ ...body, color: T.ashDim }}>
+              Deactivate my account
+            </button>
+          ) : (
+            <div className="p-4" style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: 6 }}>
+              <div className="text-[13px] font-semibold mb-1" style={{ ...display, color: T.ash }}>Deactivate your account?</div>
+              <p className="text-[12px] mb-3" style={{ ...body, color: T.ashDim }}>
+                Your profile is hidden from other players, your child profiles are made private, and you're signed out. Your information is kept for 12 months: sign in again any time to come back. If you don't sign in within 12 months, your account is deleted permanently.
+              </p>
+              {deactivateError && <p className="text-[11px] mb-2" style={{ ...body, color: T.alert }}>{deactivateError}</p>}
+              <div className="flex gap-2">
+                <button
+                  onClick={() => { setShowDeactivate(false); setDeactivateError(""); }}
+                  className="flex-1 py-2.5 text-[12px] font-medium"
+                  style={{ ...body, border: `1px solid ${T.line}`, color: T.ashDim, borderRadius: T.rPill }}
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleDeactivate}
+                  disabled={deactivating}
+                  className="flex-1 py-2.5 text-[12px] font-semibold"
+                  style={{ ...display, background: T.ash, color: T.void, borderRadius: T.rPill, boxShadow: T.shadowSm, opacity: deactivating ? 0.5 : 1 }}
+                >
+                  {deactivating ? "Deactivating…" : "Deactivate"}
+                </button>
+              </div>
+            </div>
+          )}
           {!showDelete ? (
-            <button onClick={() => setShowDelete(true)} className="w-full text-center text-[13px] font-medium py-2" style={{ ...body, color: T.alert }}>
-              Delete Account
+            <button onClick={() => { setShowDelete(true); setShowDeactivate(false); }} className="w-full text-center text-[13px] font-medium py-2" style={{ ...body, color: T.alert }}>
+              Delete my account
             </button>
           ) : (
             <div className="p-4" style={{ background: "rgba(188,51,39,0.08)", border: `1px solid ${T.alert}`, borderRadius: 6 }}>
               <div className="text-[13px] font-semibold mb-1" style={{ ...display, color: T.ash }}>Delete your account?</div>
               <p className="text-[12px] mb-3" style={{ ...body, color: T.ashDim }}>
-                This permanently deletes your profile, favorites, and photo. This can't be undone. Enter your password to confirm.
+                This permanently deletes your account, your child profiles, your friends and team memberships, your cards and your photos. Unused vouchers are lost. This can't be undone. Atlas keeps booking and payment records and signed waivers, as the Privacy Policy explains.{" "}
+                {usesPassword ? "Enter your password to confirm." : "You'll be asked to confirm it's you."}
               </p>
-              <input
-                value={deletePassword}
-                onChange={(e) => setDeletePassword(e.target.value)}
-                type="password"
-                autoComplete="current-password"
-                placeholder="Current password"
-                className="w-full px-3 py-2.5 text-[14px] bg-transparent outline-none mb-3"
-                style={{ ...body, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 4, color: T.ash }}
-              />
+              {usesPassword && (
+                <input
+                  value={deletePassword}
+                  onChange={(e) => setDeletePassword(e.target.value)}
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Current password"
+                  className="w-full px-3 py-2.5 text-[14px] bg-transparent outline-none mb-3"
+                  style={{ ...body, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 4, color: T.ash }}
+                />
+              )}
               {deleteError && <p className="text-[11px] mb-2" style={{ ...body, color: T.alert }}>{deleteError}</p>}
               <div className="flex gap-2">
                 <button
@@ -10709,9 +10807,9 @@ function MyAccountScreen({ profile, user, onBack, updateProfileFields, uploadAva
                 </button>
                 <button
                   onClick={handleDelete}
-                  disabled={!deletePassword || deleting}
+                  disabled={(usesPassword && !deletePassword) || deleting}
                   className="flex-1 py-2.5 text-[12px] font-semibold"
-                  style={{ ...display, background: T.alert, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowSm, opacity: !deletePassword || deleting ? 0.5 : 1 }}
+                  style={{ ...display, background: T.alert, color: T.inverse, borderRadius: T.rPill, boxShadow: T.shadowSm, opacity: (usesPassword && !deletePassword) || deleting ? 0.5 : 1 }}
                 >
                   {deleting ? "Deleting…" : "Permanently Delete"}
                 </button>
@@ -12064,10 +12162,14 @@ function OnboardingWizardScreen({ profile, user, updateProfileFields, uploadAvat
   );
 }
 
-function LegalAgreementScreen({ onAccept }) {
+// Two modes. A new account reads the three documents and ticks the box. A
+// player who accepted an earlier version (updated) sees a short "what changed"
+// list, can open any full document, and agrees with one tap: the button's
+// own words say that tapping it agrees, so there's no separate box.
+function LegalAgreementScreen({ onAccept, updated = false }) {
   const { T, display, body, mono } = useTheme();
-  const [tab, setTab] = useState("terms");
-  const [checked, setChecked] = useState(false);
+  const [tab, setTab] = useState(updated ? null : "terms");
+  const [checked, setChecked] = useState(updated);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -12076,7 +12178,7 @@ function LegalAgreementScreen({ onAccept }) {
     { key: "privacy", label: "Privacy Policy", text: PRIVACY_POLICY },
     { key: "eula", label: "EULA", text: EULA },
   ];
-  const activeText = TABS.find((t) => t.key === tab).text;
+  const activeText = TABS.find((t) => t.key === tab)?.text || "";
 
   // Real report, 2026-10-05: a player checked the box and got bounced
   // straight back here. Firestore applies the terms write locally first, so
@@ -12100,31 +12202,62 @@ function LegalAgreementScreen({ onAccept }) {
     <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
       <style>{FONTS}</style>
       <div className="px-6 pt-8 pb-3">
-        <h1 className="text-[18px] font-semibold mb-1" style={{ ...display, color: T.ash }}>Before you continue</h1>
-        <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>Please read and agree to the following.</p>
+        <h1 className="text-[18px] font-semibold mb-1" style={{ ...display, color: T.ash }}>{updated ? "Terms updated for 2027" : "Before you continue"}</h1>
+        <p className="text-[12px]" style={{ ...body, color: T.ashDim }}>{updated ? "Here's what changed. Your account, bookings and vouchers stay as they are." : "Please read and agree to the following."}</p>
       </div>
-      <div className="px-6 flex gap-1" style={{ borderBottom: `1px solid ${T.line}` }}>
-        {TABS.map((t) => (
-          <button
-            key={t.key}
-            onClick={() => setTab(t.key)}
-            className="px-2 py-2 text-[12px] font-semibold"
-            style={{ ...body, color: tab === t.key ? T.ash : T.ashFaint, borderBottom: tab === t.key ? `2px solid ${T.ash}` : "2px solid transparent" }}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-      <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4">
-        <p className="text-[12px] whitespace-pre-wrap" style={{ ...body, color: T.ashDim, lineHeight: 1.6 }}>{activeText}</p>
-      </div>
+      {(() => {
+        const tabRow = (
+          <div className="flex gap-1" style={{ borderBottom: `1px solid ${T.line}` }}>
+            {TABS.map((t) => (
+              <button
+                key={t.key}
+                onClick={() => setTab(updated && tab === t.key ? null : t.key)}
+                className="px-2 py-2 text-[12px] font-semibold"
+                style={{ ...body, color: tab === t.key ? T.ash : T.ashFaint, borderBottom: tab === t.key ? `2px solid ${T.ash}` : "2px solid transparent" }}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        );
+        const docText = <p className="text-[12px] whitespace-pre-wrap" style={{ ...body, color: T.ashDim, lineHeight: 1.6 }}>{activeText}</p>;
+        if (!updated) {
+          return (
+            <>
+              <div className="px-6">{tabRow}</div>
+              <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4">{docText}</div>
+            </>
+          );
+        }
+        // Updated: everything scrolls together, so a small phone still
+        // reaches the full text under the summary.
+        return (
+          <div className="flex-1 min-h-0 overflow-y-auto px-6 pb-4">
+            <ul className="flex flex-col gap-2">
+              {TERMS_CHANGES_2027.map((line) => (
+                <li key={line} className="flex gap-2 text-[13px]" style={{ ...body, color: T.ash, lineHeight: 1.45 }}>
+                  <span style={{ color: T.cta }}>•</span>
+                  <span>{line}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="text-[12px] mt-4 mb-1" style={{ ...body, color: T.ashFaint }}>Read the full text:</p>
+            {tabRow}
+            {tab && <div className="pt-3">{docText}</div>}
+          </div>
+        );
+      })()}
       <div className="px-6 pt-3" style={{ borderTop: `1px solid ${T.line}`, background: T.void, paddingBottom: "calc(24px + env(safe-area-inset-bottom, 0px))" }}>
+        {updated ? (
+          <p className="text-[12px] mb-3 text-center" style={{ ...body, color: T.ashDim }}>By tapping Agree &amp; Continue, you agree to the updated Terms of Use, Privacy Policy and EULA.</p>
+        ) : (
         <button onClick={() => setChecked(!checked)} className="w-full flex items-center gap-2 mb-3 text-left">
           <div className="w-5 h-5 flex-shrink-0 flex items-center justify-center" style={{ border: `1.5px solid ${checked ? T.cta : T.line}`, background: checked ? T.cta : "transparent", borderRadius: 4 }}>
             {checked && <Check size={13} color={T.inverse} strokeWidth={3} />}
           </div>
           <span className="text-[12px]" style={{ ...body, color: T.ashDim }}>I've read and agree to the Terms of Use, Privacy Policy, and EULA.</span>
         </button>
+        )}
         {error && <p className="text-[12px] mb-2 text-center" style={{ ...body, color: T.alert }}>{error}</p>}
         <button
           onClick={handleAccept}
@@ -12677,7 +12810,7 @@ function AppShell() {
       return noPayoutsPriceTBA(e, f) ? { ...e, _noPayoutsTBA: true } : e;
     });
   }, [allEvents, fields, fieldsLoading]);
-  const { user, profile, authLoading, signUp, signIn, signInWithGoogle, sendPasswordReset, signOut, updateProfileFields, changePassword, uploadAvatar, setCardCrop, updateLanguage, deleteAccount, acceptTerms, completeOnboarding, sendVerificationEmail, syncEmailVerification } = useAuth();
+  const { user, profile, authLoading, signUp, signIn, signInWithGoogle, sendPasswordReset, signOut, updateProfileFields, changePassword, uploadAvatar, setCardCrop, updateLanguage, deleteAccount, deactivateAccount, acceptTerms, completeOnboarding, sendVerificationEmail, syncEmailVerification } = useAuth();
   // Test organizer events (2026-11-23) only exist for TEST_VIEWER_UIDS. Every
   // list, search, map and detail view reads this one list, so they vanish
   // everywhere for everyone else.
@@ -13545,7 +13678,7 @@ function AppShell() {
   } else if (!profile) {
     content = <LoadingScreen />;
   } else if (!hasAcceptedTerms(profile)) {
-    content = <LegalAgreementScreen onAccept={() => acceptTerms(CURRENT_TERMS_VERSION)} />;
+    content = <LegalAgreementScreen updated={typeof profile.acceptedTermsVersion === "string"} onAccept={() => acceptTerms(CURRENT_TERMS_VERSION)} />;
   } else if (profile.completedOnboarding === false && !welcomeDismissed) {
     content = <WelcomeSplashScreen onContinue={() => setWelcomeDismissed(true)} />;
   } else if (profile.completedOnboarding === false) {
@@ -13774,6 +13907,7 @@ function AppShell() {
         updateProfileFields={updateProfileFields}
         uploadAvatar={uploadAvatar}
         deleteAccount={deleteAccount}
+        deactivateAccount={deactivateAccount}
       />
     );
   } else if (screen === "childProfiles") {

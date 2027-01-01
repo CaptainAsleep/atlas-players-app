@@ -337,7 +337,9 @@ async function triggerQualifies(trigger, ctx) {
     case "signup_window": {
       const createdAt = ctx.profile?.createdAt?.toDate ? ctx.profile.createdAt.toDate() : null;
       if (!createdAt) return false;
-      const iso = createdAt.toISOString().slice(0, 10);
+      // Atlas's own calendar day (Detroit), so a New Year's Eve sign-up in
+      // Michigan counts as Dec 31, not as Jan 1 in UTC.
+      const iso = createdAt.toLocaleDateString("en-CA", { timeZone: "America/Detroit" });
       return iso >= trigger.start && iso < trigger.end;
     }
     // Doesn't filter on checkedIn like the others — the moment this is
@@ -376,12 +378,26 @@ async function triggerQualifies(trigger, ctx) {
 // through fieldPatchToEnginePatch) that this player newly qualifies for.
 // Doesn't check whether they already own it — that dedup happens in the
 // caller, same as the existing check-in/team-threshold grant logic.
+// Sign-up windows that close earlier than the catalog says, enforced here so
+// they hold whatever the catalog doc reads (Michael, 2026-12-29): Early
+// Adopter is only for Atlas's first calendar year, so accounts made from
+// Jan 1, 2027 (Detroit) don't earn it. Players who already have it keep it.
+// firestore.rules blocks the same grant on the server.
+const SIGNUP_WINDOW_END_CAPS = { "early-adopter": "2027-01-01" };
+
+function cappedTrigger(patch, trigger) {
+  const cap = SIGNUP_WINDOW_END_CAPS[patch?.id];
+  if (!cap || trigger?.type !== "signup_window") return trigger;
+  return { ...trigger, end: trigger.end && trigger.end < cap ? trigger.end : cap };
+}
+
 export async function evaluateAchievements({ catalog, myBookings, events, fields, profile, US_STATES }) {
   const ctx = { ...buildContext({ myBookings, events, fields }), myBookings, events, fields, profile, US_STATES, today: localTodayStr() };
   const earned = [];
   for (const patch of catalog) {
     if (patch.active === false) continue; // a retired field patch stops unlocking
-    for (const trigger of patchTriggers(patch)) {
+    for (const rawTrigger of patchTriggers(patch)) {
+      const trigger = cappedTrigger(patch, rawTrigger);
       if (await triggerQualifies(trigger, ctx)) {
         earned.push(patch);
         break; // rules are OR'd

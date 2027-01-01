@@ -45,6 +45,24 @@ export function consentProblem({ choice, version, termsHash } = {}) {
 }
 export const consentIsCurrentIn = (d) => !!d && d.choice === "in" && d.version === CARD_CONSENT.version;
 
+// Parent or guardian consent for a child (legal review 2026-12-13): needed
+// before a child's profile goes public or gets a card photo. Same rule as
+// above: the words are in src/ChildConsent.jsx; change one = new version +
+// hash in both places.
+export const CHILD_CONSENT = { version: "2027-01-01.c1", sha256: "9a9f0ceba44f3c9f8a7e0b5e40730c789bc8ae15213661ab48c79fd7cb22764e" };
+export function childConsentProblem({ version, termsHash } = {}) {
+  if (version !== CHILD_CONSENT.version || termsHash !== CHILD_CONSENT.sha256) return "terms";
+  return null;
+}
+export const childConsentIsCurrent = (d) => !!d && d.choice === "in" && d.version === CHILD_CONSENT.version;
+// From this day (Detroit time) on, a child who is public without current
+// parent consent is made private by privatizeChildrenWithoutConsent.
+export const CHILD_CONSENT_DEADLINE = "2027-01-01";
+export function detroitDate(nowMs) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Detroit", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(nowMs));
+}
+export const childConsentDeadlinePassed = (nowMs) => detroitDate(nowMs) >= CHILD_CONSENT_DEADLINE;
+
 // Trading + card packs consent (2026-11-09) — a second, separate permission,
 // asked only of Legendary-and-up cards (influencers, ambassadors, founders).
 // The hash covers every term AND the "I understand" checkbox line; "in"

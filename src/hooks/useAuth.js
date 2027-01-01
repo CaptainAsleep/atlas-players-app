@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import {
   createUserWithEmailAndPassword,
-  deleteUser,
   EmailAuthProvider,
   GoogleAuthProvider,
   onAuthStateChanged,
   reauthenticateWithCredential,
+  reauthenticateWithPopup,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
@@ -14,8 +14,8 @@ import {
   updatePassword,
   updateProfile,
 } from "firebase/auth";
-import { collection, deleteDoc, doc, getDoc, getDocFromServer, getDocs, increment, onSnapshot, runTransaction, serverTimestamp, setDoc, updateDoc, writeBatch } from "firebase/firestore";
-import { deleteObject, getDownloadURL, ref, uploadBytes } from "firebase/storage";
+import { doc, getDoc, getDocFromServer, increment, onSnapshot, runTransaction, serverTimestamp, setDoc, updateDoc, writeBatch } from "firebase/firestore";
+import { getDownloadURL, ref, uploadBytes } from "firebase/storage";
 import { httpsCallable } from "firebase/functions";
 import { auth, db, functions, storage } from "../lib/firebase";
 import { offerCardPhoto } from "../lib/cardPhotoBus";
@@ -119,6 +119,14 @@ export function useAuth() {
       }
     }).catch(() => {}); // offline — skip; it re-runs on the next profile load
   }, [user, profile?.callsign]);
+
+  // Deactivated accounts (legal review 2026-12-13): signing in again is how
+  // a player comes back, so the first profile load with deactivatedAt set
+  // reactivates on the server (it clears the flag and unhides the profile).
+  useEffect(() => {
+    if (!user || !profile?.deactivatedAt) return;
+    httpsCallable(functions, "reactivateMyAccount")().catch((err) => console.error("reactivate failed:", err));
+  }, [user, !!profile?.deactivatedAt]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Picks up email verification completed outside the app (the player
   // clicked the link from the welcome email, possibly on a different
@@ -404,28 +412,28 @@ export function useAuth() {
   // rules already block deleting, and that's correct: a field owner's
   // proof someone signed shouldn't vanish because the player's account did.
   async function deleteAccount(currentPassword) {
-    if (!auth.currentUser?.email) return;
-    const credential = EmailAuthProvider.credential(auth.currentUser.email, currentPassword);
-    await reauthenticateWithCredential(auth.currentUser, credential);
-
-    const uid = auth.currentUser.uid;
-    const favSnap = await getDocs(collection(db, "users", uid, "favorites"));
-    await Promise.all(favSnap.docs.map((d) => deleteDoc(d.ref)));
-
-    try {
-      await deleteObject(ref(storage, `avatars/${uid}/profile.jpg`));
-    } catch {
-      // No avatar on file — nothing to clean up.
+    // Legal review 2026-12-13: deletion now runs on the server
+    // (deleteMyAccount), which also removes child profiles, team and friend
+    // links, card data and photos, then the sign-in. It needs a fresh
+    // sign-in: password accounts re-enter it, Google accounts confirm with
+    // Google, and sign-in-code accounts are asked to sign in again.
+    const u = auth.currentUser;
+    if (!u) return;
+    const providers = u.providerData.map((p) => p.providerId);
+    if (providers.includes("password") && currentPassword) {
+      await reauthenticateWithCredential(u, EmailAuthProvider.credential(u.email, currentPassword));
+    } else if (providers.includes("google.com")) {
+      await reauthenticateWithPopup(u, new GoogleAuthProvider());
     }
-    try {
-      await deleteObject(ref(storage, `avatars/${uid}/card-photo.jpg`));
-    } catch {
-      // No card photo on file.
-    }
+    await httpsCallable(functions, "deleteMyAccount")();
+    await firebaseSignOut(auth).catch(() => {});
+  }
 
-    await deleteDoc(doc(db, "users", uid));
-    await deleteDoc(doc(db, "publicProfiles", uid)).catch(() => {});
-    await deleteUser(auth.currentUser);
+  // Deactivate my account: hides the profile, makes child profiles private
+  // and signs out. Signing in again brings it back (see the effect above).
+  async function deactivateAccount() {
+    await httpsCallable(functions, "deactivateMyAccount")();
+    await firebaseSignOut(auth);
   }
 
   return {
@@ -444,6 +452,7 @@ export function useAuth() {
     setCardCrop,
     updateLanguage,
     deleteAccount,
+    deactivateAccount,
     acceptTerms,
     completeOnboarding,
     syncEmailVerification,
