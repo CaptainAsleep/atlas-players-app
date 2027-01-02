@@ -5,7 +5,7 @@
 // drop shows up on the ship without any work here.
 import { resolveLook } from "../theme";
 import { SKIN_IMAGES, camoBlobs, fieldCamoSvg } from "../SkinTexture";
-import { SKINS, skinById, isOnSale, bundleOffer, fmtSkinPrice } from "../skins";
+import { SKINS, skinById, isOnSale, bundleOffer, fmtSkinPrice } from "../skins.js";
 
 export const FREE_SHIP = { id: "white", name: "Atlas White", color: "#F4F1E8", trim: "#F4F1E8" };
 

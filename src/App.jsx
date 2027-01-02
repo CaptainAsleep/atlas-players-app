@@ -63,10 +63,10 @@ import { ChildConsentBox, giveChildConsent, useChildConsent } from "./ChildConse
 import { ThemeProvider, useTheme } from "./hooks/useTheme";
 // Paid skins (2026-11-09) — scope: project doc claude/atlas-skins-scope.md.
 import { MiniGamesTile, MiniGamesScreen, CallYourHitsScreen, GameSplash, gameProgress } from "./MiniGames";
-import { AppearanceScreen, SkinPreviewChrome, SkinPurchaseSheet, SkinAddonPanel, EventPerkCard, EMPTY_SKIN_PICK, skinPickRequest, SkinsLaunchAnnouncement } from "./Skins";
+import { AppearanceScreen, SkinPreviewChrome, SkinPurchaseSheet, SkinAddonPanel, EventPerkCard, EMPTY_SKIN_PICK, skinPickRequest, SkinsLaunchAnnouncement } from "./Skins.jsx";
 import SkinTexture, { SkinHeaderBand } from "./SkinTexture";
 import { useOwnedSkins, saveAppearance, setSkinDropAlerts, markAnnouncementSeen } from "./hooks/useSkins";
-import { lookName, isPaidSkin, eventPerkSkin } from "./skins";
+import { lookName, isPaidSkin, eventPerkSkin } from "./skins.js";
 import { isTestViewer } from "./testViewers";
 
 /* ---------- design tokens ---------- */
