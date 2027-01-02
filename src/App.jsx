@@ -10,7 +10,7 @@ import MarkerClusterGroup from "react-leaflet-cluster";
 import L from "leaflet";
 import QRCode from "qrcode";
 import { useFields } from "./hooks/useFields";
-import { useUpcomingEvents, useStoredEvents, useRequestEvents, useFieldPastEvents } from "./hooks/useEvents";
+import { useUpcomingEvents, useStoredEvents, useRequestEvents, useFieldPastEvents, useHostEvents } from "./hooks/useEvents";
 import { useAuth } from "./hooks/useAuth";
 import { useFavorites, useEventInterested } from "./hooks/useFavorites";
 import { usePatches } from "./hooks/usePatches";
@@ -48,7 +48,7 @@ import PhotoCropper from "./PhotoCropper";
 import { CardPhotoChooser, ReportPhotoButton } from "./CardPhotoFlow";
 import { isCardBeta, useCardBeta, parseCardToken, collectCardCode, useCardOwner, useDeckCount, MyCardScreen, DeckScreen, CardCollectedOverlay, CardViewer, CardPhotoPrompt, useCardsTotal, RankUpWatcher, CardConsentGate, TIER_STYLE, useCardConsent, useCardYearStats } from "./TradingCards";
 import { eventCloseMs, stateFromCity, parseFirstTime, timeZoneForState, wallClockToUtcMs, isDayOfPricing, currentPriceText, salesCutoffMs } from "./lib/eventClose";
-import { eventLinkList } from "./lib/eventLinks";
+import { eventLinkList, orderedLinks } from "./lib/eventLinks";
 import { GUARDIAN_NOTICE_TEXT, guardianAbsentNoticeText } from "./lib/waiverText";
 import { ScheduleSection, ScheduleCardLink } from "./EventSchedule";
 import { readYouthRules, childYouthStatus, youthRulesSummary } from "./lib/youthRules";
@@ -2974,7 +2974,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   venueSignature = null, signedVenueDependentIds = [], signAbsentAck,
   myBooking, myBookingLoading, whosGoing, whosGoingLoading, whosInterested, whosInterestedLoading, friendUids = [], bookEvent, cancelBooking, createBookingCheckout,
   fieldVouchers, redeemVoucher, teamTicketsSlot = null, venueField = null, embedded = false, onEquipLook = null, onPreviewPerk = null, restoreDraft = null,
-  followingHost = false, onToggleFollowHost = null }) {
+  followingHost = false, onToggleFollowHost = null, onOpenOrganizer = null }) {
   const { T, display, body, mono, theme, savedTheme } = useTheme();
   // embedded = shown beside the Schedule list on desktop.
   const isDesktop = useIsDesktop();
@@ -3969,7 +3969,23 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
           {(ev.hostName || eventLinkPills.length > 0 || (ev.isMajor && onToggleFollowHost)) && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Organizer</Eyebrow>
-              {ev.hostName && <div className="text-[14px] font-medium" style={{ ...body, color: T.ash }}>{ev.hostName}</div>}
+              {/* Organizer page (2027-01-01): a Major's organizer card opens it. */}
+              {ev.hostName && (ev.isMajor && ev.hostOwnerId && onOpenOrganizer ? (
+                <button onClick={onOpenOrganizer} className="w-full flex items-center gap-3 text-left">
+                  {ev.hostLogoUrl && (
+                    <div className="flex items-center justify-center flex-shrink-0" style={{ width: 36, height: 36, borderRadius: 8, background: "#002C48" }}>
+                      <img src={ev.hostLogoUrl} alt="" style={{ maxWidth: 28, maxHeight: 28, objectFit: "contain" }} />
+                    </div>
+                  )}
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[14px] font-medium truncate" style={{ ...body, color: T.ash }}>{ev.hostName}</div>
+                    <div className="text-[12px]" style={{ ...body, color: T.accent }}>See all their events</div>
+                  </div>
+                  <ChevronRight size={16} color={T.ashFaint} />
+                </button>
+              ) : (
+                <div className="text-[14px] font-medium" style={{ ...body, color: T.ash }}>{ev.hostName}</div>
+              ))}
               {eventLinkPills.length > 0 && (
                 <div className="flex flex-wrap gap-2 mt-2">
                   {eventLinkPills.map((l) => (
@@ -5607,6 +5623,218 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
   );
 }
 
+// ── Atlas Major organizer page (2027-01-01) ──
+// A Major is run by an organizer (the owner account in hostOwnerId), not a
+// field, so the organizer is what players save and follow. There is no
+// organizer doc players can read (owners docs are private), so the name,
+// logo and links come from the organizer's own events, where the Major app
+// copies them (hostName, hostLogoUrl, hostLinks). Upcoming events are the
+// app's live list; past ones come from useHostEvents.
+function OrganizerDetailScreen({ hostId, info, upcoming, past, loading, venues = [], onBack, onNavigate, onOpenEvent, onOpenField, favorited, onToggleFavorite, signedIn, following = false, onToggleFollow = null, embedded = false }) {
+  const { T, display, body, mono } = useTheme();
+  const isDesktop = useIsDesktop();
+  const roomy = useMedia(DESKTOP_SPLIT_QUERY);
+  const wide = embedded ? roomy : isDesktop;
+  const [showPastEvents, setShowPastEvents] = useState(false);
+  const [shareState, setShareState] = useState(null);
+  const name = info?.name || "Organizer";
+  const handleShare = async () => {
+    const url = hostId ? `https://playerapp.airsoftatlas.app/?organizer=${encodeURIComponent(hostId)}` : undefined;
+    const result = await shareContent(name, `${name} runs Atlas Major airsoft events.`, url);
+    if (result === "copied") {
+      setShareState("copied");
+      setTimeout(() => setShareState(null), 2000);
+    }
+  };
+  if (!hostId || (!loading && upcoming.length === 0 && past.length === 0 && !info?.name)) {
+    return (
+      <div className="h-full flex flex-col items-center justify-center" style={{ backgroundColor: T.void }}>
+        {loading ? (
+          <p className="text-[13px]" style={{ ...body, color: T.ashDim }}>Loading organizer…</p>
+        ) : (
+          <>
+            <p className="text-[13px] mb-3" style={{ ...body, color: T.ashDim }}>Organizer not found.</p>
+            <button onClick={onBack} className="px-4 py-2 text-[12px] font-semibold" style={{ ...body, border: `1px solid ${T.line}`, color: T.ash, borderRadius: T.rPill }}>Go back</button>
+          </>
+        )}
+        <BottomNav active="home" onNavigate={onNavigate} />
+      </div>
+    );
+  }
+  const links = info?.links || [];
+  const eventRow = (s, i, faded) => {
+    const price = faded ? null : eventPriceLabel(s, eventStateFor(s), null);
+    const where = s.venueName || s.fieldName;
+    return (
+      <button
+        key={s.id}
+        onClick={() => onOpenEvent(s)}
+        className="flex items-center gap-3 py-2.5 text-left w-full"
+        style={{ borderTop: i > 0 ? `1px solid ${T.line}` : "none", opacity: faded ? 0.65 : 1 }}
+      >
+        <div className="w-11 h-11 flex-shrink-0" style={{ ...heroStyle(s.imageUrl, s.id || s.title), borderRadius: 4 }} />
+        <div className="flex-1 min-w-0">
+          <div className="text-[13px] font-medium truncate" style={{ ...body, color: T.ash }}>{s.title}</div>
+          <div className="text-[11px] truncate" style={{ ...mono, color: T.ashFaint }}>
+            {formatDate(s.date, s.endDate)}{where ? ` · ${where}` : ""}
+          </div>
+        </div>
+        {price && <div className="text-[13px] font-semibold flex-shrink-0" style={{ ...mono, color: T.accent }}>{price}</div>}
+      </button>
+    );
+  };
+  const oUpcoming = (
+    <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+      <Eyebrow>Upcoming Events</Eyebrow>
+      {upcoming.length === 0 ? (
+        <p className="text-[12px]" style={{ ...body, color: T.ashFaint }}>
+          {name} has no upcoming events on Atlas right now.{signedIn && onToggleFollow && !following ? " Turn on new-event alerts to hear when they post one." : ""}
+        </p>
+      ) : (
+        <div className="flex flex-col">{upcoming.map((s, i) => eventRow(s, i, false))}</div>
+      )}
+    </div>
+  );
+  const oPast = (
+    <>
+      {past.length > 0 && (
+        <div style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd, overflow: "hidden" }}>
+          <button
+            onClick={() => setShowPastEvents(!showPastEvents)}
+            className="w-full p-4 flex items-center justify-between transition-transform duration-100 active:scale-[0.99]"
+          >
+            <span className="text-[12px] font-medium" style={{ ...body, color: T.ashFaint }}>Past Events ({past.length})</span>
+            <ChevronRight size={14} color={T.ashFaint} style={{ transform: showPastEvents ? "rotate(90deg)" : "none" }} />
+          </button>
+          {showPastEvents && (
+            <div className="px-4 pb-2" style={{ borderTop: `1px solid ${T.line}` }}>
+              {past.map((s, i) => eventRow(s, i, true))}
+            </div>
+          )}
+        </div>
+      )}
+      {past.length === 0 && loading && (
+        <p className="text-[12px] px-1" style={{ ...body, color: T.ashFaint }}>Loading past events…</p>
+      )}
+    </>
+  );
+  const oVenues = (
+    <>
+      {venues.length > 0 && (
+        <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+          <Eyebrow>Where They Play</Eyebrow>
+          <div className="flex flex-col">
+            {venues.map((v, i) => {
+              const inner = (
+                <>
+                  <MapPin size={15} color={T.ashDim} className="flex-shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[13px] font-medium truncate" style={{ ...body, color: T.ash }}>{v.name}</div>
+                    {v.place && <div className="text-[11px]" style={{ ...mono, color: T.ashFaint }}>{v.place}</div>}
+                  </div>
+                  {v.fieldId && <ChevronRight size={15} color={T.ashFaint} className="flex-shrink-0" />}
+                </>
+              );
+              const style = { borderTop: i > 0 ? `1px solid ${T.line}` : "none" };
+              return v.fieldId ? (
+                <button key={v.key} onClick={() => onOpenField(v.fieldId)} className="flex items-center gap-3 py-2.5 text-left w-full" style={style}>{inner}</button>
+              ) : (
+                <div key={v.key} className="flex items-center gap-3 py-2.5" style={style}>{inner}</div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </>
+  );
+  const oLinks = (
+    <>
+      {links.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {links.map((l) => (
+            <a
+              key={l.url}
+              href={l.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="w-full py-3 font-medium text-[13px] text-center"
+              style={{ ...body, border: `1px solid ${T.line}`, color: T.ash, borderRadius: T.rPill }}
+            >
+              {l.label}
+            </a>
+          ))}
+        </div>
+      )}
+    </>
+  );
+  const oFollow = signedIn && onToggleFollow ? (
+    <FollowAlertButton following={following} onToggle={onToggleFollow} name={name} />
+  ) : null;
+  const countLine = [
+    upcoming.length > 0 ? `${upcoming.length} upcoming` : null,
+    past.length > 0 ? `${past.length} past` : null,
+  ].filter(Boolean).join(" · ");
+  const roundBtn = { background: T.onImageFill, border: T.onImageBorder, backdropFilter: T.onImageBlur, WebkitBackdropFilter: T.onImageBlur, borderRadius: T.rPill, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" };
+  const oHero = (
+    <div className={wide ? "relative flex-shrink-0 overflow-hidden" : "h-52 relative"} style={{ ...heroStyle(null, hostId), ...(wide ? { height: 220, borderRadius: T.rHero } : {}) }}>
+      {!wide && <div className="absolute top-0 left-0 right-0 flex items-center justify-between px-5 pt-3">
+        <button onClick={onBack} aria-label="Back" className={`w-9 h-9 flex items-center justify-center ${embedded ? "invisible" : ""}`} style={roundBtn}>
+          <ChevronLeft color={T.ash} size={19} />
+        </button>
+        <div className="flex gap-2">
+          <button onClick={onToggleFavorite} aria-label={favorited ? "Remove from favorites" : "Save to favorites"} aria-pressed={!!favorited} className="w-9 h-9 flex items-center justify-center transition-transform duration-100 active:scale-90" style={roundBtn}>
+            <Heart size={17} color={favorited ? T.alert : T.ash} fill={favorited ? T.alert : "none"} />
+          </button>
+          <button onClick={handleShare} aria-label="Share" className="w-9 h-9 flex items-center justify-center transition-transform duration-100 active:scale-90" style={roundBtn}>
+            {shareState === "copied" ? <Check size={17} color={T.good} /> : <Share2 size={16} color={T.ash} />}
+          </button>
+        </div>
+      </div>}
+      <div className="absolute bottom-4 left-5 right-5 flex items-end gap-3 pointer-events-none">
+        <div className="flex items-center justify-center flex-shrink-0" style={{ width: 64, height: 64, borderRadius: 12, background: "#002C48", boxShadow: "0 2px 8px rgba(0,0,0,0.25)" }}>
+          {info?.logoUrl
+            ? <img src={info.logoUrl} alt="" style={{ maxWidth: 52, maxHeight: 52, objectFit: "contain" }} />
+            : <Flag size={24} color="rgba(255,255,255,0.75)" />}
+        </div>
+        <div className="min-w-0">
+          <div className="flex gap-2 mb-1.5"><Tag>ATLAS MAJOR</Tag></div>
+          <div className="text-[24px] font-semibold truncate" style={{ ...display, color: "#FFFFFF", textShadow: "0 1px 4px rgba(0,0,0,0.65)", WebkitTextStroke: "0.4px rgba(0,0,0,0.35)" }}>{name}</div>
+          {countLine && <div className="text-[11px]" style={{ ...mono, color: "rgba(255,255,255,0.8)", textShadow: "0 1px 3px rgba(0,0,0,0.6)" }}>{countLine.toUpperCase()} EVENTS</div>}
+        </div>
+      </div>
+    </div>
+  );
+  if (wide) {
+    return (
+      <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+        <DeskTopBar onBack={embedded ? null : onBack} backLabel="Back" favorited={favorited} onToggleFavorite={onToggleFavorite} onShare={handleShare} shareState={shareState} title={embedded ? null : name} />
+        <div className="flex-1 min-h-0 overflow-y-auto px-7 pb-8">
+          {oHero}
+          <div className="flex items-start gap-4 mt-4">
+            <div className="flex-1 min-w-0 flex flex-col gap-4">{oFollow}{oUpcoming}{oPast}</div>
+            <div className="flex-shrink-0 flex flex-col gap-4" style={{ width: "clamp(280px, 34%, 420px)" }}>{oVenues}{oLinks}</div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+      <div className="flex-1 overflow-y-auto pb-24">
+        {oHero}
+        <div className="px-5 mt-4 flex flex-col gap-3">
+          {oFollow}
+          {oUpcoming}
+          {oPast}
+          {oVenues}
+          {oLinks}
+        </div>
+      </div>
+      <BottomNav active="home" onNavigate={onNavigate} />
+    </div>
+  );
+}
+
 // ── Follow alerts (2027-01-01) ──
 // A player follows a field or an Atlas Major organizer and hears when it
 // lists new events: a row on the Alerts screen, plus an email unless they
@@ -5659,7 +5887,7 @@ function alertAgo(ms) {
   return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric" });
 }
 
-function NotificationsScreen({ onBack, notifications, loading, markAllRead, dismiss, follows, followsLoading, setFollowing, setFollowEmail, onOpenEvent, onOpenField, emailVerified, onOpenVerify }) {
+function NotificationsScreen({ onBack, notifications, loading, markAllRead, dismiss, follows, followsLoading, setFollowing, setFollowEmail, onOpenEvent, onOpenField, onOpenOrganizer = null, emailVerified, onOpenVerify }) {
   const { T, display, body, mono } = useTheme();
   // Rows that were new when the screen opened keep their dot while it's
   // open; everything is marked read once the list has loaded.
@@ -5725,7 +5953,10 @@ function NotificationsScreen({ onBack, notifications, loading, markAllRead, dism
                   {count > Math.min(5, events.length) && n.type === "field" && (
                     <button onClick={() => onOpenField(n.refId)} className="pt-2 text-left text-[12px] font-semibold" style={{ ...body, color: T.accent }}>See all {count} on the field's page</button>
                   )}
-                  {count > Math.min(5, events.length) && n.type !== "field" && (
+                  {count > Math.min(5, events.length) && n.type === "major" && onOpenOrganizer && (
+                    <button onClick={() => onOpenOrganizer(n.refId)} className="pt-2 text-left text-[12px] font-semibold" style={{ ...body, color: T.accent }}>See all {count} on the organizer's page</button>
+                  )}
+                  {count > Math.min(5, events.length) && n.type !== "field" && !(n.type === "major" && onOpenOrganizer) && (
                     <div className="pt-2 text-[12px]" style={{ ...body, color: T.ashDim }}>And {count - Math.min(5, events.length)} more on Explore</div>
                   )}
                 </div>
@@ -5748,7 +5979,7 @@ function NotificationsScreen({ onBack, notifications, loading, markAllRead, dism
             <div style={card}>
               {sortedFollows.map((f, idx) => (
                 <div key={f.id} className={`p-3.5 flex items-center gap-3 ${idx ? "border-t" : ""}`} style={{ borderColor: T.line }}>
-                  <button onClick={() => f.type === "field" && onOpenField(f.refId)} className="flex-1 min-w-0 text-left" disabled={f.type !== "field"}>
+                  <button onClick={() => (f.type === "field" ? onOpenField(f.refId) : f.type === "major" && onOpenOrganizer ? onOpenOrganizer(f.refId) : null)} className="flex-1 min-w-0 text-left" disabled={!(f.type === "field" || (f.type === "major" && onOpenOrganizer))}>
                     <div className="text-[14px] font-semibold truncate" style={{ ...display, color: T.ash }}>{f.name || (f.type === "field" ? "A field" : "An organizer")}</div>
                     <div className="text-[11px]" style={{ ...mono, color: T.ashFaint }}>{f.type === "field" ? "FIELD" : "ATLAS MAJOR ORGANIZER"}</div>
                   </button>
@@ -5770,7 +6001,7 @@ function NotificationsScreen({ onBack, notifications, loading, markAllRead, dism
   );
 }
 
-function FavoritesScreen({ onNavigate, favorites, favoritesLoading, fields, onOpenField, onSelect = null, selectedId = null }) {
+function FavoritesScreen({ onNavigate, favorites, favoritesLoading, fields, onOpenField, onSelect = null, selectedId = null, savedOrganizers = [], onOpenOrganizer = null }) {
   const { T, display, body, mono } = useTheme();
   const savedFieldIds = favorites.filter((f) => f.type === "field").map((f) => f.refId);
   const savedFields = fields.filter((f) => savedFieldIds.includes(f.id));
@@ -5809,6 +6040,39 @@ function FavoritesScreen({ onNavigate, favorites, favoritesLoading, fields, onOp
                     <ChevronRight size={16} color={T.ashFaint} />
                   </button>
                 ))}
+              </div>
+            )}
+            {/* Saved organizers (2027-01-01): Atlas Major organizers. */}
+            {(savedOrganizers.length > 0 || onOpenOrganizer) && (
+              <div className="mt-7">
+                <Eyebrow>Saved Organizers</Eyebrow>
+                {savedOrganizers.length === 0 ? (
+                  <p className="text-[13px]" style={{ ...body, color: T.ashFaint }}>
+                    No organizers saved yet. Open an Atlas Major, tap the organizer, then tap the heart.
+                  </p>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    {savedOrganizers.map((o) => (
+                      <button
+                        key={o.id}
+                        onClick={() => onOpenOrganizer && onOpenOrganizer(o.id)}
+                        className="p-3 flex items-center gap-3 text-left"
+                        style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}
+                      >
+                        <div className="w-14 h-14 flex items-center justify-center flex-shrink-0" style={{ background: "#002C48", borderRadius: 4 }}>
+                          {o.logoUrl ? <img src={o.logoUrl} alt="" style={{ maxWidth: 44, maxHeight: 44, objectFit: "contain" }} /> : <Flag size={20} color="rgba(255,255,255,0.75)" />}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="text-[14px] font-semibold truncate" style={{ ...display, color: T.ash }}>{o.name || "An organizer"}</div>
+                          <div className="text-[12px]" style={{ ...body, color: T.ashFaint }}>
+                            {o.upcomingCount > 0 ? `${o.upcomingCount} upcoming ${o.upcomingCount === 1 ? "event" : "events"}` : "Atlas Major organizer"}
+                          </div>
+                        </div>
+                        <ChevronRight size={16} color={T.ashFaint} />
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </>
@@ -12870,14 +13134,14 @@ function NewQuestionsPrompt({ ev, count, onAnswer, onLater }) {
 // another player's deck) are dropped, along with anything after them.
 const NAV_KEY = "atlas-nav-v1";
 const NAV_MAX_AGE_MS = 12 * 60 * 60 * 1000;
-const NAV_RESTORABLE = new Set(["home", "favorites", "schedule", "inbox", "profile", "event", "field", "team", "player", "settings", "account", "appearance", "childProfiles", "patches", "myCard", "activeAchievements", "yearInReview", "miniGames", "notifications"]);
+const NAV_RESTORABLE = new Set(["home", "favorites", "schedule", "inbox", "profile", "event", "field", "organizer", "team", "player", "settings", "account", "appearance", "childProfiles", "patches", "myCard", "activeAchievements", "yearInReview", "miniGames", "notifications"]);
 function readSavedNav() {
   try {
     const raw = sessionStorage.getItem(NAV_KEY);
     if (!raw) return null;
     const s = JSON.parse(raw);
     if (!s || typeof s !== "object" || !Array.isArray(s.stack) || !(Date.now() - (s.at || 0) < NAV_MAX_AGE_MS)) return null;
-    const needs = { event: s.activeEventId, field: s.activeFieldId, team: s.activeTeamId, player: s.activePlayerId };
+    const needs = { event: s.activeEventId, field: s.activeFieldId, organizer: s.activeHostId, team: s.activeTeamId, player: s.activePlayerId };
     const stack = [];
     for (const name of s.stack) {
       if (typeof name !== "string" || !NAV_RESTORABLE.has(name)) break;
@@ -12888,7 +13152,7 @@ function readSavedNav() {
     const str = (v) => (typeof v === "string" && v ? v : null);
     return {
       stack,
-      activeEventId: str(s.activeEventId), activeFieldId: str(s.activeFieldId), activeTeamId: str(s.activeTeamId), activePlayerId: str(s.activePlayerId),
+      activeEventId: str(s.activeEventId), activeFieldId: str(s.activeFieldId), activeHostId: str(s.activeHostId), activeTeamId: str(s.activeTeamId), activePlayerId: str(s.activePlayerId),
       scheduleTab: str(s.scheduleTab), socialTab: str(s.socialTab),
       homeActiveCat: str(s.homeActiveCat), homeViewMode: str(s.homeViewMode), homeSearch: typeof s.homeSearch === "string" ? s.homeSearch.slice(0, 100) : "",
     };
@@ -13072,6 +13336,9 @@ function AppShell() {
   // (those gates render ahead of any screen check, so this just waits
   // quietly behind them rather than needing a separate redirect effect).
   const [fieldDeepLinkId] = useState(() => new URLSearchParams(window.location.search).get("field"));
+  // ?organizer=<hostOwnerId> (2027-01-01): an Atlas Major organizer's page,
+  // from its Share button. Same wait-behind-the-gates behavior as ?field=.
+  const [organizerDeepLinkRaw] = useState(() => new URLSearchParams(window.location.search).get("organizer"));
 
   // Child-profile hand-over link (?graduate=<token>, Child Patches +
   // Graduation 2026-10-27). Kept like the referral code so it survives
@@ -13137,13 +13404,16 @@ function AppShell() {
   // A plain ?event=<id> (no team) opens that event's page — used by the
   // Team Bookings "a ticket is waiting for you" email (2026-11-05).
   const soloEventDeepLinkId = !fieldDeepLinkId && !teamDeepLinkId ? eventDeepLinkId : null;
+  const organizerDeepLinkId = !fieldDeepLinkId && !teamDeepLinkId && !eventDeepLinkId && typeof organizerDeepLinkRaw === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(organizerDeepLinkRaw) ? organizerDeepLinkRaw : null;
   // Where the player was before a reload; ignored when the URL is a link.
-  const [savedNav] = useState(() => (fieldDeepLinkId || teamDeepLinkId || eventDeepLinkId || reviewDeepLink ? null : readSavedNav()));
-  const [stack, setStack] = useState(() => (fieldDeepLinkId ? ["home", "field"] : teamDeepLinkId ? ["home", "team"] : soloEventDeepLinkId ? ["home", "event"] : reviewDeepLink ? ["home", "yearInReview"] : savedNav ? savedNav.stack : ["home"]));
+  const [savedNav] = useState(() => (fieldDeepLinkId || teamDeepLinkId || eventDeepLinkId || organizerDeepLinkId || reviewDeepLink ? null : readSavedNav()));
+  const [stack, setStack] = useState(() => (fieldDeepLinkId ? ["home", "field"] : teamDeepLinkId ? ["home", "team"] : soloEventDeepLinkId ? ["home", "event"] : organizerDeepLinkId ? ["home", "organizer"] : reviewDeepLink ? ["home", "yearInReview"] : savedNav ? savedNav.stack : ["home"]));
   const previewFrom = useRef(null); // where a perk preview started
   const eventDraft = useRef(null); // a half-filled ticket to hand back to the event page
   const [activeEventId, setActiveEventId] = useState(() => soloEventDeepLinkId || savedNav?.activeEventId || null);
   const [activeFieldId, setActiveFieldId] = useState(() => fieldDeepLinkId || savedNav?.activeFieldId || null);
+  // The Atlas Major organizer page's organizer: an owner uid (hostOwnerId).
+  const [activeHostId, setActiveHostId] = useState(() => organizerDeepLinkId || savedNav?.activeHostId || null);
   const [activeTeamId, setActiveTeamId] = useState(() => (!fieldDeepLinkId && teamDeepLinkId) || savedNav?.activeTeamId || null);
   const [activePlayerId, setActivePlayerId] = useState(() => savedNav?.activePlayerId || null);
   const screen = stack[stack.length - 1];
@@ -13183,11 +13453,11 @@ function AppShell() {
   useEffect(() => {
     try {
       sessionStorage.setItem(NAV_KEY, JSON.stringify({
-        at: Date.now(), stack, activeEventId, activeFieldId, activeTeamId, activePlayerId,
+        at: Date.now(), stack, activeEventId, activeFieldId, activeHostId, activeTeamId, activePlayerId,
         scheduleTab, socialTab, homeActiveCat, homeViewMode, homeSearch,
       }));
     } catch { /* storage off (private mode): a reload just starts on Explore */ }
-  }, [stack, activeEventId, activeFieldId, activeTeamId, activePlayerId, scheduleTab, socialTab, homeActiveCat, homeViewMode, homeSearch]);
+  }, [stack, activeEventId, activeFieldId, activeHostId, activeTeamId, activePlayerId, scheduleTab, socialTab, homeActiveCat, homeViewMode, homeSearch]);
 
   // Android hardware/gesture back button support. Navigation here is pure
   // React state (the `stack` above), so the browser had no history entries
@@ -13619,6 +13889,69 @@ function AppShell() {
         .filter((e) => isTestViewer(user?.uid) || e.testEvent !== true)
     : [];
 
+  // Atlas Major organizer page (2027-01-01). Upcoming from the live list
+  // (already filtered for test events and price flags); past read on demand.
+  const onOrganizerScreen = screen === "organizer";
+  // Read once per organizer; kept while the player opens one of its events
+  // and comes back.
+  const hostPast = useHostEvents(activeHostId);
+  const organizerData = useMemo(() => {
+    if (!onOrganizerScreen || !activeHostId) return null;
+    const today = localDateStr();
+    const mine = (e) => e.isMajor === true && e.hostOwnerId === activeHostId && !e.canceled;
+    const upcoming = events.filter((e) => mine(e) && (e.endDate || e.date) >= today).sort((a, b) => a.date.localeCompare(b.date));
+    const past = hostPast.events
+      .filter((e) => mine(e) && (e.endDate || e.date) < today)
+      .filter((e) => isTestViewer(user?.uid) || e.testEvent !== true);
+    // Newest copy of the organizer's name/logo/links wins: the next upcoming
+    // event, else the most recent past one (the Major app updates links on
+    // upcoming events only).
+    const ordered = [...upcoming, ...past];
+    const fav = favorites.find((f) => f.type === "major" && f.refId === activeHostId);
+    const withName = ordered.find((e) => e.hostName);
+    const withLogo = ordered.find((e) => e.hostLogoUrl);
+    const linkSource = ordered.find((e) => e.hostLinks) || null;
+    const venueMap = new Map();
+    for (const e of ordered) {
+      const vname = e.venueName || e.fieldName;
+      if (!vname) continue;
+      const key = e.venueFieldId || `${vname}|${e.venueCity || ""}|${e.venueState || ""}`;
+      if (venueMap.has(key)) continue;
+      const linkedField = e.venueLinked === true && e.venueFieldId ? fields.find((f) => f.id === e.venueFieldId && f.status !== "delisted") : null;
+      venueMap.set(key, { key, name: vname, place: [e.venueCity, e.venueState].filter(Boolean).join(", "), fieldId: linkedField ? linkedField.id : null });
+    }
+    return {
+      upcoming,
+      past,
+      venues: [...venueMap.values()].slice(0, 8),
+      info: {
+        name: withName?.hostName || fav?.name || null,
+        logoUrl: withLogo?.hostLogoUrl || fav?.logoUrl || null,
+        links: linkSource ? orderedLinks(linkSource.hostLinks).map((l) => ({ label: l.label, url: l.url })) : [],
+      },
+      isTest: ordered.length > 0 && ordered.every((e) => e.testEvent === true),
+    };
+  }, [onOrganizerScreen, activeHostId, events, hostPast.events, favorites, fields, user?.uid]);
+  // Favorites' Saved Organizers: name/logo from their live events when there
+  // are any, else what was stored on the favorite when it was saved.
+  const savedOrganizers = useMemo(() => {
+    if (screen !== "favorites") return [];
+    const today = localDateStr();
+    return favorites
+      .filter((f) => f.type === "major" && f.refId)
+      .map((f) => {
+        const theirs = events.filter((e) => e.isMajor === true && e.hostOwnerId === f.refId && !e.canceled && (e.endDate || e.date) >= today);
+        const latest = theirs.find((e) => e.hostName);
+        return {
+          id: f.refId,
+          name: latest?.hostName || f.name || null,
+          logoUrl: theirs.find((e) => e.hostLogoUrl)?.hostLogoUrl || f.logoUrl || null,
+          upcomingCount: theirs.length,
+        };
+      })
+      .sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+  }, [screen, favorites, events]);
+
   const openEvent = (ev) => {
     eventDraft.current = null;
     setActiveEventId(ev.id);
@@ -13628,6 +13961,11 @@ function AppShell() {
   const openField = (fieldOrId) => {
     setActiveFieldId(typeof fieldOrId === "string" ? fieldOrId : fieldOrId?.id || activeEvent?.fieldId);
     push("field");
+  };
+  const openOrganizer = (hostOwnerId) => {
+    if (!hostOwnerId) return;
+    setActiveHostId(hostOwnerId);
+    push("organizer");
   };
   const openAccount = () => push("account");
   const openChildProfiles = () => push("childProfiles");
@@ -13786,6 +14124,7 @@ function AppShell() {
         onToggleFavorite={() => toggleFavorite("event", activeEvent.id)}
         followingHost={activeEvent.isMajor && activeEvent.hostOwnerId ? !!followOf("major", activeEvent.hostOwnerId) : false}
         onToggleFollowHost={user && activeEvent.isMajor && activeEvent.hostOwnerId && activeEvent.testEvent !== true ? (on) => setFollowing("major", activeEvent.hostOwnerId, on, activeEvent.hostName) : null}
+        onOpenOrganizer={activeEvent.isMajor && activeEvent.hostOwnerId ? () => openOrganizer(activeEvent.hostOwnerId) : null}
         user={user}
         profile={profile}
         signature={signature}
@@ -13943,11 +14282,33 @@ function AppShell() {
     );
   } else if (screen === "field") {
     content = fieldEl(false);
+  } else if (screen === "organizer") {
+    const od = organizerData;
+    const hostName = od?.info?.name || "this organizer";
+    content = (
+      <OrganizerDetailScreen
+        hostId={activeHostId}
+        info={od?.info || null}
+        upcoming={od?.upcoming || []}
+        past={od?.past || []}
+        venues={od?.venues || []}
+        loading={hostPast.loading || eventsLoading}
+        onBack={pop}
+        onNavigate={goTab}
+        onOpenEvent={openEvent}
+        onOpenField={openField}
+        favorited={activeHostId ? isFavorited("major", activeHostId) : false}
+        onToggleFavorite={() => activeHostId && toggleFavorite("major", activeHostId, { name: od?.info?.name || null, logoUrl: od?.info?.logoUrl || null })}
+        signedIn={!!user}
+        following={activeHostId ? !!followOf("major", activeHostId) : false}
+        onToggleFollow={user && activeHostId && !od?.isTest ? (on) => setFollowing("major", activeHostId, on, hostName) : null}
+      />
+    );
   } else if (screen === "favorites" && isDesktop) {
     const picked = deskFavFields.find((f) => f.id === activeFieldId);
     content = (
       <DeskSplit
-        list={<FavoritesScreen onNavigate={goTab} favorites={favorites} favoritesLoading={favoritesLoading} fields={fields} onOpenField={openField} onSelect={(f) => setActiveFieldId(f.id)} selectedId={activeFieldId} />}
+        list={<FavoritesScreen onNavigate={goTab} favorites={favorites} favoritesLoading={favoritesLoading} fields={fields} onOpenField={openField} onSelect={(f) => setActiveFieldId(f.id)} selectedId={activeFieldId} savedOrganizers={savedOrganizers} onOpenOrganizer={openOrganizer} />}
         detailKey={activeFieldId}
         detail={picked ? fieldEl(true) : null}
         empty={favoritesLoading ? "" : "Save a field and it opens here."}
@@ -13973,6 +14334,8 @@ function AppShell() {
         favoritesLoading={favoritesLoading}
         fields={fields}
         onOpenField={openField}
+        savedOrganizers={savedOrganizers}
+        onOpenOrganizer={openOrganizer}
       />
     );
   } else if (screen === "schedule") {
@@ -14146,6 +14509,7 @@ function AppShell() {
         setFollowEmail={setFollowEmail}
         onOpenEvent={openEvent}
         onOpenField={openField}
+        onOpenOrganizer={openOrganizer}
         emailVerified={!!(user?.emailVerified || profile?.verified)}
         onOpenVerify={() => openSettings(true)}
       />
@@ -14242,7 +14606,7 @@ function AppShell() {
           onOpenNextGame={() => { setActiveFieldId(null); setActiveEventId(railNextGame.id); setScheduleTab("booked"); goTab("schedule"); }}
         />
       )}
-      <div key={splitScreen ? screen : `${screen}:${activeEventId}:${activeFieldId}:${activeTeamId}:${activePlayerId}`} className="flex-1 min-h-0 min-w-0 relative screen-transition desk-content">
+      <div key={splitScreen ? screen : `${screen}:${activeEventId}:${activeFieldId}:${activeHostId}:${activeTeamId}:${activePlayerId}`} className="flex-1 min-h-0 min-w-0 relative screen-transition desk-content">
         {content}
       </div>
       {user && profile && !installGate && (

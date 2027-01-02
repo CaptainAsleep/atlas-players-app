@@ -35,15 +35,18 @@ export function useFavorites(uid, profile) {
 
   const isFavorited = (type, refId) => favorites.some((f) => f.type === type && f.refId === refId);
 
-  async function toggleFavorite(type, refId) {
-    if (!uid) return;
+  // extra: display copy kept on the favorite itself, e.g. an organizer's
+  // name and logo (type "major", refId = the organizer's hostOwnerId,
+  // 2027-01-01), so Favorites can show it without reading their events.
+  async function toggleFavorite(type, refId, extra = null) {
+    if (!uid || !refId) return;
     const favId = `${type}-${refId}`;
     const ref = doc(db, "users", uid, "favorites", favId);
     const wasFavorited = isFavorited(type, refId);
     if (wasFavorited) {
       await deleteDoc(ref);
     } else {
-      await setDoc(ref, { type, refId, savedAt: serverTimestamp() });
+      await setDoc(ref, { type, refId, ...(extra && typeof extra === "object" ? extra : {}), savedAt: serverTimestamp() });
     }
     // Client-side counter, not a Cloud Function — honest real number, but
     // can very rarely drift by one if a write fails mid-flight (e.g. a
