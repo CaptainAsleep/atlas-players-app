@@ -3,7 +3,7 @@ import { ChevronLeft, Check, Eye, X, Lock, ExternalLink, Bell, BellOff } from "l
 import { useTheme } from "./hooks/useTheme";
 import { resolveLook, SKIN_FONT_URLS } from "./theme";
 import SkinTexture, { withAlpha } from "./SkinTexture";
-import { FREE_LOOKS, SKINS, COLLECTIONS, skinById, isOnSale, bundleOffer, eventPerkSkin, fmtSkinPrice } from "./skins";
+import { FREE_LOOKS, SKINS, COLLECTIONS, skinById, isOnSale, bundleOffer, eventPerkSkin, fmtSkinPrice } from "./skins.js";
 import { startSkinCheckout } from "./hooks/useSkins";
 
 // Paid skins (2026-11-09). Scope: project doc claude/atlas-skins-scope.md.

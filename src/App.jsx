@@ -3,7 +3,7 @@ import {
   Compass, Heart, Calendar, Inbox, User, ChevronLeft, Share2, Users, Shield,
   Search, SlidersHorizontal, MapPin, Star, Check, Plus, Crosshair,
   ArrowRight, ChevronRight, LogOut, MessageCircle, Ticket, Radio, Camera, Phone, BadgeCheck, FileSignature, RefreshCw, Maximize2, X, TreePine, ChevronsUp, Home, Trophy, Zap, Target, Flag, Rocket, Medal, Flame,
-  Settings, ScanLine, UserPlus, Copy, Lock, Mail, Globe, Palette, AlertTriangle, ExternalLink, CalendarDays, MoreHorizontal
+  Settings, ScanLine, UserPlus, Copy, Lock, Mail, Globe, Palette, AlertTriangle, ExternalLink, CalendarDays, MoreHorizontal, Bell
 } from "lucide-react";
 import { MapContainer, TileLayer, Marker, Popup, useMap } from "react-leaflet";
 import MarkerClusterGroup from "react-leaflet-cluster";
@@ -20,6 +20,7 @@ import { usePublicProfile, usePlayerSearch, useProfilesByIds, PLAYER_SEARCH_MIN 
 import { useCreatorTag } from "./hooks/useCreatorTag";
 import { useFriends, useIncomingRequests, useOutgoingRequestUids, useFriendActions } from "./hooks/useFriends";
 import { useFeed } from "./hooks/useFeed";
+import { useFollows, useNotifications } from "./hooks/useFollows";
 import { ReactionIcon, REACTION_KINDS, REACTION_LABELS } from "./ReactionIcons";
 import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY, EULA, TERMS_CHANGES_2027 } from "./legalText";
 import { TicketCard, questionDomId } from "./TicketCheckout";
@@ -62,10 +63,10 @@ import { ChildConsentBox, giveChildConsent, useChildConsent } from "./ChildConse
 import { ThemeProvider, useTheme } from "./hooks/useTheme";
 // Paid skins (2026-11-09) — scope: project doc claude/atlas-skins-scope.md.
 import { MiniGamesTile, MiniGamesScreen, CallYourHitsScreen, GameSplash, gameProgress } from "./MiniGames";
-import { AppearanceScreen, SkinPreviewChrome, SkinPurchaseSheet, SkinAddonPanel, EventPerkCard, EMPTY_SKIN_PICK, skinPickRequest, SkinsLaunchAnnouncement } from "./Skins";
+import { AppearanceScreen, SkinPreviewChrome, SkinPurchaseSheet, SkinAddonPanel, EventPerkCard, EMPTY_SKIN_PICK, skinPickRequest, SkinsLaunchAnnouncement } from "./Skins.jsx";
 import SkinTexture, { SkinHeaderBand } from "./SkinTexture";
 import { useOwnedSkins, saveAppearance, setSkinDropAlerts, markAnnouncementSeen } from "./hooks/useSkins";
-import { lookName, isPaidSkin, eventPerkSkin } from "./skins";
+import { lookName, isPaidSkin, eventPerkSkin } from "./skins.js";
 import { isTestViewer } from "./testViewers";
 
 /* ---------- design tokens ---------- */
@@ -550,6 +551,8 @@ function Eyebrow({ children }) {
 // requests (Officer Team Invites, 2026-10-27). Provided in AppShell, so the
 // many BottomNav call sites don't each need a new prop.
 const SocialBadgeContext = React.createContext(0);
+// Unread follow alerts (2027-01-01), for the desktop rail's Alerts row.
+const AlertsBadgeContext = React.createContext(0);
 
 // ── Desktop shell (2026-12-27, project doc claude/atlas-desktop-ui-scope.md) ──
 // 1024px and up: the bottom nav becomes a left rail, matching the Owners and
@@ -663,11 +666,13 @@ function DeskSplit({ list, detail, detailKey, empty, onEmptyAction }) {
 function SideRail({ active, onNavigate, nextGame, nextGameImage, onOpenNextGame }) {
   const { T, display, body } = useTheme();
   const socialBadge = React.useContext(SocialBadgeContext);
+  const alertsBadge = React.useContext(AlertsBadgeContext);
   const tabs = [
     { key: "home", label: "Explore", icon: Compass },
     { key: "favorites", label: "Favorites", icon: Heart },
     { key: "schedule", label: "Schedule", icon: Calendar },
     { key: "inbox", label: "Social", icon: Users },
+    { key: "notifications", label: "Alerts", icon: Bell },
     { key: "profile", label: "Profile", icon: User },
     { key: "settings", label: "Settings", icon: Settings },
   ];
@@ -687,6 +692,9 @@ function SideRail({ active, onNavigate, nextGame, nextGameImage, onOpenNextGame 
             <span className="flex-1">{t.label}</span>
             {t.key === "inbox" && socialBadge > 0 && (
               <span aria-label={`${socialBadge} new`} className="flex items-center justify-center text-[11px] font-bold" style={{ minWidth: 20, height: 20, padding: "0 6px", borderRadius: 999, background: T.alert, color: T.inverse }}>{socialBadge > 9 ? "9+" : socialBadge}</span>
+            )}
+            {t.key === "notifications" && alertsBadge > 0 && (
+              <span aria-label={`${alertsBadge} new`} className="flex items-center justify-center text-[11px] font-bold" style={{ minWidth: 20, height: 20, padding: "0 6px", borderRadius: 999, background: T.alert, color: T.inverse }}>{alertsBadge > 9 ? "9+" : alertsBadge}</span>
             )}
           </button>
         );
@@ -1709,7 +1717,7 @@ function formatCheckedInTime(ts) {
 }
 
 function HomeScreen({
-  onOpenEvent, onNavigate, events, eventsLoading, fields, profile, onOpenField, favorites, user, myBookings, onOpenYearInReview,
+  onOpenEvent, onNavigate, events, eventsLoading, fields, profile, onOpenField, favorites, user, myBookings, onOpenYearInReview, unreadAlerts = 0, onOpenNotifications = null,
   // Team Bookings (2026-11-05): "a ticket is waiting for you" countdown card.
   ticketOffersSlot = null,
   // Filter/view state below is owned by AppShell, not local to this screen
@@ -2082,6 +2090,15 @@ function HomeScreen({
           <div className="text-[12px]" style={{ ...body, color: T.ashDim }}>{timeBasedGreeting()},</div>
           <div className="text-[20px] font-semibold" style={{ ...display, color: T.ash }}>{profile?.callsign || "Player"}</div>
         </div>
+        <div className="flex items-center gap-3">
+        {onOpenNotifications && (
+          <button onClick={onOpenNotifications} aria-label={unreadAlerts > 0 ? `Alerts, ${unreadAlerts} new` : "Alerts"} className="relative w-10 h-10 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: 999 }}>
+            <Bell size={18} color={T.ash} />
+            {unreadAlerts > 0 && (
+              <span className="absolute flex items-center justify-center text-[10px] font-bold" style={{ top: -3, right: -3, minWidth: 18, height: 18, padding: "0 5px", borderRadius: 999, background: T.alert, color: T.inverse }}>{unreadAlerts > 9 ? "9+" : unreadAlerts}</span>
+            )}
+          </button>
+        )}
         <button onClick={() => onNavigate("profile")}>
           {profile?.avatarUrl ? (
             <div
@@ -2097,6 +2114,7 @@ function HomeScreen({
             </div>
           )}
         </button>
+        </div>
       </div>
     </>
   );
@@ -2955,7 +2973,8 @@ function ImageViewer({ src, alt = "", onClose, children = null }) {
 function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favorited, onToggleFavorite, user, profile, signature, signWaiver, dependents = [], signedDependentIds = [], signedAbsentDependentIds = [],
   venueSignature = null, signedVenueDependentIds = [], signAbsentAck,
   myBooking, myBookingLoading, whosGoing, whosGoingLoading, whosInterested, whosInterestedLoading, friendUids = [], bookEvent, cancelBooking, createBookingCheckout,
-  fieldVouchers, redeemVoucher, teamTicketsSlot = null, venueField = null, embedded = false, onEquipLook = null, onPreviewPerk = null, restoreDraft = null }) {
+  fieldVouchers, redeemVoucher, teamTicketsSlot = null, venueField = null, embedded = false, onEquipLook = null, onPreviewPerk = null, restoreDraft = null,
+  followingHost = false, onToggleFollowHost = null }) {
   const { T, display, body, mono, theme, savedTheme } = useTheme();
   // embedded = shown beside the Schedule list on desktop.
   const isDesktop = useIsDesktop();
@@ -3947,7 +3966,7 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
   );
   const eOrganizer = (
     <>
-          {(ev.hostName || eventLinkPills.length > 0) && (
+          {(ev.hostName || eventLinkPills.length > 0 || (ev.isMajor && onToggleFollowHost)) && (
             <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
               <Eyebrow>Organizer</Eyebrow>
               {ev.hostName && <div className="text-[14px] font-medium" style={{ ...body, color: T.ash }}>{ev.hostName}</div>}
@@ -3960,6 +3979,12 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                       {l.label}
                     </a>
                   ))}
+                </div>
+              )}
+              {/* Follow alerts (2027-01-01): Majors are followed by organizer. */}
+              {ev.isMajor && ev.hostOwnerId && onToggleFollowHost && (
+                <div className="mt-3">
+                  <FollowAlertButton following={followingHost} onToggle={onToggleFollowHost} name={ev.hostName || "this organizer"} />
                 </div>
               )}
             </div>
@@ -5190,7 +5215,7 @@ function FieldPatchStrip({ rows, signedIn }) {
   );
 }
 
-function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = false, pastLoading = false, onShowMorePast, relocatedField, onBack, onNavigate, onOpenEvent, onOpenField, favorited, onToggleFavorite, fieldsLoading, fieldPatchRows, signedIn, embedded = false }) {
+function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = false, pastLoading = false, onShowMorePast, relocatedField, onBack, onNavigate, onOpenEvent, onOpenField, favorited, onToggleFavorite, fieldsLoading, fieldPatchRows, signedIn, embedded = false, following = false, onToggleFollow = null }) {
   const { T, display, body, mono } = useTheme();
   const isDesktop = useIsDesktop();
   const roomy = useMedia(DESKTOP_SPLIT_QUERY);
@@ -5520,6 +5545,10 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
           </div>
         </div>
   );
+  // Follow alerts (2027-01-01): not offered for fields Atlas doesn't promote.
+  const fFollow = signedIn && onToggleFollow && !["relocated", "closed", "no-airsoft", "delisted"].includes(field.status) ? (
+    <FollowAlertButton following={following} onToggle={onToggleFollow} name={field.name || "this field"} />
+  ) : null;
   const fViewers = (
     <>
       {mapViewerOpen && fieldMapSets.length > 0 && (
@@ -5540,7 +5569,7 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
           {fHero}
           <div className="flex items-start gap-4 mt-4">
             <div className="flex-1 min-w-0 flex flex-col gap-4">
-              {fNotes}{fUpcoming}{fAbout}{fPatches}{fPast}
+              {fNotes}{fFollow}{fUpcoming}{fAbout}{fPatches}{fPast}
               <div className="grid gap-4 items-start" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>{fFacts}</div>
             </div>
             <div className="flex-shrink-0 flex flex-col gap-4" style={{ width: "clamp(280px, 34%, 420px)" }}>
@@ -5560,6 +5589,7 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
 
         <div className="px-5 mt-4 flex flex-col gap-3">
           {fNotes}
+          {fFollow}
           {fHomeTeam}
           {fAbout}
           {fFacts}
@@ -5573,6 +5603,169 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
         </div>
       </div>
       <BottomNav active="home" onNavigate={onNavigate} />
+    </div>
+  );
+}
+
+// ── Follow alerts (2027-01-01) ──
+// A player follows a field or an Atlas Major organizer and hears when it
+// lists new events: a row on the Alerts screen, plus an email unless they
+// turn email off for that follow. The server side is functions/
+// followAlerts.js; hooks are in src/hooks/useFollows.js.
+function FollowAlertButton({ following, onToggle, name }) {
+  const { T, display, body } = useTheme();
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+  const tap = async () => {
+    if (busy) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await onToggle(!following);
+    } catch (e) {
+      console.error("follow toggle failed:", e);
+      setErr("That didn't save. Try again.");
+    }
+    setBusy(false);
+  };
+  return (
+    <div>
+      <button onClick={tap} disabled={busy} aria-pressed={!!following} className="w-full flex items-center gap-3 p-3.5 text-left transition-transform duration-100 active:scale-[0.98]"
+        style={{ background: following ? T.tintGood : T.panel, border: `1px solid ${following ? T.good : T.line}`, borderRadius: T.rCard, opacity: busy ? 0.6 : 1 }}>
+        <div className="w-9 h-9 flex items-center justify-center flex-shrink-0" style={{ borderRadius: 999, background: following ? T.good : T.panelAlt }}>
+          <Bell size={17} color={following ? T.inverse : T.ash} fill={following ? T.inverse : "none"} />
+        </div>
+        <div className="flex-1 min-w-0">
+          <div className="text-[14px] font-semibold" style={{ ...display, color: T.ash }}>{following ? "New-event alerts on" : "Get new-event alerts"}</div>
+          <div className="text-[12px]" style={{ ...body, color: T.ashDim }}>
+            {following ? `You'll hear when ${name} posts new events. Tap to turn off.` : `An email and an alert in the app when ${name} posts new events.`}
+          </div>
+        </div>
+      </button>
+      {err && <div className="text-[12px] mt-1.5" style={{ ...body, color: T.alert }}>{err}</div>}
+    </div>
+  );
+}
+
+function alertAgo(ms) {
+  if (!ms) return "";
+  const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (mins < 1) return "Just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.round(hrs / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+function NotificationsScreen({ onBack, notifications, loading, markAllRead, dismiss, follows, followsLoading, setFollowing, setFollowEmail, onOpenEvent, onOpenField, emailVerified, onOpenVerify }) {
+  const { T, display, body, mono } = useTheme();
+  // Rows that were new when the screen opened keep their dot while it's
+  // open; everything is marked read once the list has loaded.
+  const [newAtOpen, setNewAtOpen] = useState(null);
+  useEffect(() => {
+    if (loading || newAtOpen) return;
+    setNewAtOpen(new Set(notifications.filter((n) => n.read !== true).map((n) => n.id)));
+    if (notifications.some((n) => n.read !== true)) markAllRead().catch((err) => console.error("markAllRead failed:", err));
+  }, [loading, notifications, newAtOpen, markAllRead]);
+  const [rowError, setRowError] = useState(null);
+  const run = async (fn) => {
+    setRowError(null);
+    try { await fn(); } catch (err) { console.error(err); setRowError("That didn't save. Try again."); }
+  };
+  const card = { background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd };
+  const sortedFollows = [...follows].sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+  return (
+    <div className="h-full flex flex-col" style={{ backgroundColor: T.void }}>
+      <div className="px-5 pt-2 pb-3 flex items-center gap-3 border-b lg:border-b-0 lg:px-7 lg:pt-6" style={{ borderColor: T.line }}>
+        <button onClick={onBack} aria-label="Back" className="w-9 h-9 flex items-center justify-center" style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: T.rPill }}>
+          <ChevronLeft color={T.ash} size={19} />
+        </button>
+        <h1 className="text-[18px] lg:text-[28px] font-semibold" style={{ ...display, color: T.ash, letterSpacing: "-0.01em" }}>Alerts</h1>
+      </div>
+      <div className="flex-1 overflow-y-auto pb-24 px-5 pt-4 lg:px-7 flex flex-col gap-3" style={{ maxWidth: 760 }}>
+        {loading ? (
+          <div className="text-[13px] py-6 text-center" style={{ ...body, color: T.ashFaint }}>Loading alerts…</div>
+        ) : notifications.length === 0 ? (
+          <div className="p-5 text-center" style={card}>
+            <Bell size={22} color={T.ashDim} className="mx-auto mb-2" />
+            <div className="text-[14px] font-semibold mb-1" style={{ ...display, color: T.ash }}>No alerts yet</div>
+            <div className="text-[13px]" style={{ ...body, color: T.ashDim }}>Turn on new-event alerts on a field's page, or on an Atlas Major's organizer card, and new events show up here.</div>
+          </div>
+        ) : (
+          notifications.map((n) => {
+            const isNew = newAtOpen ? newAtOpen.has(n.id) : n.read !== true;
+            const events = Array.isArray(n.events) ? n.events : [];
+            const count = typeof n.count === "number" ? n.count : events.length;
+            return (
+              <div key={n.id} className="p-4" style={card}>
+                <div className="flex items-start gap-3">
+                  <div className="w-2 h-2 mt-2 flex-shrink-0" style={{ borderRadius: 999, background: isNew ? T.alert : "transparent" }} />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[14px] font-semibold" style={{ ...display, color: T.ash }}>
+                      {n.name || "A host you follow"} posted {count === 1 ? "a new event" : `${count} new events`}
+                    </div>
+                    <div className="text-[11px] mt-0.5" style={{ ...mono, color: T.ashFaint }}>{alertAgo(n.createdMs)}</div>
+                  </div>
+                  <button onClick={() => run(() => dismiss(n.id))} aria-label="Clear this alert" className="w-7 h-7 flex items-center justify-center flex-shrink-0">
+                    <X size={15} color={T.ashDim} />
+                  </button>
+                </div>
+                <div className="mt-2 flex flex-col">
+                  {events.slice(0, 5).map((e) => (
+                    <button key={e.id} onClick={() => onOpenEvent({ id: e.id })} className="flex items-center gap-2 py-2 text-left border-t" style={{ borderColor: T.line }}>
+                      <div className="flex-1 min-w-0">
+                        <div className="text-[13px] font-medium truncate" style={{ ...body, color: T.ash }}>{e.title || "New event"}</div>
+                        {e.date && <div className="text-[12px]" style={{ ...body, color: T.ashDim }}>{formatDate(e.date, e.endDate)}</div>}
+                      </div>
+                      <ChevronRight size={15} color={T.ashDim} />
+                    </button>
+                  ))}
+                  {count > Math.min(5, events.length) && n.type === "field" && (
+                    <button onClick={() => onOpenField(n.refId)} className="pt-2 text-left text-[12px] font-semibold" style={{ ...body, color: T.accent }}>See all {count} on the field's page</button>
+                  )}
+                  {count > Math.min(5, events.length) && n.type !== "field" && (
+                    <div className="pt-2 text-[12px]" style={{ ...body, color: T.ashDim }}>And {count - Math.min(5, events.length)} more on Explore</div>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+
+        <div className="mt-3">
+          <Eyebrow>Following</Eyebrow>
+          {!emailVerified && follows.length > 0 && (
+            <button onClick={onOpenVerify} className="w-full p-3 mb-3 text-left text-[12px]" style={{ ...body, background: T.panel, border: `1px solid ${T.line}`, borderRadius: T.rCard, color: T.ashDim }}>
+              Alerts show here in the app. To get them by email too, <span style={{ color: T.accent, fontWeight: 600 }}>verify your email in Settings</span>.
+            </button>
+          )}
+          {rowError && <div className="text-[12px] mb-2" style={{ ...body, color: T.alert }}>{rowError}</div>}
+          {followsLoading ? null : sortedFollows.length === 0 ? (
+            <div className="text-[13px]" style={{ ...body, color: T.ashDim }}>You're not following any fields or organizers yet.</div>
+          ) : (
+            <div style={card}>
+              {sortedFollows.map((f, idx) => (
+                <div key={f.id} className={`p-3.5 flex items-center gap-3 ${idx ? "border-t" : ""}`} style={{ borderColor: T.line }}>
+                  <button onClick={() => f.type === "field" && onOpenField(f.refId)} className="flex-1 min-w-0 text-left" disabled={f.type !== "field"}>
+                    <div className="text-[14px] font-semibold truncate" style={{ ...display, color: T.ash }}>{f.name || (f.type === "field" ? "A field" : "An organizer")}</div>
+                    <div className="text-[11px]" style={{ ...mono, color: T.ashFaint }}>{f.type === "field" ? "FIELD" : "ATLAS MAJOR ORGANIZER"}</div>
+                  </button>
+                  <button onClick={() => run(() => setFollowEmail(f.id, f.email === false))} aria-pressed={f.email !== false}
+                    className="px-3 py-1.5 text-[12px] font-semibold flex items-center gap-1.5 flex-shrink-0"
+                    style={{ ...body, borderRadius: T.rPill, border: `1px solid ${f.email !== false ? T.good : T.line}`, color: f.email !== false ? T.good : T.ashDim, background: f.email !== false ? T.tintGood : "transparent" }}>
+                    <Mail size={13} /> {f.email !== false ? "Email on" : "Email off"}
+                  </button>
+                  <button onClick={() => run(() => setFollowing(f.type, f.refId, false))} className="px-3 py-1.5 text-[12px] font-semibold flex-shrink-0" style={{ ...body, borderRadius: T.rPill, border: `1px solid ${T.line}`, color: T.ash }}>
+                    Unfollow
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -12677,7 +12870,7 @@ function NewQuestionsPrompt({ ev, count, onAnswer, onLater }) {
 // another player's deck) are dropped, along with anything after them.
 const NAV_KEY = "atlas-nav-v1";
 const NAV_MAX_AGE_MS = 12 * 60 * 60 * 1000;
-const NAV_RESTORABLE = new Set(["home", "favorites", "schedule", "inbox", "profile", "event", "field", "team", "player", "settings", "account", "appearance", "childProfiles", "patches", "myCard", "activeAchievements", "yearInReview", "miniGames"]);
+const NAV_RESTORABLE = new Set(["home", "favorites", "schedule", "inbox", "profile", "event", "field", "team", "player", "settings", "account", "appearance", "childProfiles", "patches", "myCard", "activeAchievements", "yearInReview", "miniGames", "notifications"]);
 function readSavedNav() {
   try {
     const raw = sessionStorage.getItem(NAV_KEY);
@@ -12855,6 +13048,9 @@ function AppShell() {
   // Social Feed (2026-11-22): here, not in the Feed tab, so the Social badge
   // can count unseen friend activity on every screen.
   const feed = useFeed(user?.uid, profile?.feedSeenAt);
+  // Follow alerts (2027-01-01).
+  const { follows, followsLoading, followOf, setFollowing, setFollowEmail } = useFollows(user?.uid);
+  const { notifications, notificationsLoading, unreadCount: unreadAlerts, markAllRead: markAllAlertsRead, dismiss: dismissAlert } = useNotifications(user?.uid);
 
   // Referral capture — a real deployed app, not a sandboxed artifact, so
   // localStorage is appropriate here: it lets the ?ref= code survive a
@@ -13445,6 +13641,7 @@ function AppShell() {
   const openMyCard = () => push("myCard");
   const openAppearance = () => push("appearance");
   const openMiniGames = () => push("miniGames");
+  const openNotifications = () => push("notifications");
   // Settings (2026-11-09): Profile's "Verify" banner opens it with the
   // verify panel already expanded; the gear opens it plain.
   const [settingsVerifyOpen, setSettingsVerifyOpen] = useState(false);
@@ -13587,6 +13784,8 @@ function AppShell() {
         onOpenField={() => openField(activeField)}
         favorited={isFavorited("event", activeEvent.id)}
         onToggleFavorite={() => toggleFavorite("event", activeEvent.id)}
+        followingHost={activeEvent.isMajor && activeEvent.hostOwnerId ? !!followOf("major", activeEvent.hostOwnerId) : false}
+        onToggleFollowHost={user && activeEvent.isMajor && activeEvent.hostOwnerId && activeEvent.testEvent !== true ? (on) => setFollowing("major", activeEvent.hostOwnerId, on, activeEvent.hostName) : null}
         user={user}
         profile={profile}
         signature={signature}
@@ -13662,6 +13861,8 @@ function AppShell() {
         onToggleFavorite={() => activeField && toggleFavorite("field", activeField.id)}
         fieldPatchRows={activeFieldPatchRows}
         signedIn={!!user}
+        following={activeField ? !!followOf("field", activeField.id) : false}
+        onToggleFollow={user && activeField ? (on) => setFollowing("field", activeField.id, on, activeField.name) : null}
       />
     );
   };
@@ -13705,6 +13906,8 @@ function AppShell() {
         onOpenField={openField}
         onNavigate={goTab}
         onOpenYearInReview={openYearInReview}
+        unreadAlerts={unreadAlerts}
+        onOpenNotifications={user ? openNotifications : null}
         ticketOffersSlot={
           <TicketOffersCard
             holdings={ticketHoldings}
@@ -13929,6 +14132,24 @@ function AppShell() {
         publicIds={childPublicIds}
       />
     );
+  } else if (screen === "notifications") {
+    content = (
+      <NotificationsScreen
+        onBack={stack.length > 1 ? pop : () => goTab("home")}
+        notifications={notifications}
+        loading={notificationsLoading}
+        markAllRead={markAllAlertsRead}
+        dismiss={dismissAlert}
+        follows={follows}
+        followsLoading={followsLoading}
+        setFollowing={setFollowing}
+        setFollowEmail={setFollowEmail}
+        onOpenEvent={openEvent}
+        onOpenField={openField}
+        emailVerified={!!(user?.emailVerified || profile?.verified)}
+        onOpenVerify={() => openSettings(true)}
+      />
+    );
   } else if (screen === "patches") {
     content = (
       <PatchesScreen
@@ -14008,6 +14229,7 @@ function AppShell() {
   return (
     <ClaimedFieldsContext.Provider value={claimedFieldIds}>
     <SocialBadgeContext.Provider value={myTeamInvites.length + incomingRequests.length + feed.unseenCount}>
+    <AlertsBadgeContext.Provider value={unreadAlerts}>
     <div className="w-full flex flex-col lg:flex-row app-shell-height" style={{ background: T.void, paddingTop: "env(safe-area-inset-top, 0px)" }}>
       <style>{FONTS}</style>
       {isDesktop && !installGate && !authLoading && user && profile && hasAcceptedTerms(profile) && profile.completedOnboarding !== false && (
@@ -14107,6 +14329,7 @@ function AppShell() {
         <SkinPurchaseSheet key={JSON.stringify(skinSheetReq)} inGame={screen === "callYourHits"} req={skinSheetReq} owned={ownedSkins} onClose={() => setSkinSheetReq(null)} onEquip={equipLook} />
       )}
     </div>
+    </AlertsBadgeContext.Provider>
     </SocialBadgeContext.Provider>
     </ClaimedFieldsContext.Provider>
   );

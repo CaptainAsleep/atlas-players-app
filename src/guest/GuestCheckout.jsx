@@ -20,7 +20,7 @@ import { attendanceHidden } from "../lib/attendance";
 import { eventLinkList } from "../lib/eventLinks";
 import { hasVenueWaiver } from "../lib/venueWaiver";
 import { guardianAbsentNoticeText } from "../lib/waiverText";
-import { EventPerkCard } from "../Skins";
+import { EventPerkCard } from "../Skins.jsx";
 import { WaiverStep, nameKey } from "./WaiverStep";
 import { CURRENT_TERMS_VERSION, TERMS_OF_USE, PRIVACY_POLICY } from "../legalText";
 
