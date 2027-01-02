@@ -1291,6 +1291,38 @@ service cloud.firestore {
         allow read: if request.auth != null && request.auth.uid == userId;
         allow write: if false;
       }
+
+      // Follow alerts (2027-01-01): a player follows a field or an Atlas
+      // Major organizer to hear about their new events (followAlerts.js in
+      // functions). Own doc only. The id, type, refId and key must agree,
+      // so a doc can't claim one host and be queried under another, and it
+      // has to name a real field or organizer account.
+      function validFollow(followId) {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['type', 'refId', 'key', 'name', 'email', 'createdAt', 'emailOffAt'])
+          && d.type in ['field', 'major']
+          && d.refId is string && d.refId.matches('^[A-Za-z0-9_-]{1,128}$')
+          && followId == d.type + '-' + d.refId
+          && d.key == d.type + ':' + d.refId
+          && d.get('email', true) is bool
+          && d.get('name', '') is string && d.get('name', '').size() <= 120;
+      }
+      match /follows/{followId} {
+        allow read, delete: if request.auth != null && request.auth.uid == userId;
+        allow create: if request.auth != null && request.auth.uid == userId && validFollow(followId)
+          && ((request.resource.data.type == 'field' && exists(/databases/$(database)/documents/fields/$(request.resource.data.refId)))
+            || (request.resource.data.type == 'major' && exists(/databases/$(database)/documents/owners/$(request.resource.data.refId))));
+        allow update: if request.auth != null && request.auth.uid == userId && validFollow(followId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['email', 'name']);
+      }
+      // Server-written alerts (sendFollowAlerts). The player can mark one
+      // read or clear it, nothing else.
+      match /notifications/{noteId} {
+        allow read, delete: if request.auth != null && request.auth.uid == userId;
+        allow update: if request.auth != null && request.auth.uid == userId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt'])
+          && request.resource.data.read is bool;
+      }
     }
 
     // Collection-group read for the admin portal's "patches received"

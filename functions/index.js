@@ -103,6 +103,7 @@ import { profileChanged, todayInDetroit, collectProfileCopyUpdates, applyProfile
 import { STAFF_CAP, STAFF_INVITE_COOLDOWN_MS, STAFF_VERIFY_COOLDOWN_MS, normalizeStaffEmail, isValidEmail, cleanStaffName, cleanPermissions, jobsLabel, crewCollectionPath, eventOwnCrewScope, staffWindowFor, staffAccess, computeStaffSummary, sameSummary, assignmentChange } from "./staff.js";
 import { normalizeArea, sameArea, summarizeAreas } from "./playerAreas.js";
 import { summarizeSale, renderOrganizerSaleEmail } from "./saleAlert.js";
+import * as follow from "./followAlerts.js";
 import { statsDayKey, planView, planCheckoutStart, shouldSkipView, canReadEventStats, summarizeFunnel, normalizeFunnelRequest, isValidEventId } from "./eventStats.js";
 import { GRADUATION_TTL_MS, GRADUATION_RESEND_COOLDOWN_MS, GRADUATION_MAX_WRITES, newGraduationToken, hashGraduationToken, isWellFormedToken, isValidDependentId, maskEmail, formatGraduationExpiry, mirrorHasChildren, planChildClaim } from "./childGraduation.js";
 
@@ -10820,3 +10821,190 @@ export const sendYearInReviewEmails = onCall(
     return { mode, year, sent, failed: failed.length, skipped };
   }
 );
+
+// ---------------------------------------------------------------------------
+// Follow alerts (2027-01-01). Players turn on alerts for a field or an Atlas
+// Major organizer (users/{uid}/follows, written by the player app). When an
+// event is first listed, it joins its host's queue; once the queue has been
+// quiet for follow.QUIET_MS, every follower gets one in-app notification and
+// (email left on + verified sign-in) one email for the whole batch. Pure
+// logic and the email: followAlerts.js / followAlerts.test.mjs.
+// ---------------------------------------------------------------------------
+const FOLLOW_EMAIL_FROM = "Airsoft Atlas <alerts@airsoftatlas.app>";
+// Default URL of the followEmailOff function below (project atlas-players-app,
+// default region us-central1).
+const FOLLOW_EMAIL_OFF_URL = "https://us-central1-atlas-players-app.cloudfunctions.net/followEmailOff";
+const detroitToday = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Detroit" });
+
+export const queueFollowAlerts = onDocumentWritten("events/{eventId}", async (event) => {
+  const eventId = event.params.eventId;
+  const before = event.data?.before?.exists ? event.data.before.data() : null;
+  const after = event.data?.after?.exists ? event.data.after.data() : null;
+  const today = detroitToday();
+  if (!follow.becameListed(before, after, today)) return;
+  const host = follow.hostOfEvent(after);
+  if (!host) return;
+  const fid = follow.followId(host.type, host.refId);
+  const db = getFirestore();
+  // Nobody following: nothing to queue.
+  const anyone = await db.collectionGroup("follows").where("key", "==", follow.followKey(host.type, host.refId)).limit(1).get();
+  if (anyone.empty) return;
+  try {
+    // At most one alert per event, ever: a restore, un-cancel or re-publish
+    // after this never alerts again.
+    await db.collection("followAlertEvents").doc(eventId).create({ followId: fid, at: new Date() });
+  } catch (err) {
+    if (err?.code === 6 || /already exists/i.test(err?.message || "")) return;
+    throw err;
+  }
+  const now = new Date();
+  await db.collection("followAlerts").doc(fid).set(
+    { type: host.type, refId: host.refId, eventIds: FieldValue.arrayUnion(eventId), lastAt: now },
+    { merge: true }
+  );
+});
+
+async function deliverFollowAlert(db, batchId, { type, refId, eventIds }) {
+  const today = detroitToday();
+  const refs = (eventIds || []).map((id) => db.collection("events").doc(id));
+  const snaps = refs.length ? await db.getAll(...refs) : [];
+  const events = follow.stillListed(snaps.filter((s) => s.exists).map((s) => ({ id: s.id, ...s.data() })), today)
+    .filter((e) => { const h = follow.hostOfEvent(e); return h && h.type === type && h.refId === refId; });
+  if (!events.length) return { status: "nothing-listed" };
+
+  const hostSnap = await db.collection(type === "field" ? "fields" : "owners").doc(refId).get();
+  const host = hostSnap.exists ? hostSnap.data() : null;
+  if (!follow.hostCanAlert(type, host)) return { status: "host-hidden" };
+  const name = follow.hostName(type, host, events);
+
+  const followSnap = await db.collectionGroup("follows").where("key", "==", follow.followKey(type, refId)).get();
+  const follows = followSnap.docs
+    .filter((d) => d.ref.parent.parent && d.ref.parent.parent.parent.id === "users")
+    .map((d) => ({ uid: d.ref.parent.parent.id, email: d.data().email }));
+  if (!follows.length) return { status: "no-followers" };
+  const uids = [...new Set(follows.map((f) => f.uid))];
+  const users = {};
+  for (let i = 0; i < uids.length; i += 200) {
+    const us = await db.getAll(...uids.slice(i, i + 200).map((u) => db.collection("users").doc(u)));
+    us.forEach((s) => { if (s.exists) users[s.id] = s.data(); });
+  }
+  const plan = follow.planRecipients(follows, users);
+
+  // In-app first, so a failed email never loses the alert.
+  const createdAt = new Date();
+  const note = follow.notificationDoc({ type, refId, name, events, createdAt });
+  await commitInChunks(db, plan.inApp.map((uid) => (b) => b.set(db.collection("users").doc(uid).collection("notifications").doc(batchId), note)));
+
+  // Email: verified sign-ins only.
+  const to = {};
+  for (let i = 0; i < plan.email.length; i += 100) {
+    const res = await getAuth().getUsers(plan.email.slice(i, i + 100).map((uid) => ({ uid })));
+    res.users.forEach((u) => { const e = follow.emailFor(u); if (e) to[u.uid] = e; });
+  }
+  const emailUids = Object.keys(to);
+  let emailed = 0;
+  const failed = [];
+  if (emailUids.length) {
+    const tokens = {};
+    for (let i = 0; i < emailUids.length; i += 200) {
+      const chunk = emailUids.slice(i, i + 200);
+      const ts = await db.getAll(...chunk.map((u) => db.collection("followTokens").doc(u)));
+      ts.forEach((s) => { if (s.exists && typeof s.data().token === "string") tokens[s.id] = s.data().token; });
+    }
+    const fresh = emailUids.filter((u) => !tokens[u]);
+    fresh.forEach((u) => { tokens[u] = randomBytes(18).toString("hex"); });
+    await commitInChunks(db, fresh.map((u) => (b) => b.set(db.collection("followTokens").doc(u), { token: tokens[u], createdAt })));
+
+    const fid = follow.followId(type, refId);
+    const listed = events.map((e) => ({ id: e.id, title: e.title, dateText: formatEventDateForEmail(e.date, e.endDate) }));
+    const resend = new Resend(resendApiKey.value());
+    for (let i = 0; i < emailUids.length; i += 100) {
+      const chunk = emailUids.slice(i, i + 100);
+      const messages = chunk.map((uid) => {
+        const offUrl = follow.offLinkUrl(FOLLOW_EMAIL_OFF_URL, uid, fid, tokens[uid]);
+        const m = follow.renderFollowAlertEmail({ type, refId, name, events: listed, appUrl: PLAYER_APP_URL, offUrl });
+        return {
+          from: FOLLOW_EMAIL_FROM,
+          to: to[uid],
+          subject: m.subject,
+          html: m.html,
+          text: m.text,
+          headers: { "List-Unsubscribe": `<${offUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
+        };
+      });
+      const { error } = await resend.batch.send(messages, { idempotencyKey: `follow-alert:${batchId}:${i}` });
+      if (error) {
+        console.error(`deliverFollowAlert: batch ${batchId} at ${i} failed:`, error.message || error);
+        failed.push(...chunk);
+      } else {
+        emailed += chunk.length;
+      }
+      if (i + 100 < emailUids.length) await new Promise((res) => setTimeout(res, 600));
+    }
+  }
+  return { status: "sent", events: events.length, notified: plan.inApp.length, emailed, emailFailed: failed.length };
+}
+
+export const sendFollowAlerts = onSchedule(
+  { schedule: "every 10 minutes", timeZone: "America/Detroit", secrets: [resendApiKey], timeoutSeconds: 540, memory: "512MiB" },
+  async () => {
+    const db = getFirestore();
+    const nowMs = Date.now();
+    const due = await db.collection("followAlerts").where("lastAt", "<=", new Date(nowMs - follow.QUIET_MS)).limit(50).get();
+    for (const d of due.docs) {
+      const batchId = `${d.id}_${nowMs}`;
+      let claimed = null;
+      try {
+        // Claim the queue: take it off and log the batch in one step, so two
+        // runs can never send the same batch.
+        claimed = await db.runTransaction(async (tx) => {
+          const s = await tx.get(d.ref);
+          if (!s.exists || !follow.queueDue(s.data(), Date.now())) return null;
+          const q = s.data();
+          tx.delete(d.ref);
+          tx.set(db.collection("followAlertBatches").doc(batchId), { followId: d.id, type: q.type, refId: q.refId, eventIds: q.eventIds || [], status: "sending", at: new Date() });
+          return q;
+        });
+      } catch (err) {
+        console.error(`sendFollowAlerts: claim ${d.id} failed:`, err?.message || err);
+        continue;
+      }
+      if (!claimed) continue;
+      try {
+        const result = await deliverFollowAlert(db, batchId, claimed);
+        await db.collection("followAlertBatches").doc(batchId).update({ ...result, doneAt: new Date() });
+      } catch (err) {
+        console.error(`sendFollowAlerts: batch ${batchId} failed:`, err?.message || err);
+        await db.collection("followAlertBatches").doc(batchId).update({ status: "error", error: String(err?.message || err).slice(0, 500) }).catch(() => {});
+      }
+    }
+  }
+);
+
+// The email's "Turn off these emails" link, and the one-click unsubscribe
+// that mail apps send (List-Unsubscribe-Post). GET shows a confirm button,
+// so a mail scanner opening the link changes nothing; POST turns email off
+// for that one follow. In-app alerts stay on until the player unfollows.
+export const followEmailOff = onRequest({ invoker: "public" }, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.set("Content-Type", "text/html; charset=utf-8");
+  if (req.method !== "GET" && req.method !== "POST") { res.status(405).send(""); return; }
+  const src = { ...(req.query || {}), ...(req.method === "POST" && req.body && typeof req.body === "object" ? req.body : {}) };
+  const p = follow.readOffParams(src);
+  if (!p) { res.status(400).send(follow.renderOffPage({ state: "bad" })); return; }
+  const db = getFirestore();
+  const tokenSnap = await db.collection("followTokens").doc(p.uid).get();
+  const saved = tokenSnap.exists ? String(tokenSnap.data().token || "") : "";
+  const ok = saved.length === p.token.length && timingSafeEqual(Buffer.from(saved), Buffer.from(p.token));
+  if (!ok) { res.status(400).send(follow.renderOffPage({ state: "bad" })); return; }
+  const ref = db.collection("users").doc(p.uid).collection("follows").doc(p.fid);
+  const f = await ref.get();
+  if (!f.exists) { res.status(200).send(follow.renderOffPage({ state: "gone" })); return; }
+  const name = typeof f.data().name === "string" ? f.data().name : null;
+  if (req.method === "GET") {
+    res.status(200).send(follow.renderOffPage({ state: "confirm", name, formAction: FOLLOW_EMAIL_OFF_URL, fields: { u: p.uid, k: p.fid, t: p.token } }));
+    return;
+  }
+  await ref.update({ email: false, emailOffAt: new Date() });
+  res.status(200).send(follow.renderOffPage({ state: "done", name }));
+});

@@ -43,7 +43,7 @@ export function purgeDue({ deactivatedAtMs, lastSignInMs, nowMs }) {
 }
 
 // Top-level docs keyed by the player's uid that go with the account.
-export const UID_KEYED_COLLECTIONS = ["cardConsents", "cardPackConsents", "cardBeta", "creatorTags", "playerAreas"];
+export const UID_KEYED_COLLECTIONS = ["cardConsents", "cardPackConsents", "cardBeta", "creatorTags", "playerAreas", "followTokens"];
 
 // Top-level collections with a field naming the player, deleted by query.
 export const UID_FIELD_QUERIES = [
