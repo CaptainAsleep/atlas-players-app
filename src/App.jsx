@@ -3939,6 +3939,21 @@ function EventDetailScreen({ ev, field, fieldsLoading, onBack, onOpenField, favo
                 )}
               </div>
             </div>
+            {/* Organizer row (2027-01-02, Michael): a Major's organizer, right in
+                the top card, opening the organizer page. */}
+            {ev.isMajor && ev.hostName && (
+              <>
+                <div className="h-px" style={{ background: T.line }} />
+                <button onClick={onOpenOrganizer || undefined} className="flex gap-3 items-center text-left w-full" disabled={!onOpenOrganizer}>
+                  <Flag size={17} color={T.ashDim} className="flex-shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[14px] font-medium truncate" style={{ ...body, color: T.ash }}>{ev.hostName}</div>
+                    <div className="text-[12px]" style={{ ...body, color: T.ashFaint }}>Organizer</div>
+                  </div>
+                  {onOpenOrganizer && <ChevronRight size={16} color={T.ashFaint} className="flex-shrink-0" />}
+                </button>
+              </>
+            )}
             <div className="h-px" style={{ background: T.line }} />
             <button onClick={onOpenField} className="flex gap-3 items-start text-left" disabled={!field}>
               <MapPin size={17} color={T.ashDim} className="mt-0.5" />
