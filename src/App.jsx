@@ -2814,6 +2814,85 @@ function MapCard({ sets, onOpen }) {
   );
 }
 
+// Field gallery (2027-01-02). The owners app saves `galleryPhotos: [{ url,
+// path, caption? }]` on the field doc, in the owner's chosen order (first =
+// cover). Skips any entry without a url, so a half-written one never
+// renders as a broken tile.
+function galleryOf(field) {
+  return (Array.isArray(field?.galleryPhotos) ? field.galleryPhotos : []).filter((p) => p && typeof p.url === "string" && p.url);
+}
+
+// Full-screen gallery: the banner ImageViewer (zoom/pan) plus a counter,
+// the photo's caption, previous/next buttons and arrow keys.
+function GalleryViewer({ photos, start = 0, title = "Gallery", onClose }) {
+  const { body } = useTheme();
+  const [i, setI] = useState(Math.min(Math.max(0, start), Math.max(0, photos.length - 1)));
+  const n = photos.length;
+  useEffect(() => {
+    if (n < 2) return undefined;
+    const onKey = (e) => {
+      if (e.key === "ArrowLeft") setI((x) => (x - 1 + n) % n);
+      else if (e.key === "ArrowRight") setI((x) => (x + 1) % n);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [n]);
+  const p = photos[i];
+  if (!p) return null;
+  const circle = { background: "rgba(255,255,255,0.15)", borderRadius: 999 };
+  return (
+    <ImageViewer key={p.url} src={p.url} alt={p.caption || `${title} photo ${i + 1}`} onClose={onClose}>
+      <div className="absolute left-4 min-w-0" style={{ top: "calc(env(safe-area-inset-top, 0px) + 12px)", right: 68 }}>
+        <div className="text-[14px] font-semibold truncate" style={{ ...body, color: "#FFFFFF" }}>{title}</div>
+        <div className="text-[11px]" style={{ ...body, color: "rgba(255,255,255,0.6)" }}>{i + 1} of {n}</div>
+      </div>
+      {p.caption && (
+        <div className="absolute left-0 right-0 px-5 text-center pointer-events-none" style={{ bottom: "calc(env(safe-area-inset-bottom, 0px) + 56px)" }}>
+          <span className="inline-block px-3 py-1.5 text-[13px]" style={{ ...body, color: "#FFFFFF", background: "rgba(0,0,0,0.6)", borderRadius: 8 }}>{p.caption}</span>
+        </div>
+      )}
+      {n > 1 && (
+        <>
+          <button onClick={() => setI((i - 1 + n) % n)} aria-label="Previous photo" className="absolute left-3 w-10 h-10 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ ...circle, top: "50%", marginTop: -20 }}>
+            <ChevronLeft size={22} color="#FFFFFF" />
+          </button>
+          <button onClick={() => setI((i + 1) % n)} aria-label="Next photo" className="absolute right-3 w-10 h-10 flex items-center justify-center transition-transform duration-100 active:scale-90" style={{ ...circle, top: "50%", marginTop: -20 }}>
+            <ChevronRight size={22} color="#FFFFFF" />
+          </button>
+        </>
+      )}
+    </ImageViewer>
+  );
+}
+
+// Gallery card on a field page: a swipeable row of thumbnails, tap one to
+// open the viewer at that photo. Renders nothing when there are no photos.
+function GalleryCard({ photos, onOpen }) {
+  const { T, body } = useTheme();
+  if (!photos.length) return null;
+  return (
+    <div className="p-4" style={{ background: T.panel, borderRadius: T.rCard, boxShadow: T.shadowMd }}>
+      <div className="flex items-baseline justify-between">
+        <Eyebrow>Gallery</Eyebrow>
+        <span className="text-[11px]" style={{ ...body, color: T.ashFaint }}>{photos.length} photo{photos.length === 1 ? "" : "s"}</span>
+      </div>
+      <div className="flex gap-2 overflow-x-auto -mx-4 px-4 pb-1" style={{ scrollSnapType: "x mandatory", WebkitOverflowScrolling: "touch", scrollbarWidth: "none" }}>
+        {photos.map((p, i) => (
+          <button
+            key={p.path || p.url}
+            onClick={() => onOpen(i)}
+            aria-label={p.caption ? `Open photo: ${p.caption}` : `Open photo ${i + 1} of ${photos.length}`}
+            className="relative shrink-0 overflow-hidden transition-transform duration-100 active:scale-95"
+            style={{ width: i === 0 ? 200 : 132, height: 132, borderRadius: 8, background: T.panelAlt || T.void, scrollSnapAlign: "start" }}
+          >
+            <img src={p.url} alt={p.caption || ""} loading="lazy" className="w-full h-full" style={{ objectFit: "cover", display: "block" }} />
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function ImageViewer({ src, alt = "", onClose, children = null }) {
   const { body } = useTheme();
   const [t, setT] = useState({ s: 1, x: 0, y: 0 });
@@ -5256,6 +5335,8 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
   const [heroViewerOpen, setHeroViewerOpen] = useState(false);
   const fieldMapSets = buildMapSets({ field });
   const [mapViewerOpen, setMapViewerOpen] = useState(false);
+  const galleryPhotos = galleryOf(field);
+  const [galleryIndex, setGalleryIndex] = useState(null);
   const handleShare = async () => {
     const fieldShareUrl = field?.id ? `https://playerapp.airsoftatlas.app/?field=${field.id}` : undefined;
     const result = await shareContent(field?.name, `${field?.name}${field?.city ? ` — ${field.city}` : ""}.`, fieldShareUrl);
@@ -5381,6 +5462,11 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
   const fMap = (
     <>
           <MapCard sets={fieldMapSets} onOpen={() => setMapViewerOpen(true)} />
+    </>
+  );
+  const fGallery = (
+    <>
+          <GalleryCard photos={galleryPhotos} onOpen={setGalleryIndex} />
     </>
   );
   const fPatches = (
@@ -5585,6 +5671,9 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
       {mapViewerOpen && fieldMapSets.length > 0 && (
         <MapViewer sets={fieldMapSets} onClose={() => setMapViewerOpen(false)} />
       )}
+      {galleryIndex !== null && galleryPhotos.length > 0 && (
+        <GalleryViewer photos={galleryPhotos} start={galleryIndex} title={field.name || "Gallery"} onClose={() => setGalleryIndex(null)} />
+      )}
       {heroViewerOpen && field.imageUrl && (
         <ImageViewer src={field.imageUrl} alt={field.name || "Field banner"} onClose={() => setHeroViewerOpen(false)} />
       )}
@@ -5600,7 +5689,7 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
           {fHero}
           <div className="flex items-start gap-4 mt-4">
             <div className="flex-1 min-w-0 flex flex-col gap-4">
-              {fNotes}{fFollow}{fUpcoming}{fAbout}{fPatches}{fPast}
+              {fNotes}{fFollow}{fUpcoming}{fAbout}{fGallery}{fPatches}{fPast}
               <div className="grid gap-4 items-start" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>{fFacts}</div>
             </div>
             <div className="flex-shrink-0 flex flex-col gap-4" style={{ width: "clamp(280px, 34%, 420px)" }}>
@@ -5623,6 +5712,7 @@ function FieldDetailScreen({ field, fieldEvents, pastFieldEvents, pastHasMore = 
           {fFollow}
           {fHomeTeam}
           {fAbout}
+          {fGallery}
           {fFacts}
           {fMap}
           {fPatches}
