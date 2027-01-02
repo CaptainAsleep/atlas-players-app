@@ -193,3 +193,46 @@ export function useFieldPastEvents(fieldId) {
 
   return { ...state, showMore: () => setPages((p) => p + 1) };
 }
+
+// ---------------------------------------------------------------------------
+// An Atlas Major organizer's events (organizer page, 2027-01-01). One read
+// of every event this organizer hosts. Filtered on hostOwnerId alone so it
+// needs no composite index; organizers have dozens of events, not
+// thousands, so sorting here is fine. Upcoming ones also come live from
+// useUpcomingEvents; this is what gives the page its past events.
+// ---------------------------------------------------------------------------
+export function useHostEvents(hostOwnerId) {
+  // forId: whose events these are, so a new organizer reads as loading
+  // from its first render instead of flashing "not found".
+  const [state, setState] = useState({ forId: null, events: [], loading: false });
+
+  useEffect(() => {
+    if (!hostOwnerId) {
+      setState({ forId: null, events: [], loading: false });
+      return undefined;
+    }
+    let cancelled = false;
+    setState({ forId: hostOwnerId, events: [], loading: true });
+    getDocs(query(collection(db, "events"), where("hostOwnerId", "==", hostOwnerId)))
+      .then((snap) => {
+        if (cancelled) return;
+        const all = snap.docs.map(toEvent).filter((e) => e.isMajor === true && typeof e.date === "string");
+        primeEvents(all);
+        setState({
+          forId: hostOwnerId,
+          events: all.filter(isShown).sort((a, b) => b.date.localeCompare(a.date)),
+          loading: false,
+        });
+      })
+      .catch((err) => {
+        console.error("useHostEvents error:", err);
+        if (!cancelled) setState({ forId: hostOwnerId, events: [], loading: false });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hostOwnerId]);
+
+  if (hostOwnerId && state.forId !== hostOwnerId) return { events: [], loading: true };
+  return { events: state.events, loading: state.loading };
+}
